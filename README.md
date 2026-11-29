@@ -26,6 +26,7 @@
 - 🎭 **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
 - 🎧 **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
 - 🖥️ **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
+- 🖥️ **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
 - ✨ **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen.
 
 <p align="center">

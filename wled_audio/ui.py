@@ -785,6 +785,27 @@ class MainWindow(FluentWindow):
         self.p_stream.checkedChanged.connect(self._set_stream)
         g.addSettingCard(card_with("PLAY", "Stream to WLED", "Send the light show to the strip", self.p_stream))
 
+        # the RGB inside the PC (graphics card, motherboard, ARGB fans, RAM) through OpenRGB
+        g = pg.group("PC lighting")
+        self.pc_keys = ["follow", "off", "leave"]
+        self.pc_combo = ComboBox(pg.view)
+        self.pc_combo.addItems(["Follow the show", "Dark while RAVE runs", "Leave alone"])
+        self.pc_combo.setMinimumWidth(230)
+        cur = self.settings.get("pc_lights", "follow")
+        self.pc_combo.setCurrentIndex(self.pc_keys.index(cur) if cur in self.pc_keys else 0)
+        self.pc_combo.currentIndexChanged.connect(lambda i: self._set_value("pc_lights", self.pc_keys[i]))
+        self.pc_card = card_with("GAME", "PC RGB", "Graphics card, motherboard, fans and RAM via OpenRGB",
+                                 self.pc_combo)
+        g.addSettingCard(self.pc_card)
+        g.addSettingCard(self._slider_card(pg.view, "BRIGHTNESS", "PC RGB brightness",
+                                           "How bright the PC lighting plays along", "pc_lights_brightness",
+                                           10, 100, 0.01, "{:.0%}")[0])
+        self.pc_auto_sw = SwitchButton(pg.view)
+        self.pc_auto_sw.setChecked(bool(self.settings.get("pc_lights_autostart", True)))
+        self.pc_auto_sw.checkedChanged.connect(lambda c: self._set_value("pc_lights_autostart", bool(c)))
+        g.addSettingCard(card_with("POWER_BUTTON", "Start OpenRGB automatically",
+                                   "Runs OpenRGB hidden in server mode when it isn't open", self.pc_auto_sw))
+
     def _slider_card(self, parent, icon_name, title, content, key, lo, hi, scale, fmt):
         s = Slider(Qt.Horizontal, parent)
         s.setRange(lo, hi)
@@ -1345,6 +1366,8 @@ class MainWindow(FluentWindow):
             self.wled_card.setContent("   ".join(parts))
         if getattr(self, "_discovered", None) is not None:
             self._apply_discovery()
+        if self._tick_n % 30 == 0 and hasattr(self, "pc_card"):
+            self.pc_card.setContent(e.pclights.status.replace("PC lighting: ", "").capitalize())
         if self._tick_n % 60 == 0:
             self._update_strip_cards()
         c = e.genre.classifier

@@ -5,6 +5,7 @@ onnxruntime-directml>=1.20   # or plain onnxruntime; runs the genre models
 PySide6-Fluent-Widgets>=1.7  # Windows 11 style UI (PySide6)
 dxcam>=0.3                   # DXGI desktop duplication bindings (screen / ambient mode)
 soundfile>=0.12              # decodes the 30 s song previews (pre-listen)
+openrgb-python>=0.3          # optional: PC RGB (GPU, motherboard, fans, RAM) through OpenRGB
 # optional: song titles, Spotify position and instant song changes
 winrt-runtime
 winrt-Windows.Media.Control

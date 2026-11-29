@@ -28,6 +28,9 @@ DEFAULTS = dict(
     hosts="",                     # comma separated WLED hosts ("Find WLEDs" fills this in)
     positions={},                 # host -> "bottom" (stage floor) | "top" (truss above) | "mirror"
     brightness=0.85,
+    pc_lights="follow",          # PC RGB through OpenRGB: follow | off | leave
+    pc_lights_autostart=True,     # start OpenRGB (hidden, SDK server) when it isn't running
+    pc_lights_brightness=1.0,
     sensitivity=1.0,
     speed=1.0,
     saturation=1.0,
@@ -95,6 +98,8 @@ class Engine(threading.Thread):
         self.genre.use_ai = settings.get("use_ai", True)
         self.nowplaying = NowPlaying(on_change=self._on_song)
         self.screen = ScreenWorker(self)
+        from .pcrgb import PCLights
+        self.pclights = PCLights(self.s)
         self.learner = SongLearner()
         self.online = GenreLookup()
         self._online_event = None
@@ -242,6 +247,7 @@ class Engine(threading.Thread):
         self.genre.start()
         self.nowplaying.start()
         self.screen.start()
+        self.pclights.start()
         period = 1.0 / self.FPS
         last = time.perf_counter()
         next_t = last
@@ -391,6 +397,7 @@ class Engine(threading.Thread):
 
         handback = idle_look and mode == "handback" and silent_for > 3.0
         self.sending = bool(self.s["streaming"]) and not handback
+        self.pclights.push(img, self.sending)       # PC RGB plays along (or goes dark)
         if self.sending:
             for t in self.targets:
                 fr = frame[1] if t.position == "top" else frame[0]
@@ -426,6 +433,7 @@ class Engine(threading.Thread):
         self.genre.running = False
         self.nowplaying.running = False
         self.screen.stop()
+        self.pclights.stop()
         a = self.analyzer
         if a is not None and self.learner.rec is not None:   # keep what was learned so far
             rec = self.learner.rec
