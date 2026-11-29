@@ -42,6 +42,42 @@ def find_exe() -> str | None:
     return next((p for p in EXE_CANDIDATES if os.path.exists(p)), None)
 
 
+def openrgb_pids() -> list[int]:
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq OpenRGB.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=5,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return [int(line.split('","')[1]) for line in out.splitlines() if line.startswith('"OpenRGB')]
+    except Exception:
+        return []
+
+
+def is_elevated(pid: int) -> bool | None:
+    """True if that process runs as administrator. A normal process can't open an elevated
+    process's token, so 'access denied' means elevated. None = unknown."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32, adv = ctypes.windll.kernel32, ctypes.windll.advapi32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(0x1000, False, pid)              # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        h = wintypes.HANDLE(h)
+        tok = wintypes.HANDLE()
+        try:
+            if not adv.OpenProcessToken(h, 0x0008, ctypes.byref(tok)):   # TOKEN_QUERY
+                return True
+            elev, ln = wintypes.DWORD(), wintypes.DWORD()
+            ok = adv.GetTokenInformation(tok, 20, ctypes.byref(elev), 4, ctypes.byref(ln))  # TokenElevation
+            k32.CloseHandle(tok)
+            return bool(elev.value) if ok else None
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
 def _resample(rgb: np.ndarray, n: int) -> np.ndarray:
     if n == len(rgb):
         return rgb
@@ -87,6 +123,9 @@ class PCLights(threading.Thread):
         self._taken = False               # devices are in RAVE's (Direct) mode
         self._last_cols = {}
         self._next_try = 0.0
+        self.hint = ""                    # what's missing (admin for RAM, fan header sizes)
+        self._peak = 0.3                  # recent peak of the show (auto level for the PC lights)
+        self._t = time.time()
 
     # ---- called by the engine every frame
     def push(self, img: np.ndarray, active: bool):
@@ -108,6 +147,13 @@ class PCLights(threading.Thread):
                 if not self._connected():
                     time.sleep(0.5)
                     continue
+                if time.time() - getattr(self, "_size_check", 0.0) > 10.0:
+                    self._size_check = time.time()
+                    if self._layout_changed():       # zones resized in OpenRGB (fans added...)
+                        self._release()
+                        self._drop()
+                        self._next_try = 0.0
+                        continue
                 with self._lock:
                     img, active, age = self._frame, self._active, time.time() - self._last_push
                 if img is None or not active or age > 1.0:
@@ -120,7 +166,8 @@ class PCLights(threading.Thread):
                     img = np.zeros_like(img)
                 self._send(img)
                 self.status = (f"PC lighting: {'following the show' if mode == 'follow' else 'dark'} on "
-                               + ", ".join(d.name for d, _, _ in self.devices))
+                               + ", ".join(d.name for d, _, _ in self.devices)
+                               + (f" · {self.hint}" if self.hint else ""))
                 time.sleep(1 / 30)
             except Exception as e:                        # OpenRGB closed, device unplugged...
                 self.status = f"PC lighting: lost OpenRGB ({type(e).__name__})"
@@ -152,6 +199,11 @@ class PCLights(threading.Thread):
             if not exe:
                 self.status = "PC lighting: OpenRGB is not installed (openrgb.org)"
                 return False
+            if openrgb_pids() and self.started_server is None:
+                # your own OpenRGB is open (maybe as administrator): don't start a second one that
+                # would take its port; it needs its SDK server on
+                self.status = "PC lighting: OpenRGB is open; turn on its SDK server (SDK Server tab → Start Server)"
+                return False
             if not self.s.get("pc_lights_autostart", True):
                 self.status = "PC lighting: start OpenRGB with its SDK server on"
                 return False
@@ -175,6 +227,7 @@ class PCLights(threading.Thread):
             return False
         self.client = OpenRGBClient("127.0.0.1", PORT, name="RAVE")
         self.devices = []
+        self._orig_cols = {}
         for d in self.client.devices:
             names = [m.name.lower() for m in d.modes]
             if "direct" not in names:
@@ -182,11 +235,33 @@ class PCLights(threading.Thread):
             zones = [(z, len(z.leds)) for z in d.zones if len(z.leds) > 0]
             if zones:
                 self.devices.append((d, d.active_mode, zones))
+                self._orig_cols[d.id] = list(d.colors)    # Direct-mode devices get these back
         self._taken = False
         self._last_cols = {}
+        hints = []
+        pids = openrgb_pids()
+        if pids and not any(is_elevated(p) for p in pids):
+            hints.append("RGB RAM needs OpenRGB running as administrator")
+        for d in self.client.devices:                     # a board whose ARGB headers are all unsized
+            argb = [z for z in d.zones if "addressable" in z.name.lower()]
+            if argb and all(len(z.leds) == 0 for z in argb):
+                hints.append("ARGB fan headers have no LED count set in OpenRGB (Resize zone)")
+        self.hint = "; ".join(hints)
         if not self.devices:
             self.status = "PC lighting: OpenRGB found no controllable devices"
         return True
+
+    def _layout_changed(self) -> bool:
+        """Did a zone get resized in OpenRGB since we connected? Then reconnect and use it."""
+        try:
+            from openrgb import OpenRGBClient
+            probe = OpenRGBClient("127.0.0.1", PORT, name="RAVE layout check")
+            now = {(d.name, d.id): tuple(len(z.leds) for z in d.zones) for d in probe.devices}
+            probe.disconnect()
+        except Exception:
+            return False
+        before = {(d.name, d.id): tuple(len(z.leds) for z in d.zones) for d in self.client.devices}
+        return now != before
 
     def _drop(self):
         try:
@@ -211,6 +286,8 @@ class PCLights(threading.Thread):
         for d, orig, _ in self.devices:
             try:
                 d.set_mode(orig)
+                if d.modes[orig].name.lower() == "direct" and self._orig_cols.get(d.id):
+                    d.set_colors(self._orig_cols[d.id])        # it had no effect of its own: old colours
             except Exception:
                 pass
         self._taken = False
@@ -219,13 +296,28 @@ class PCLights(threading.Thread):
         from openrgb.utils import RGBColor
         gain = float(self.s.get("pc_lights_brightness", 1.0))
         img = np.clip(np.asarray(img, np.float32), 0, 1)
+        # auto level: the strip keeps a lot of dark space and small parts (RAM, GPU bar) sit behind
+        # glass, so scale the show up to its recent peak (max 3x); the beat contrast stays
+        now = time.time()
+        dt, self._t = min(0.5, now - self._t), now
+        self._peak = max(float(img.max()), self._peak * float(np.exp(-dt / 4.0)), 0.05)
+        img = np.clip(img * min(3.0, 0.95 / self._peak), 0, 1)
+        # several devices of one kind (two RAM sticks...) split the strip between them, left to right
+        kinds = {}
+        for d, _, _ in self.devices:
+            kinds.setdefault(d.type, []).append(d.id)
         for d, _, zones in self.devices:
+            same = kinds[d.type]
+            src = img
+            if len(same) > 1:
+                k, K = same.index(d.id), len(same)
+                src = img[k * len(img) // K:(k + 1) * len(img) // K]
             cols = []
             for z, n in zones:
-                part = _dominant(img)[None, :].repeat(n, 0) if n == 1 else _resample(img, n)
+                part = _dominant(src)[None, :].repeat(n, 0) if n == 1 else _resample(src, n)
                 cols.append(part)
             c = np.concatenate(cols) if cols else np.zeros((0, 3))
-            out = np.clip(np.power(c * gain, 2.2) * 255 + 0.5, 0, 255).astype(np.uint8)
+            out = np.clip(np.power(c * gain, 1.8) * 255 + 0.5, 0, 255).astype(np.uint8)
             key = d.id
             if key in self._last_cols and np.array_equal(self._last_cols[key], out):
                 continue
