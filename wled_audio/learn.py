@@ -85,6 +85,37 @@ class Recorder:
         self.bdb[i] = bdb
         self.n = i + 1
 
+    def realign(self, hops: int):
+        """Shift the recording onto the song's timeline: +hops = the recording fell behind
+        (a gap in the audio stream): repeat the last hop; -hops = it ran ahead: drop hops."""
+        if hops > 0:
+            k = min(hops, MAX_HOPS - self.n)
+            if k <= 0 or self.n == 0:
+                return
+            i = self.n - 1
+            for arr in (self.bands, self.vol, self.flux, self.fkick, self.flags, self.kstr, self.ldb, self.bdb):
+                arr[self.n:self.n + k] = arr[i]
+            self.flags[self.n:self.n + k] = 0          # no fake hits in the filler
+            self.n += k
+            if self.sr:
+                self._audio.append(np.zeros(k * (self.sr // HOP_RATE), np.int16))
+                self._audio_n += k * (self.sr // HOP_RATE)
+        elif hops < 0:
+            k = min(-hops, self.n)
+            self.n -= k
+            if self.sr and self._audio:
+                cut = k * (self.sr // HOP_RATE)
+                while cut > 0 and self._audio:
+                    last = self._audio[-1]
+                    if len(last) <= cut:
+                        cut -= len(last)
+                        self._audio_n -= len(last)
+                        self._audio.pop()
+                    else:
+                        self._audio[-1] = last[:-cut]
+                        self._audio_n -= cut
+                        cut = 0
+
     @property
     def seconds(self) -> float:
         return self.n / HOP_RATE
@@ -757,6 +788,9 @@ class SongLearner:
         self._bs = np.zeros(NB, np.float32)
         self._vol = 0.0
         self.lock = threading.Lock()
+        self._learn_ctx = None         # (title, analyzer, duration, started) for a late recording start
+        self._last_d = None            # last offset between the player's position and the recording
+        self._threads: list[threading.Thread] = []
 
     # ---- library
     @staticmethod
@@ -802,10 +836,21 @@ class SongLearner:
                 sg.pos0 > 5.0 or sg.meta["seconds"] < 60
                 or (sg.meta.get("duration", 0) > 0 and sg.end < sg.meta["duration"] - 10))   # stopped early
             if sg is None or partial:
+                dur = duration or (sg.meta.get("duration", 0) if sg else 0)
+                self._learn_ctx = (title, analyzer, dur, time.time())
+                self._last_d = None
                 pos0 = media_pos if media_pos is not None else 0.0
                 if pos0 < 5.0:
-                    self.rec = Recorder(key, title, pos0, duration or (sg.meta.get("duration", 0) if sg else 0))
+                    self.rec = Recorder(key, title, pos0, dur)
                     analyzer.recorder = self.rec
+                else:
+                    # the player may still report the previous track's position for a moment:
+                    # check_recording starts the recording once the new track's position is in
+                    self.status = "waiting for the song's position to start learning"
+            else:
+                self._learn_ctx = None
+        else:
+            self._learn_ctx = None
 
     def finish_song(self, analyzer, genre_results, bass_idx, treble_idx, online=None):
         rec, self.rec = self.rec, None
@@ -817,23 +862,55 @@ class SongLearner:
             return                              # we already know more of this song
 
         def work():
-            self.analyzing += 1
             try:
                 save_song(analyze(rec, bass_idx, treble_idx, list(genre_results), online))
+                self.status = f"learned: {rec.title}"
             except Exception as e:
                 self.status = f"learning failed: {e}"
             finally:
                 self.analyzing -= 1
-        threading.Thread(target=work, daemon=True).start()
+        self.analyzing += 1
+        th = threading.Thread(target=work, daemon=True)
+        self._threads = [t for t in self._threads if t.is_alive()] + [th]
+        th.start()
+
+    def wait_saved(self, timeout: float = 20.0):
+        """Let songs that are still being analysed finish saving (called when the app closes)."""
+        end = time.time() + timeout
+        for th in list(self._threads):
+            th.join(max(0.0, end - time.time()))
 
     def check_recording(self, media_pos, playing):
-        """Abort the recording when the user seeks (the timeline no longer matches)."""
-        r = self.rec
-        if r is None or media_pos is None or not playing:
+        """Keep the recording on the song's timeline.
+        * A seek (the player's position jumps) stops it: that recording no longer matches.
+        * A slow difference (a gap in the audio stream, a quiet start without audio data)
+          is corrected by padding / trimming the recording, instead of throwing it away.
+        * A recording that couldn't start at the song change (stale position) starts here."""
+        if media_pos is None or not playing:
             return
-        if abs(media_pos - r.song_time()) > 2.5 and r.seconds > 3:
+        r = self.rec
+        ctx = self._learn_ctx
+        if r is None:
+            if ctx is not None and media_pos < 4.0 and time.time() - ctx[3] < 8.0:
+                title, analyzer, dur, _ = ctx
+                self.rec = Recorder(self.key, title, media_pos, dur)
+                analyzer.recorder = self.rec
+                self.status = ""
+                self._last_d = None
+            return
+        d = media_pos - r.song_time()
+        last, self._last_d = self._last_d, d
+        if last is not None and abs(d - last) > 2.5 and r.seconds > 3:
             r.aborted = "seek"
             self.rec = None
+            self._learn_ctx = None
+            if ctx is not None:
+                ctx[1].recorder = None
+            self.status = "skipped within the song: learning stops for this play"
+            return
+        if abs(d) > 0.08:                                   # creep back onto the timeline
+            r.realign(int(round(d * HOP_RATE)))
+            self._last_d = media_pos - r.song_time()
 
     # ---- live
     def set_preview(self, pv):

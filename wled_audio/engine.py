@@ -448,5 +448,6 @@ class Engine(threading.Thread):
                                           self.genre.tracker.online))
                 except Exception:
                     pass
+        self.learner.wait_saved()            # songs still being analysed: let them finish saving
         if self.capture:
             self.capture.close()
