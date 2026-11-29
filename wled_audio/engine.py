@@ -204,7 +204,8 @@ class Engine(threading.Thread):
             return
         tr = self.genre.tracker
         if res.get("genre") is not None and self.director.mode != "genre":
-            tr.update(res["genre"])                  # clean full-quality audio: strong early evidence
+            res["genre"].source = "preview"          # clean full-quality audio: strong early evidence
+            tr.update(res["genre"])
         if self.analyzer is not None:
             self.analyzer.seed_tempo(res.get("bpm", 0))
         self.learner.set_preview(res["song"])
@@ -323,7 +324,7 @@ class Engine(threading.Thread):
             self._silent_since = None
         silent_for = (now - self._silent_since) if self._silent_since else 0.0
         mode = self.s["silence"]
-        idle_look = silent_for > 1.0
+        idle_look = silent_for > 3.0               # shorter stops: blackout + hit (director)
 
         g: GenreResult = self.genre.tracker.result
         self.director.update(f, dt, g, silent_look=idle_look)
@@ -365,7 +366,7 @@ class Engine(threading.Thread):
                 x = np.clip(grey + (x - grey) * sat, 0, 1)
             x = x * self.s["brightness"]
             if idle_look and mode == "off":
-                x = x * max(0.0, 1.0 - (silent_for - 1.0))
+                x = x * max(0.0, 1.0 - (silent_for - 3.0))
             return x
 
         img, top = post(img), post(top)

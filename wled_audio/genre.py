@@ -523,11 +523,11 @@ class GenreTracker:
 
     def update(self, r: GenreResult):
         age = time.time() - self.song_start
-        if r.source == "ai":
+        if r.source in ("ai", "preview"):
             self.song_results.append((dict(r.scores), r.music_p, r.speech_p, r.energy, r.valence))
             if getattr(r, "styles", None):
                 self.last_styles = list(r.styles)
-        talk = r.source == "ai" and (r.music_p < 0.2 or (r.speech_p > 0.35 and r.speech_p > r.music_p)
+        talk = r.source in ("ai", "preview") and (r.music_p < 0.2 or (r.speech_p > 0.35 and r.speech_p > r.music_p)
                                      or r.evidence < 0.03)
         if not talk and getattr(self, "online", None):
             r.scores = self._blend(r.scores)

@@ -47,6 +47,8 @@ class Features:
     beat_conf: float = 0.0
     beat_phase: float = 0.0     # 0..1 within the current beat
     beat_count: int = 0
+    downbeat: bool = False      # this beat is the "1" of a bar (switches happen here)
+    bar_beat: int = 0           # 0..3: position of the current beat in its bar
     # structure
     intensity: float = 0.5      # loudness relative to the recent song average
     section: str = "quiet"      # quiet / normal / breakdown / build / drop
@@ -67,7 +69,7 @@ class Features:
     @property
     def pulse(self) -> bool:
         """Best 'hit' signal: tracked beat when confident, else raw kick."""
-        return self.beat if self.beat_conf >= 0.22 else self.kick
+        return self.beat if self.beat_conf >= 0.35 else self.kick
 
     @property
     def beat_period(self) -> float:
@@ -146,6 +148,8 @@ class Analyzer:
         self.out_phase = 0.0
         self._lp_prev = 0.0
         self.beat_count = 0
+        self.bar_acc = np.zeros(4)      # bass/kick energy per beat position -> which beat is the "1"
+        self.bar_offset = 0
         self.hops = 0
         # structure
         self.e_short = self.e_long = -40.0
@@ -174,7 +178,7 @@ class Analyzer:
 
     @staticmethod
     def _new_events():
-        return dict(onset=False, kick=False, snare=False, hihat=False, beat=False, drop=False,
+        return dict(onset=False, kick=False, snare=False, hihat=False, beat=False, drop=False, downbeat=False,
                     kick_strength=0.0, onset_strength=0.0)
 
     # ---------------------------------------------------------------- processing
@@ -264,6 +268,8 @@ class Analyzer:
         if s_kick:
             ev["kick"] = True
             ev["kick_strength"] = max(ev["kick_strength"], s_kick)
+            k = (self.beat_count + (1 if self.out_phase > 0.5 else 0)) % 4   # nearest beat position
+            self.bar_acc[k] += s_kick
         s_sn = self._onset("snare", flux_snare, 1.5, 0.12, 0.6)
         if s_sn:
             ev["snare"] = True
@@ -286,6 +292,13 @@ class Analyzer:
             self.beat_count += 1
             if not self.silent:
                 ev["beat"] = True
+                # the "1" of the bar is the beat position where the kicks land hardest, on average
+                self.bar_acc *= 0.985
+                best = int(np.argmax(self.bar_acc))
+                if self.bar_acc[best] > 1.15 * self.bar_acc[self.bar_offset]:
+                    self.bar_offset = best
+                if (self.beat_count - self.bar_offset) % 4 == 0:
+                    ev["downbeat"] = True
         self._lp_prev = lp
         self.out_phase = lp
 
@@ -494,7 +507,8 @@ class Analyzer:
             mid=float(b[self.mid_idx].mean()) if len(self.mid_idx) else 0.0,
             treble=float(b[self.treble_idx].mean()) if len(self.treble_idx) else 0.0,
             bpm=self.bpm, beat_conf=float(self.beat_conf), beat_phase=float(self.out_phase),
-            beat_count=self.beat_count, intensity=float(self.intensity), section=self.section,
+            beat_count=self.beat_count, bar_beat=(self.beat_count - self.bar_offset) % 4,
+            intensity=float(self.intensity), section=self.section,
             section_age=self.t - self.section_t,
             part=self.part, part_age=self.t - self.part_t, song_age=self.t - self.song_t0,
             chroma=self.chroma.copy(), centroid=float(self.centroid), **ev,

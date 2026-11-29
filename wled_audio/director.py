@@ -134,6 +134,11 @@ TRUSS_CALM = {                     # ambient, ballads, jazz, classical: no blind
     "build": ["Sunrise", "Haze Beams"],
     "drop": ["Spotlights", "Sunrise"],
 }
+# how much energy each part has: up = hard cut on the 1, down = dip through dark, same = wipe
+ROLE_ENERGY = {"": 0.2, "idle": 0.0, "intro": 0.2, "breakdown": 0.3, "verse": 0.5, "build": 0.7, "chorus": 0.8,
+               "drop": 1.0}
+# extra brightness on the kick, per part (verses breathe, choruses and drops punch)
+KICK_ACCENT = {"verse": 0.08, "build": 0.12, "chorus": 0.18, "drop": 0.25}
 TOP_LEVEL = {"intro": 0.45, "verse": 0.6, "chorus": 1.0, "breakdown": 0.5, "build": 0.6, "drop": 1.0, "idle": 1.0}
 
 
@@ -181,6 +186,19 @@ class Director:
         self.level = 0.8
         self.mood = (0.0, 0.0)
         self.scene: str | None = None   # concert scene (scenes.py) for this song
+        self.trans = "fade"             # current transition: cut | dip | wipe | fade
+        self.pending_role: str | None = None
+        self.pending_beats = 0
+        self.pending_t = 0.0
+        self.committed = False          # the song's theme is decided (once, maybe one correction)
+        self.commits = 0
+        self._last_ai = None
+        self.relook = False             # re-cue the current part with the (new) theme on the next 1
+        self.bars_in_role = 0
+        self.var_target = 0.0           # colour step on long parts (no new effect)
+        self.var_cur = 0.0
+        self.kenv = 0.0
+        self.was_silent = False
         self.song_groups: dict = {}     # learned song: movement colour groups
         self.cur_group = -1
         self.hit = 0.0                  # blinder overlay
@@ -273,16 +291,15 @@ class Director:
             return                                       # keep the show stable once it is running
         self.scene = key
         t = self.theme
-        if t is None or t.edited:
+        if t is None or t.edited or t.stored:
             return
-        self._rebuild(t.genre, *self.mood, reason=f"scene: {self.scene_title()}", fade=1.0)
-        self.theme.scene = key
-        if t.confirmed or t.stored:
-            self.theme.confirmed = True
-            self.store.put(self.theme)
+        if self.committed and self.commits >= 2:
+            return                                       # the show already had its one correction
+        if self.committed:
+            self._commit(t.genre, *self.mood, reason=f"scene: {self.scene_title()}")
 
     # ------------------------------------------------------------- transitions
-    def _switch(self, name: str, fade: float, reason: str):
+    def _switch(self, name: str, fade: float, reason: str, kind: str = "fade"):
         self.reason = reason
         if name == self.cur_name:
             return
@@ -290,6 +307,11 @@ class Director:
         self.cur_name = name
         self.fade_t = 0.0
         self.fade_len = max(0.03, fade)
+        self.trans = kind
+
+    @staticmethod
+    def _beats(n: float, bpm: float) -> float:
+        return n * 60.0 / max(60.0, min(200.0, bpm or 120.0))
 
     def _set_palette(self, name: str, fade: float):
         if name == self.pal_name:
@@ -321,6 +343,9 @@ class Director:
         self.cur_group = -1
         self.role_idx = {}
         self.role = ""
+        self.pending_role, self.relook = None, False
+        self.committed, self.commits, self._last_ai = False, 0, None
+        self.bars_in_role, self.var_target, self.var_cur = 0, 0.0, 0.0
         stored = self.store.get(key) if (key and self.mode != "genre") else None
         self.scene = (stored.scene or None) if stored else None
         if stored:
@@ -328,6 +353,7 @@ class Director:
             self.genre = stored.genre
             self.store.put(stored)             # bump play count
             self.reason = "remembered theme"
+            self.committed = True
         else:
             genre = self._theme_genre(self.last_genre)
             self.theme = make_theme(key, genre, self.profile(genre), *self.mood,
@@ -346,10 +372,21 @@ class Director:
         self.theme.group_palettes = {}
         self._ensure_group_palettes()
         self.genre = genre
-        self.role = ""                     # re-cue the current part
         self.reason = reason
-        if not self.lock_palette:
+        self.relook = self.role not in ("", "idle")   # swap the look on the next downbeat
+        if not self.lock_palette and not self.relook:
             self._set_palette(self.theme.palette, fade)
+
+    def _commit(self, genre: str, energy: float, valence: float, reason: str):
+        """Decide the song's theme (the first time, or its one correction)."""
+        t = self.theme
+        if t is None or t.edited or t.stored:
+            self.committed = True
+            return
+        if genre != t.genre or self.scene != (t.scene or None) or not self.committed:
+            self._rebuild(genre, energy, valence, reason=reason)
+        self.committed = True
+        self.commits += 1
 
     def set_song_groups(self, groups: dict):
         """A learned song's movement groups: give each its colour (kept with the theme)."""
@@ -384,8 +421,10 @@ class Director:
         t = self.theme
         if t is None:
             return
-        if t.genre != genre and not t.edited:
-            self._rebuild(genre, energy, valence, reason=f"learned style: {genre}", fade=0.8)
+        if not t.edited and not t.stored and (t.genre != genre or not self.committed) and self.commits < 2:
+            self._commit(genre, energy, valence, reason=f"learned style: {genre}")
+        else:
+            self.committed = True
         self.theme.confirmed = True
         self.store.put(self.theme)
 
@@ -405,11 +444,23 @@ class Director:
             self.last_genre = g.genre
         age = time.time() - self.song_start
         if t.stored or t.edited:
+            self.committed = True
             return
-        if age < LOCK_SECONDS and g.genre != t.genre:
-            self._rebuild(g.genre, g.energy, g.valence, reason=f"style → {g.genre}")
+        strong = g.source in ("learned", "online", "preview")
+        if g.updated != getattr(self, "_seen_upd", None):
+            self._seen_upd = g.updated
+            if not self.committed:
+                # commit when the evidence is good: preview / online / learned, two AI checks that
+                # agree, or after 12 s with whatever we have
+                if g.genre and g.genre != "none" and (strong or g.genre == self._last_ai or age > 12):
+                    self._commit(g.genre, g.energy, g.valence, reason=f"style: {g.genre}")
+                elif g.genre == "none" and age > 12:
+                    self._commit("none", g.energy, g.valence, reason="no clear music")
+                self._last_ai = g.genre
+            elif (strong and self.commits < 2 and age < LOCK_SECONDS and g.genre not in ("none", t.genre)):
+                self._commit(g.genre, g.energy, g.valence, reason=f"style corrected: {g.genre}")
             t = self.theme
-        if not t.confirmed and (g.genre != "none" or age > LOCK_SECONDS) and age > 8:
+        if not t.confirmed and self.committed and age > 8:
             t.confirmed = True
             t.energy, t.valence = g.energy, g.valence
             self.store.put(t)
@@ -505,11 +556,8 @@ class Director:
                 info = self.song_groups.get(f.movement, {})
                 # sudden changes snap (0.25 s), journey steps glide (2.5 s)
                 fade = 2.5 if (info.get("ramp") and f.movement_sharp <= 0.2) else 0.25 + 0.75 * (1 - f.movement_sharp)
-                self._set_palette(self._wanted_palette(), fade)
-                if prev_g >= 0 and f.movement_sharp > 0.4 and self.role in ("verse", "chorus"):
-                    self.role_idx[self.role] = self.role_idx.get(self.role, 0) + 1   # re-cue too
-                    self._switch(self._cue(self.role), 0.15, "new movement")
-            elif self._wanted_palette() != self.pal_name and self.pal_mix >= 1.0:
+                self._set_palette(self._wanted_palette(), fade)   # a new movement recolours, same look
+            elif self._wanted_palette() != self.pal_name and self.pal_mix >= 1.0 and not self.relook:
                 self._set_palette(self._wanted_palette(), 0.8)
 
         if self.mode == "effect":
@@ -520,34 +568,69 @@ class Director:
 
         self._follow_genre(g)
         prof = self.profile()
-        role = self._role_for(f, silent_look)
-        if role != self.role:
-            fade = {"drop": 0.04, "build": 0.5, "idle": 2.0}.get(role, prof.fade)
-            if self.role == "drop" and role != "drop":
-                fade = max(0.6, prof.fade)
-            prev, self.role = self.role, role
-            self.role_beats = 0
-            if prof.hits and prev in ("verse", "intro", "breakdown", "build") and role in ("chorus", "drop"):
-                self.hit = 1.0 if role == "drop" else 0.75
-            self._switch(self._cue(role), fade, {"": self.reason}.get(prev, f"{role}"))
-            return
+        want = self._role_for(f, silent_look)
+        bar = self._beats(4, f.bpm)
+
+        if want != self.role:
+            # a learned song changes part exactly on its bar line; drops land now; live changes must
+            # hold for a beat and then wait for the next "1" (or ~2 bars without a clear downbeat)
+            if want != self.pending_role:
+                self.pending_role, self.pending_beats, self.pending_t = want, 0, self._clock
+            if f.beat:
+                self.pending_beats += 1
+            now = (self.role == "" or want in ("drop", "idle") or f.learned
+                   or (f.downbeat and self.pending_beats >= 1)
+                   or self.pending_beats >= 9 or self._clock - self.pending_t > 2.2 * bar)
+            if now:
+                self._apply_role(want, prof, f)
+                return
+        else:
+            self.pending_role = None
+
+        if self.relook and (f.downbeat or f.beat_conf < 0.2):      # new theme: swap on the 1
+            self.relook = False
+            self._switch(self._cue(self.role), bar, self.reason, "wipe")
+            if not self.lock_palette:
+                self._set_palette(self._wanted_palette(), bar)
+
         if f.accent and prof.hits and self.mode != "effect":
             self.hit = max(self.hit, 0.6)          # learned accent: blinder hit
 
-        # a long verse/chorus alternates between its two cues on a phrase boundary
-        if f.beat:
-            self.role_beats += 1
-        cues = self.theme.roles.get(role, []) if self.theme else []
-        if role in ("verse", "chorus") and len(cues) > 1 and self.role_beats >= prof.bars * 4 \
-                and f.beat and f.beat_count % 4 == 0:
-            self.role_idx[role] = self.role_idx.get(role, 0) + 1
-            self.role_beats = 0
-            self._switch(self._cue(role), prof.fade, f"{role} · phrase")
+        # long parts don't change effect: every 16 bars the colours take a step instead
+        if f.downbeat:
+            self.bars_in_role += 1
+            if self.role in ("verse", "chorus", "drop") and self.bars_in_role % 16 == 0:
+                self.var_target += 0.18
+
+    def _apply_role(self, role: str, prof, f: Features):
+        prev, self.role = self.role, role
+        self.pending_role = None
+        self.bars_in_role = 0
+        self.relook = False
+        de = ROLE_ENERGY.get(role, 0.5) - ROLE_ENERGY.get(prev, 0.5)
+        if prev == "":
+            kind, beats = "fade", 6                    # the song starts: fade the look up
+        elif role == "idle":
+            kind, beats = "fade", 8
+        elif de > 0.15:
+            kind, beats = "cut", 0                     # energy up: hard cut on the 1
+            if prof.hits and role in ("chorus", "drop"):
+                self.hit = 1.0 if role == "drop" else 0.75
+        elif de < -0.15:
+            kind, beats = "dip", (4 if prof.hits else 8)   # energy down: dip through dark
+        else:
+            kind, beats = "wipe", 2                    # same energy: wipe from centre stage
+        fade = max(0.05, self._beats(beats, f.bpm))
+        self._switch(self._cue(role), fade, {"": self.reason}.get(prev, role), kind)
+        if not self.lock_palette and self._wanted_palette() != self.pal_name:
+            self._set_palette(self._wanted_palette(), max(0.3, fade))
 
     def render(self, f: Features, dt: float, ctx: dict) -> np.ndarray:
         prof = self.profile()
         self.shift = (self.shift + dt * 0.002 * (1 + f.intensity)) % 1.0
-        ctx = dict(ctx, shift=self.shift, speed=prof.speed * ctx.get("speed", 1.0),
+        bar = self._beats(4, f.bpm)
+        self.var_cur += (self.var_target - self.var_cur) * min(1.0, dt * 3.0 / bar)   # colour step glides over a bar
+        ctx = dict(ctx, shift=(self.shift + self.var_cur) % 1.0, speed=prof.speed * ctx.get("speed", 1.0),
                    fire_native=prof.fire_native)
         if self.pal_mix < 1.0:
             self.pal_mix = min(1.0, self.pal_mix + dt / self._pal_fade)
@@ -556,8 +639,16 @@ class Director:
         if self.prev_name and self.fade_t < 1.0:
             self.fade_t = min(1.0, self.fade_t + dt / self.fade_len)
             old = self.effect(self.prev_name).render(f, dt, pal, ctx)
-            a = self.fade_t * self.fade_t * (3 - 2 * self.fade_t)
-            cur = old * (1 - a) + cur * a
+            a = self.fade_t
+            sm = lambda x: x * x * (3 - 2 * x)
+            if self.trans == "dip":                      # old look down to dark, new look up
+                cur = old * (1 - sm(min(1.0, 2 * a))) if a < 0.5 else cur * sm(2 * a - 1)
+            elif self.trans == "wipe":                   # new look spreads out from centre stage
+                dc = np.abs(np.linspace(-1.0, 1.0, len(cur), dtype=np.float32))
+                m = np.clip((a * 1.25 - dc) / 0.25, 0, 1)[:, None]
+                cur = old * (1 - m) + cur * m
+            else:
+                cur = old * (1 - sm(a)) + cur * sm(a)
         # verses sit a little lower so choruses and drops hit harder
         target = ROLE_LEVEL.get(self.role, 0.85) if self.mode != "effect" else 1.0
         # learned song: hold your breath for the last beat before a drop, then hit it at full power
@@ -565,8 +656,20 @@ class Director:
             target = 0.1
         if f.drop:
             self.level = 1.0
-        self.level += (target - self.level) * min(1.0, dt * (8 if target > self.level else 1.5))
-        out = cur * self.level
+        # a stop in the music: blackout; when the band comes back in: hit it
+        if f.silent and self.role != "idle" and self.mode != "effect":
+            target = 0.03
+            self.was_silent = True
+        elif self.was_silent:
+            self.was_silent = False
+            self.level = target
+            if prof.hits:
+                self.hit = max(self.hit, 0.8)
+        self.level += (target - self.level) * min(1.0, dt * (8 if target > self.level else 2.5))
+        # the kick drives the dimmer a little (more in choruses and drops)
+        self.kenv = 1.0 if f.kick else self.kenv * float(np.exp(-dt / 0.12))
+        acc = KICK_ACCENT.get(self.role, 0.0) * (1.0 if prof.hits else 0.4) if self.mode != "effect" else 0.0
+        out = cur * self.level * (1.0 - 0.4 * acc + acc * self.kenv)
         self._clock += dt
         top = self._render_top(f, dt, pal, ctx) if self.has_top else None
         if self.hit > 0.01:                     # warm white blinder hit fading like hot lamps

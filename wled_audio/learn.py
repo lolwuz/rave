@@ -869,6 +869,12 @@ class SongLearner:
         f.onset_strength = 0.8 if f.onset else 0.0
         f.beat, f.drop, f.beat_phase, f.bpm, f.beat_conf = beat, drop, float(phase), float(bpm), 1.0
         f.beat_count = int(bi)
+        dbs = sg.downbeats
+        eps = 2e-3                        # downbeats are float32; sections float64: same frame
+        f.downbeat = bool(len(dbs) and np.any((dbs > tp + eps) & (dbs <= t + eps)))
+        di = int(np.searchsorted(dbs, t)) - 1
+        if di >= 0 and 0 < bi < len(sg.beats):
+            f.bar_beat = int(np.clip(round((sg.beats[bi - 1] - dbs[di]) / max(1e-3, 60.0 / max(f.bpm, 40.0))), 0, 3))
         f.intensity = sg.inten[i1] / 255.0
         f.section, f.section_age = section, age
         f.part, f.part_age = ("chorus" if role == "chorus" else "verse"), age
