@@ -31,6 +31,7 @@ DEFAULTS = dict(
     pc_lights="follow",          # PC RGB through OpenRGB: follow | off | leave
     pc_lights_autostart=True,     # start OpenRGB (hidden, SDK server) when it isn't running
     pc_lights_brightness=1.0,
+    close_to_tray=True,           # the window's X hides RAVE to the tray; Quit is in the tray menu
     sensitivity=1.0,
     speed=1.0,
     saturation=1.0,

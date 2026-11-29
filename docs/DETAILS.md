@@ -27,6 +27,7 @@ Start: double-click **`RAVE.pyw`** (or the RAVE shortcut on the desktop / in the
 
 - **Auto / Style / Effect**: fully automatic, lock a style, or lock one effect (optionally with a fixed palette).
 - **Sync delay**: delays the lights to line up with wireless headphones or speakers that lag.
+- **Start with Windows** and **Close to the tray**: RAVE starts quietly in the system tray when you sign in, and the window's close button keeps the lights running there. The tray icon opens RAVE, switches Screen / Music / Off and quits it. Starting RAVE again while it runs just brings the window back.
 - **When there is no sound**: hand back to WLED (default), dim idle glow, or fade to black.
 - Settings are saved in `%APPDATA%\WLEDAudio\settings.json`.
 

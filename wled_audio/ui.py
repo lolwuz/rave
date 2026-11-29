@@ -9,7 +9,8 @@ import time
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap)
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget
 from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, ExpandLayout, FluentIcon, FluentWindow, InfoBar,
                             InfoBarPosition, LineEdit, MessageBox, NavigationItemPosition, PrimaryPushButton,
                             ProgressBar, PushButton, ScrollArea, SegmentedWidget, SettingCard, SettingCardGroup,
@@ -653,6 +654,7 @@ class MainWindow(FluentWindow):
             key = "music" if self.settings.get("source") == "music" else "screen"
         if p.currentRouteKey() != key:
             p.setCurrentItem(key)
+        self._sync_tray()
 
     def _build_screen(self):
         from .screen import list_monitors
@@ -919,6 +921,18 @@ class MainWindow(FluentWindow):
         self.sil_combo.currentTextChanged.connect(lambda t: self._set_value("silence", SILENCE_OPTS[t]))
         g.addSettingCard(card_with("PAUSE", "When there is no sound", "What the strip does during silence",
                                    self.sil_combo))
+        from . import winstart
+        self.autostart_sw = SwitchButton(pg.view)
+        self.autostart_sw.setChecked(winstart.is_enabled())
+        self.autostart_sw.checkedChanged.connect(self._set_autostart)
+        g.addSettingCard(card_with("POWER_BUTTON", "Start with Windows",
+                                   "RAVE starts quietly in the system tray when you sign in", self.autostart_sw))
+        self.tray_sw = SwitchButton(pg.view)
+        self.tray_sw.setChecked(bool(self.settings.get("close_to_tray", True)))
+        self.tray_sw.checkedChanged.connect(lambda c: self._set_value("close_to_tray", bool(c)))
+        g.addSettingCard(card_with("MINIMIZE", "Close to the tray",
+                                   "The window's close button keeps the lights running in the tray; "
+                                   "quit from the tray icon's menu", self.tray_sw))
         g = pg.group("Song learning")
         self.learn_sw = SwitchButton(pg.view)
         self.learn_sw.setChecked(bool(self.settings.get("learn_songs", True)))
@@ -1162,11 +1176,92 @@ class MainWindow(FluentWindow):
                             duration=2500)
 
     def closeEvent(self, e):
+        tray = getattr(self, "tray", None)
+        if (not getattr(self, "_quitting", False) and tray is not None and tray.isVisible()
+                and self.settings.get("close_to_tray", True)):
+            e.ignore()                                  # keep running: the lights stay on
+            self.hide()
+            save_settings(self.settings)
+            if not self.settings.get("_tray_hint_shown"):
+                self.settings["_tray_hint_shown"] = True
+                tray.showMessage("RAVE keeps running", "The lights stay on. Open RAVE or quit it from this icon.",
+                                 app_icon(), 4000)
+            return
+        self.shutdown()
+        super().closeEvent(e)
+        QApplication.instance().quit()
+
+    def shutdown(self):
+        """Stop everything once (window quit, tray Quit, or Windows signing out)."""
+        if getattr(self, "_shut", False):
+            return
+        self._shut = True
         self.timer.stop()
         self.vis_page.shutdown()
         save_settings(self.settings)
         self.engine.stop()
-        super().closeEvent(e)
+        if getattr(self, "tray", None) is not None:
+            self.tray.hide()
+
+    # --------------------------------------------------------------------- tray
+    def build_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = None
+            return
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        menu = QMenu()
+        act_open = QAction("Open RAVE", menu)
+        act_open.triggered.connect(self.show_from_tray)
+        menu.addAction(act_open)
+        menu.addSeparator()
+        self.tray_modes = {}
+        grp = QActionGroup(menu)
+        for key, text in (("screen", "Screen"), ("music", "Music"), ("off", "Off")):
+            a = QAction(text, menu, checkable=True)
+            a.triggered.connect(lambda _=False, k=key: self._set_power(k))
+            grp.addAction(a)
+            menu.addAction(a)
+            self.tray_modes[key] = a
+        menu.addSeparator()
+        act_quit = QAction("Quit RAVE", menu)
+        act_quit.triggered.connect(self.quit_app)
+        menu.addAction(act_quit)
+        self.tray_menu = menu
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+        self._sync_tray()
+
+    def _tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            if self.isVisible() and not self.isMinimized():
+                self.hide()
+            else:
+                self.show_from_tray()
+
+    def show_from_tray(self):
+        self.show()
+        self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
+
+    def _sync_tray(self):
+        if getattr(self, "tray", None) is None:
+            return
+        key = "off" if not self.settings.get("streaming", True) else \
+            ("music" if self.settings.get("source") == "music" else "screen")
+        self.tray_modes[key].setChecked(True)
+        self.tray.setToolTip(f"RAVE · {dict(screen='Screen light', music='Music light show', off='Off')[key]}")
+
+    def _set_autostart(self, on):
+        from . import winstart
+        if not winstart.set_enabled(bool(on)):
+            InfoBar.error("Start with Windows", "Couldn't change the Windows startup entry", parent=self,
+                          position=InfoBarPosition.TOP_RIGHT, duration=3000)
 
     # --------------------------------------------------------------------- refresh
     def resizeEvent(self, ev):
@@ -1414,8 +1509,32 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RAVE.LightShow")
     except Exception:
         pass
+    # one RAVE at a time: a second start (e.g. the shortcut while RAVE runs from the tray)
+    # just brings the running one to the front
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    import getpass
+    name = f"RAVE-{getpass.getuser()}"
+    probe = QLocalSocket()
+    probe.connectToServer(name)
+    if probe.waitForConnected(300):
+        probe.write(b"show")
+        probe.flush()
+        probe.waitForBytesWritten(300)
+        probe.disconnectFromServer()
+        return
+    QLocalServer.removeServer(name)                     # stale name from a crashed run
+    server = QLocalServer()
+    server.listen(name)
+
+    app.setQuitOnLastWindowClosed(False)                # hidden in the tray is still running
     setTheme(Theme.AUTO)
     setThemeColor(accent_color())
     w = MainWindow()
-    w.show()
+    w.build_tray()
+    server.newConnection.connect(lambda: (server.nextPendingConnection(), w.show_from_tray()))
+    app.aboutToQuit.connect(w.shutdown)                 # also when Windows signs out / shuts down
+    if "--tray" in sys.argv and w.tray is not None:
+        pass                                            # started with Windows: quietly in the tray
+    else:
+        w.show()
     sys.exit(app.exec())
