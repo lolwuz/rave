@@ -29,6 +29,62 @@ SPECS = {
 }
 
 
+HEAD_BASE = "https://essentia.upf.edu/models/classification-heads/"
+# small classifiers (0.5 MB each) on the Discogs-EffNet embedding: how the music *feels*
+MOOD_HEADS = ("danceability", "mood_aggressive", "mood_happy", "mood_party", "mood_relaxed",
+              "mood_sad", "mood_acoustic", "mood_electronic")
+MOOD_KEYS = tuple(h.replace("mood_", "") for h in MOOD_HEADS)
+
+
+class MoodHeads:
+    """Essentia's mood heads for Discogs-EffNet (CC BY-NC-SA 4.0, MTG / UPF)."""
+
+    def __init__(self):
+        self.sessions = []                       # (session, input name, positive class index)
+
+    @staticmethod
+    def _paths(h):
+        f = os.path.join(MODEL_DIR, "heads", f"{h}-discogs-effnet-1")
+        return f + ".onnx", f + ".json"
+
+    def present(self) -> bool:
+        return all(os.path.exists(x) for h in MOOD_HEADS for x in self._paths(h))
+
+    def download(self):
+        os.makedirs(os.path.join(MODEL_DIR, "heads"), exist_ok=True)
+        for h in MOOD_HEADS:
+            onnx, meta = self._paths(h)
+            if os.path.exists(onnx) and os.path.exists(meta):
+                continue
+            url = f"{HEAD_BASE}{h}/{h}-discogs-effnet-1"
+            urllib.request.urlretrieve(url + ".json", meta)
+            urllib.request.urlretrieve(url + ".onnx", onnx + ".part")
+            os.replace(onnx + ".part", onnx)
+
+    def load(self):
+        import onnxruntime as ort
+        o = ort.SessionOptions()
+        o.intra_op_num_threads = 1
+        o.log_severity_level = 3
+        self.sessions = []
+        for h in MOOD_HEADS:
+            onnx, meta = self._paths(h)
+            classes = json.load(open(meta, encoding="utf-8"))["classes"]
+            pos = next(i for i, c in enumerate(classes) if not c.startswith(("non", "not")))
+            sess = ort.InferenceSession(onnx, o, providers=["CPUExecutionProvider"])
+            outs = [x.name for x in sess.get_outputs()]
+            out = next((n for n in outs if "Softmax" in n or "Sigmoid" in n), outs[0])
+            self.sessions.append((sess, sess.get_inputs()[0].name, out, pos))
+
+    def predict(self, emb: np.ndarray) -> np.ndarray:
+        """emb: (patches, 1280) -> probability per mood head, averaged over the patches."""
+        res = []
+        for sess, inp, out, pos in self.sessions:
+            r = sess.run([out], {inp: emb.astype(np.float32)})[0]
+            res.append(float(np.mean(r[:, pos])))
+        return np.array(res, np.float32)
+
+
 # ----------------------------------------------------------------------------- input features
 def _hz_to_slaney(f):
     f = np.asarray(f, np.float64)
@@ -85,6 +141,8 @@ class DiscogsModel:
         self.labels: list[str] = []
         self.provider = "CPU"
         self._lock = threading.Lock()
+        self.moods: MoodHeads | None = None      # Discogs-EffNet only
+        self.emb_name = None
 
     @property
     def path(self):
@@ -129,6 +187,16 @@ class DiscogsModel:
         named = [o for o in outs if o.name in ("activations", "predictions")]
         pred = named or [o for o in outs if o.shape and o.shape[-1] == 400]
         self.out_name = pred[0].name
+        self.moods = None
+        if self.kind == "effnet":
+            emb = [o for o in outs if o.name != self.out_name and o.shape and o.shape[-1] == 1280]
+            mh = MoodHeads()
+            if emb and mh.present():
+                try:
+                    mh.load()
+                    self.moods, self.emb_name = mh, emb[0].name
+                except Exception:
+                    self.moods = None
 
     def predict(self, wav16k: np.ndarray) -> np.ndarray:
         """Average style probabilities (400) over the clip."""
@@ -143,11 +211,20 @@ class DiscogsModel:
         else:
             starts = list(range(0, len(mel) - F + 1, self.spec["hop"]))
             batch = np.stack([mel[s:s + F] for s in starts])
+        names = [self.out_name] + ([self.emb_name] if self.moods is not None else [])
         with self._lock:
-            out = self.session.run([self.out_name], {self.in_name: batch.astype(np.float32)})[0]
+            res = self.session.run(names, {self.in_name: batch.astype(np.float32)})
+        out = res[0]
         if out.min() < 0 or out.max() > 1:                       # logits -> probabilities
             out = 1.0 / (1.0 + np.exp(-out))
-        return out.mean(axis=0)
+        p = out.mean(axis=0)
+        if self.moods is not None:
+            # moods ride along after the 400 styles (one array: safe across worker threads)
+            try:
+                p = np.concatenate([p, self.moods.predict(res[1])])
+            except Exception:
+                pass
+        return p
 
     def download(self, progress_cb=None):
         os.makedirs(MODEL_DIR, exist_ok=True)
@@ -159,3 +236,8 @@ class DiscogsModel:
                 progress_cb(min(1.0, blocks * bs / total))
         urllib.request.urlretrieve(self.spec["url"] + ".onnx", tmp, hook)
         os.replace(tmp, self.path)
+        if self.kind == "effnet":
+            try:
+                MoodHeads().download()
+            except Exception:
+                pass                                             # styles work without moods

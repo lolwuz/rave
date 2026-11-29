@@ -22,7 +22,8 @@
 
 - 🎸 **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
 - 🎬 **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
-- 🧠 **Learns songs.** After one listen it knows the beat grid, structure and colour movements, and plays them **ahead of time**, so drops land on the beat.
+- 🧠 **Learns songs.** After one listen it knows the beat grid, bar lines, structure and colour movements (beats and bars by the **Beat This!** model), and plays them **ahead of time**, so drops land on the beat.
+- 🎭 **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
 - 🎧 **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
 - 🖥️ **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
 - ✨ **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen.
@@ -49,4 +50,4 @@ Needs Windows 10/11, Python 3.13 and one or more [WLED](https://kno.wled.ge) str
 
 The full story (the analysis, learning, sync, scenes and every setting) is in **[docs/DETAILS.md](docs/DETAILS.md)**.
 
-<sub>Genre models: Discogs-EffNet and MAEST by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Genre tags from MusicBrainz, previews from the Deezer API. Not affiliated with WLED, Spotify or Deezer.</sub>
+<sub>Genre and mood models: Discogs-EffNet, MAEST and the mood heads by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Beat tracking: Beat This! by CPJKU (JKU Linz), MIT. Genre tags from MusicBrainz, previews from the Deezer API. Not affiliated with WLED, Spotify or Deezer.</sub>

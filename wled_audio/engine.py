@@ -312,6 +312,8 @@ class Engine(threading.Thread):
         a.lead_s = max(0.0, lead)
         if self.s.get("source", "music") != "screen":
             f = self.learner.features(f, now, dt, lead, (a.bass_idx, a.mid_idx, a.treble_idx))
+            if f.learned and f.downbeat:
+                a.align_downbeat()          # the live tracker keeps the map's "1" after it ends
 
         # silence bookkeeping and song-change detection by gaps
         if f.silent:

@@ -163,6 +163,7 @@ class Director:
         self.lock_effect = "Spectrum"
         self.lock_palette: str | None = None
         self.strobe_ok = True
+        self.calm = False                  # a calm / sad song (mood models): no strobes in its show
         self.genre = "none"
         self.last_genre = "none"
         self.cur_name = "Aurora"
@@ -225,7 +226,7 @@ class Director:
             return self.cur_name
         prof = self.profile()
         table = getattr(prof, "truss", None) or (TRUSS if prof.hits else TRUSS_CALM)
-        opts = [e for e in table.get(role, table["verse"]) if e in EFFECTS and (self.strobe_ok or not EFFECTS[e].strobe)]
+        opts = [e for e in table.get(role, table["verse"]) if e in EFFECTS and (self._strobe or not EFFECTS[e].strobe)]
         opts = [e for e in opts if e != self.cur_name] or opts or ["Haze Beams"]
         seed = (self.theme.seed if self.theme else 0) ^ zlib.crc32(role.encode())
         return random.Random(seed).choice(opts)
@@ -340,6 +341,7 @@ class Director:
         self.song_key, self.song_title = key, title
         self.song_start = time.time()
         self.song_groups = {}
+        self.calm = False
         self.cur_group = -1
         self.role_idx = {}
         self.role = ""
@@ -357,17 +359,22 @@ class Director:
         else:
             genre = self._theme_genre(self.last_genre)
             self.theme = make_theme(key, genre, self.profile(genre), *self.mood,
-                                    avoid_palette=(self.pal_name,), strobe_ok=self.strobe_ok, title=title)
+                                    avoid_palette=(self.pal_name,), strobe_ok=self._strobe, title=title)
             self.genre = genre
             self.reason = "new song"
         if not self.lock_palette:
             self._set_palette(self.theme.palette, 1.5)
 
+    @property
+    def _strobe(self) -> bool:
+        return self.strobe_ok and not self.calm
+
     def _rebuild(self, genre: str, energy: float, valence: float, reason: str, fade: float = 1.2):
+        self.calm = energy < -0.35
         t = self.theme
         self.theme = make_theme(self.song_key, genre, self.profile(genre), energy, valence,
                                 seed=t.seed if t else None, avoid_palette=(),
-                                strobe_ok=self.strobe_ok, title=self.song_title)
+                                strobe_ok=self._strobe, title=self.song_title)
         self.theme.scene = self.scene or ""
         self.theme.group_palettes = {}
         self._ensure_group_palettes()
@@ -487,7 +494,7 @@ class Director:
         if role == "idle":
             return "Idle Glow"
         cues = self.theme.roles.get(role) or ["Aurora"]
-        usable = [c for c in cues if self.strobe_ok or not EFFECTS[c].strobe] or cues
+        usable = [c for c in cues if self._strobe or not EFFECTS[c].strobe] or cues
         return usable[self.role_idx.get(role, 0) % len(usable)]
 
     # ------------------------------------------------------------- manual controls
@@ -503,7 +510,7 @@ class Director:
             pool = dict(prof.effects, **{p: 1 for p in pool})
         used = [e for lst in self.theme.roles.values() for e in lst]
         new = pick_effects(random.Random(), pool, EFFECTS[self.cur_name].energy, 1, exclude=used,
-                           strobe_ok=self.strobe_ok)[0]
+                           strobe_ok=self._strobe)[0]
         cues = self.theme.roles[role]
         cues[self.role_idx.get(role, 0) % len(cues)] = new
         self.theme.edited = True
@@ -536,7 +543,7 @@ class Director:
         genre = self.theme.genre
         self.theme = make_theme(self.song_key, genre, self.profile(genre), *self.mood,
                                 seed=random.getrandbits(31), avoid_palette=(self.theme.palette,),
-                                strobe_ok=self.strobe_ok, title=self.song_title)
+                                strobe_ok=self._strobe, title=self.song_title)
         self.theme.scene = self.scene or ""
         self.theme.confirmed = self.theme.edited = True
         self.store.put(self.theme)
@@ -578,9 +585,11 @@ class Director:
                 self.pending_role, self.pending_beats, self.pending_t = want, 0, self._clock
             if f.beat:
                 self.pending_beats += 1
+            # parts change on 8-bar phrases: with the phrase start 1-2 bars away, wait for it
+            phrase_soon = f.beat_conf >= 0.35 and getattr(f, "phrase_bar", 0) >= 6
             now = (self.role == "" or want in ("drop", "idle") or f.learned
-                   or (f.downbeat and self.pending_beats >= 1)
-                   or self.pending_beats >= 9 or self._clock - self.pending_t > 2.2 * bar)
+                   or (f.downbeat and self.pending_beats >= 1 and not phrase_soon)
+                   or self.pending_beats >= 13 or self._clock - self.pending_t > 3.2 * bar)
             if now:
                 self._apply_role(want, prof, f)
                 return

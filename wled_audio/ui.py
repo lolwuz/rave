@@ -1317,7 +1317,9 @@ class MainWindow(FluentWindow):
         if g.updated:
             en = "energetic" if g.energy > 0.25 else ("calm" if g.energy < -0.25 else "medium energy")
             va = "bright" if g.valence > 0.25 else ("dark" if g.valence < -0.25 else "neutral")
-            mood = f"Mood: {en}, {va}" if g.genre != "none" else "Speech / no clear music: calm mode"
+            from .genre import mood_words
+            mw = mood_words(e.genre.tracker.last_moods)
+            mood = (f"Mood: {en}, {va}" + (f"  ({mw})" if mw else "")) if g.genre != "none"                 else "Speech / no clear music: calm mode"
             set_text(self.mood_lbl, mood + (f"  ·  music {g.music_p:.0%}" if g.source == "ai" else ""))
             tags = [tg for tg, p in g.top_labels if p > 0.08 and tg != "Music"][:4]
             heard = ("Heard: " + ", ".join(tags)) if tags else ""

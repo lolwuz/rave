@@ -55,6 +55,21 @@ class Recorder:
         self.bdb = np.zeros(MAX_HOPS, np.float16)    # raw bass level (dB)
         self.started = time.time()
         self.aborted = ""
+        self.sr = 0                       # mono audio for the offline beat tracker (int16 chunks)
+        self._audio: list[np.ndarray] = []
+        self._audio_n = 0
+
+    def push_audio(self, chunk: np.ndarray, sr: int):
+        if self._audio_n >= MAX_HOPS * (sr // HOP_RATE):
+            return
+        self.sr = sr
+        self._audio.append(np.clip(chunk * 32767.0, -32768, 32767).astype(np.int16))
+        self._audio_n += len(chunk)
+
+    def audio(self) -> np.ndarray:
+        if not self._audio:
+            return np.zeros(0, np.float32)
+        return np.concatenate(self._audio).astype(np.float32) / 32767.0
 
     def push(self, bands, vol, flux, fkick, flags, kstr, ldb=-100.0, bdb=-100.0):
         i = self.n
@@ -128,6 +143,57 @@ def _beats_dp(o: np.ndarray, period: float, tightness: float = 300.0) -> np.ndar
     return np.array(beats[::-1], np.int64)
 
 
+def _kick_phase_fix(b: np.ndarray, kick: np.ndarray, period: float) -> np.ndarray:
+    """Where the kicks clearly land halfway between the model's beats (it followed the
+    hi-hats), move those beats onto the kicks. Judged per 16-beat window, conservatively."""
+    n = len(kick)
+    half = int(round(period / 2))
+
+    def energy(fr):
+        fr = np.clip(fr, 0, n - 1)
+        lo, hi = np.clip(fr - 4, 0, n), np.clip(fr + 5, 0, n)
+        return np.array([kick[x:y].max() if y > x else 0.0 for x, y in zip(lo, hi)])
+
+    on, off = energy(b), energy(b + half)
+    shift = np.zeros(len(b), bool)
+    floor = 0.05 * float(np.percentile(kick, 99.5) + 1e-9)
+    for s0 in range(0, len(b), 4):
+        sl = slice(max(0, s0 - 6), min(len(b), s0 + 10))
+        e_on, e_off = on[sl].mean(), off[sl].mean()
+        if e_off > 2.5 * e_on and e_off > floor:
+            shift[s0:s0 + 4] = True
+    if not shift.any():
+        return b
+    out = b.copy()
+    out[shift] += half
+    out = np.unique(out[(out >= 0) & (out < n)])
+    keep = np.concatenate([[True], np.diff(out) > 0.55 * period])  # no doubles at the joins
+    return out[keep]
+
+
+def _model_grid(rec: Recorder, n: int):
+    """Beats + downbeats (hop frames) from Beat This! on the recorded audio, or None."""
+    if not rec.sr or rec._audio_n < rec.sr * 8:
+        return None
+    try:
+        from .beats import TRACKER
+        if not TRACKER.available:
+            return None
+        bs, down_l = TRACKER.track_raw(rec.audio(), rec.sr)
+    except Exception:
+        return None
+    bs = bs[(bs >= 0) & (bs * HOP_RATE < n)]
+    if len(bs) < 8:
+        return None
+    b = np.round(bs * HOP_RATE).astype(np.int64)
+    k = min(8, len(b) - 1)
+    period = float(np.median((b[k:] - b[:-k]) / k))       # robust to the 50 fps frame grid
+    if not 25 <= period <= 130:
+        return None
+    b = _kick_phase_fix(b, rec.fkick[:n].astype(np.float32), period)
+    return b, (b / HOP_RATE, down_l), period
+
+
 def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: dict | None = None) -> dict:
     n = rec.n
     bands = rec.bands[:n].astype(np.float32) / 255.0
@@ -135,8 +201,13 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
     env = 0.5 * rec.flux[:n].astype(np.float32) + 0.5 * rec.fkick[:n].astype(np.float32)
     o = np.maximum(0.0, env - np.convolve(env, np.ones(32) / 32, mode="same"))
 
-    period = _tempo(o)
-    beats = _beats_dp(o, period)
+    grid = _model_grid(rec, n)              # Beat This!: real beats and bar lines
+    if grid is not None:
+        beats, model_downbeats, period = grid
+    else:
+        model_downbeats = None
+        period = _tempo(o)
+        beats = _beats_dp(o, period)
     bass = bands[:, bass_idx].mean(axis=1)
     treble = bands[:, treble_idx].mean(axis=1)
     if len(beats) < 8:                      # no pulse (ambient...): 2 s pseudo-bars
@@ -157,7 +228,17 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
     score = [(nov[k::4].sum() / (nov.sum() + 1e-9)) + 0.1 * (be[k::4].mean() if len(be[k::4]) else 0)
              for k in range(4)]
     phase = int(np.argmax(score))
-    downbeats = beats[phase::4]
+    meter = 4
+    if model_downbeats is None:
+        downbeats = beats[phase::4]
+    else:
+        # Beat This's downbeat guess + where the song's loudness / bass change (parts start
+        # on a "1"), smoothed to a steady meter
+        from .beats import bar_lines
+        bs, down_l = model_downbeats
+        ref = np.percentile(nov, 95) + 1e-9
+        di, meter = bar_lines(bs, down_l, extra=4.0 * np.clip(nov / ref, 0.0, 1.0) - 1.0)
+        downbeats = beats[di]
     if len(downbeats) < 2 or downbeats[0] > 0:
         downbeats = np.concatenate([[0], downbeats])
     bar_edges = np.concatenate([downbeats, [n]])
@@ -173,14 +254,17 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
     live_bars = Lb > -90                          # bars that are not silent
     Lmed = float(np.median(Lb[live_bars])) if live_bars.any() else -30.0
     Bmed = float(np.median(Bb[live_bars])) if live_bars.any() else -30.0
+    # the song's normal bass level: the bars that *have* bass (a long breakdown, or a 30 s
+    # preview that is half breakdown, would drag a plain median down into the breakdown)
+    Bref = float(np.percentile(Bb[live_bars], 75)) - 2.0 if live_bars.any() else Bmed
     roles = np.array(["verse"] * nb, dtype=object)
     # breakdown: the bass drops out (well below the song's normal bass), loud pads or not
-    bd = Bb < Bmed - 9.0
+    bd = Bb < Bref - 9.0
     # chorus: the louder of two loudness groups among the normal (bass-carrying) bars
     mix = Lb + 0.5 * Bb
     norm = live_bars & ~bd
     if norm.sum() >= 4:
-        x = mix[norm]
+        x = np.clip(mix[norm], *np.percentile(mix[norm], [5, 95]))   # one odd bar can't skew it
         lo, hi = float(x.min()), float(x.max())
         for _ in range(12):                       # 1-D two-cluster k-means
             mid = 0.5 * (lo + hi)
@@ -196,12 +280,19 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
         if Lb[i] >= Lmed - 8.0:
             break
         roles[i] = "intro"
-    # phrase smoothing: majority vote in 4-bar groups (keeps the intro as is)
+    # smoothing: a part lasts at least 2 bars; shorter runs join the part before them.
+    # (Not fixed 4-bar groups: one odd bar early in the grid would shift every group
+    # and smear real part changes.)
     first = int(np.argmax(roles != "intro")) if (roles != "intro").any() else nb
-    for g in range(first, nb, 4):
-        grp = roles[g:g + 4]
-        vals, cnt = np.unique(grp, return_counts=True)
-        roles[g:g + 4] = vals[int(np.argmax(cnt))]
+    for _ in range(2):
+        i = first
+        while i < nb:
+            j = i
+            while j < nb and roles[j] == roles[i]:
+                j += 1
+            if j - i < 2:
+                roles[i:j] = roles[i - 1] if i > first else (roles[j] if j < nb else roles[i])
+            i = j
     # drops: bass comes back hard after a breakdown; build-up = rising end of that breakdown
     drops = []
     i = first
@@ -210,9 +301,9 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
             j = i
             while j < nb and roles[j] == "breakdown":
                 j += 1
-            if j < nb and Bb[j] >= Bmed - 4.0 and j - i >= 2:
+            if j < nb and Bb[j] >= Bref - 4.0 and j - i >= 2:
                 k = j
-                while k < nb and k - j < 16 and Bb[k] >= Bmed - 6.0:
+                while k < nb and k - j < 16 and Bb[k] >= Bref - 6.0:
                     roles[k] = "drop"
                     k += 1
                 # snap the drop to the exact beat where the bass slams back in
@@ -281,6 +372,8 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
                 duration=rec.duration,
                 bpm=60.0 * HOP_RATE / period, sections=sections, drops=[d / HOP_RATE for d in drops],
                 genre=genre, genre_scores=gscores, energy=en, valence=va, checks=len(genre_results),
+                beat_model="beat_this" if model_downbeats is not None else "dp",
+                beats_per_bar=int(meter),
                 learned_at=time.time())
     try:                                         # movements + colour groups + accents
         meta.update(compute_movements(rec.bands[:n], rec.flags[:n], inten, env, downbeats / HOP_RATE))

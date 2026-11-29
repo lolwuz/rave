@@ -48,7 +48,8 @@ class Features:
     beat_phase: float = 0.0     # 0..1 within the current beat
     beat_count: int = 0
     downbeat: bool = False      # this beat is the "1" of a bar (switches happen here)
-    bar_beat: int = 0           # 0..3: position of the current beat in its bar
+    bar_beat: int = 0
+    phrase_bar: int = 0         # 0..7: bar within the current 8-bar phrase (live estimate)           # 0..3: position of the current beat in its bar
     # structure
     intensity: float = 0.5      # loudness relative to the recent song average
     section: str = "quiet"      # quiet / normal / breakdown / build / drop
@@ -148,8 +149,17 @@ class Analyzer:
         self.out_phase = 0.0
         self._lp_prev = 0.0
         self.beat_count = 0
-        self.bar_acc = np.zeros(4)      # bass/kick energy per beat position -> which beat is the "1"
+        # which beat of the bar is the "1"? evidence per beat position (decays per beat):
+        self.bar_acc = np.zeros(4)      # kicks land there
+        self.bar_snare = np.zeros(4)    # snares land on 2 and 4, so not the 1
+        self.bar_harm = np.zeros(4)     # chords / bass notes change there
+        self.bar_jump = np.zeros(4)     # song parts start there (big loudness jumps)
         self.bar_offset = 0
+        self._bchroma = np.zeros(12)    # chroma summed over the current beat
+        self._bchroma_n = 0
+        self._prev_bchroma = None
+        self._beat_hops = deque(maxlen=12)   # hop index of the recent beats
+        self.phrase_start = 0           # beat_count where the current 8-bar phrase began
         self.hops = 0
         # structure
         self.e_short = self.e_long = -40.0
@@ -189,6 +199,8 @@ class Analyzer:
         while len(self.pending) >= self.hop:
             chunk = self.pending[: self.hop]
             self.pending = self.pending[self.hop:]
+            if self.recorder is not None:
+                self.recorder.push_audio(chunk, self.rate)
             self.frame = np.roll(self.frame, -self.hop)
             self.frame[-self.hop:] = chunk
             self._hop()
@@ -273,6 +285,7 @@ class Analyzer:
         s_sn = self._onset("snare", flux_snare, 1.5, 0.12, 0.6)
         if s_sn:
             ev["snare"] = True
+            self.bar_snare[(self.beat_count + (1 if self.out_phase > 0.5 else 0)) % 4] += s_sn
         s_hh = self._onset("hat", flux_hat, 1.5, 0.07, 0.6)
         if s_hh:
             ev["hihat"] = True
@@ -292,11 +305,7 @@ class Analyzer:
             self.beat_count += 1
             if not self.silent:
                 ev["beat"] = True
-                # the "1" of the bar is the beat position where the kicks land hardest, on average
-                self.bar_acc *= 0.985
-                best = int(np.argmax(self.bar_acc))
-                if self.bar_acc[best] > 1.15 * self.bar_acc[self.bar_offset]:
-                    self.bar_offset = best
+                self._bar_evidence()
                 if (self.beat_count - self.bar_offset) % 4 == 0:
                     ev["downbeat"] = True
         self._lp_prev = lp
@@ -331,6 +340,8 @@ class Analyzer:
         m = cp.max()
         if m > 0 and not self.silent:
             self.chroma += (cp / m - self.chroma) * 0.06
+            self._bchroma += cp / m
+            self._bchroma_n += 1
         psum = power.sum() + 1e-12
         cen = float((self.freqs * power).sum() / psum)
         cen_n = max(0.0, min(1.0, math.log2(max(cen, 100) / 100) / math.log2(80)))
@@ -354,6 +365,47 @@ class Analyzer:
                 st["dyn"] += (float(np.std(np.fromiter(self.loud_hist, float))) - st["dyn"]) * k
             st["beat_conf"] += (self.beat_conf - st["beat_conf"]) * k
             st["bpm"] = self.bpm
+
+    def _bar_evidence(self):
+        """At each beat: weigh where the "1" is. Kicks alone can't tell in four-on-the-floor
+        music (a kick on every beat), so snares (2 and 4), chord / bass-note changes and
+        the starts of song parts count too."""
+        n = self.beat_count
+        for a in (self.bar_acc, self.bar_snare, self.bar_harm, self.bar_jump):
+            a *= 0.985
+        self._beat_hops.append(self.hops)
+        # harmony: did the notes change at the start of the beat that just ended?
+        if self._bchroma_n:
+            c = self._bchroma / self._bchroma_n
+            if self._prev_bchroma is not None:
+                pc = self._prev_bchroma
+                cos = float(c @ pc / (np.linalg.norm(c) * np.linalg.norm(pc) + 1e-9))
+                self.bar_harm[(n - 1) % 4] += max(0.0, 1.0 - cos) * 2.0
+            self._prev_bchroma = c
+        self._bchroma[:] = 0
+        self._bchroma_n = 0
+        # song parts start on a "1": a big raw-loudness jump at the start of the last beat
+        bh = list(self._beat_hops)
+        if len(bh) >= 6 and self.hops - bh[-6] < 600:
+            r = self.raw_ring[0]
+            after = r[bh[-2] - self.hops - 1:].mean() if bh[-2] < self.hops else r[-1]
+            before = r[bh[-6] - self.hops - 1:bh[-2] - self.hops - 1].mean()
+            if before > -90 and abs(after - before) >= 5.0:
+                self.bar_jump[(n - 1) % 4] += 3.0
+                self.phrase_start = n - 1              # a new part: the phrase count restarts
+        score = self.bar_acc - 0.7 * self.bar_snare + self.bar_harm + self.bar_jump
+        best = int(np.argmax(score))
+        margin = 0.15 * (float(np.abs(score).max()) + 1e-3)
+        if best != self.bar_offset and score[best] > score[self.bar_offset] + margin:
+            self.bar_offset = best
+
+    def align_downbeat(self):
+        """The song map says: this is the "1". Trust it (learned song or placed preview)."""
+        k = (self.beat_count + (1 if self.out_phase > 0.5 else 0)) % 4
+        if k != self.bar_offset:
+            self.bar_offset = k
+        top = float(max(self.bar_acc.max(), self.bar_harm.max(), self.bar_jump.max(), 1.0))
+        self.bar_jump[k] = max(self.bar_jump[k], 2.0 * top)
 
     def seed_tempo(self, bpm: float):
         """Start the beat tracker at a known tempo (from the song preview)."""
@@ -508,6 +560,7 @@ class Analyzer:
             treble=float(b[self.treble_idx].mean()) if len(self.treble_idx) else 0.0,
             bpm=self.bpm, beat_conf=float(self.beat_conf), beat_phase=float(self.out_phase),
             beat_count=self.beat_count, bar_beat=(self.beat_count - self.bar_offset) % 4,
+            phrase_bar=((self.beat_count - self.phrase_start) // 4) % 8,
             intensity=float(self.intensity), section=self.section,
             section_age=self.t - self.section_t,
             part=self.part, part_age=self.t - self.part_t, song_age=self.t - self.song_t0,

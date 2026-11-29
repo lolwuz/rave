@@ -118,6 +118,28 @@ MOOD_LABELS = ["Happy music", "Funny music", "Sad music", "Tender music",
                "Exciting music", "Angry music", "Scary music"]
 
 
+def mood_energy(m: dict) -> float:
+    """-1 calm .. +1 energetic, from the mood heads."""
+    up = m.get("aggressive", 0) + m.get("party", 0) + 0.5 * m.get("danceability", 0)
+    down = m.get("relaxed", 0) + 0.5 * m.get("sad", 0) + 0.3 * m.get("acoustic", 0)
+    return float(np.clip(up / 2.5 * 2.0 - down / 1.8 * 2.0, -1, 1))
+
+
+def mood_valence(m: dict) -> float:
+    """-1 dark / sad .. +1 happy / bright."""
+    up = m.get("happy", 0) + 0.5 * m.get("party", 0)
+    down = m.get("sad", 0) + 0.5 * m.get("aggressive", 0)
+    return float(np.clip((up - down) / 1.5 * 1.6, -1, 1))
+
+
+def mood_words(m: dict) -> str:
+    """Two or three words for the UI, strongest first."""
+    words = {"aggressive": "aggressive", "party": "party", "happy": "happy", "sad": "sad",
+             "relaxed": "relaxed", "danceability": "danceable", "acoustic": "acoustic", "electronic": "electronic"}
+    top = sorted(((v, k) for k, v in m.items() if v >= 0.55), reverse=True)[:3]
+    return " · ".join(words[k] for _, k in top)
+
+
 @dataclass
 class GenreResult:
     genre: str = "none"               # current (smoothed) style
@@ -131,6 +153,7 @@ class GenreResult:
     valence: float = 0.0              # mood: -1 dark/sad .. +1 happy
     source: str = "heuristic"         # "ai" or "heuristic"
     styles: list = field(default_factory=list)   # [(Discogs "Genre---Style", p)] when a Discogs model is used
+    moods: dict = field(default_factory=dict)    # Essentia mood heads: {"sad": p, "party": p, ...}
     updated: float = 0.0
 
 
@@ -403,7 +426,12 @@ class GenreClassifier:
 
     def _interpret_discogs(self, p: np.ndarray) -> GenreResult:
         from .online import style_weights
+        from .discogs import MOOD_KEYS
         labels = self.impl.labels
+        moods = {}
+        if len(p) == len(labels) + len(MOOD_KEYS):          # mood heads ride along after the styles
+            moods = {k: float(v) for k, v in zip(MOOD_KEYS, p[len(labels):])}
+            p = p[:len(labels)]
         nonmusic = np.array([l.startswith("Non-Music") for l in labels])
         spoken = np.array([l.startswith("Non-Music") and l.split("---")[1] in SPOKEN for l in labels])
         speech_p = float(min(1.0, p[spoken].sum()))
@@ -430,12 +458,16 @@ class GenreClassifier:
         scores = {g: acc.get(g, 0.0) / tot if tot > 0 else 0.0 for g in GENRES}
         energy = sum(scores[g] * STYLE_ENERGY[g] for g in GENRES)
         valence = sum(scores[g] * STYLE_VALENCE[g] for g in GENRES)
+        if moods:
+            energy = 0.35 * energy + 0.65 * mood_energy(moods)
+            valence = 0.35 * valence + 0.65 * mood_valence(moods)
         top = [(labels[i].replace("---", " › "), float(pm[i])) for i in order[:8]]
         styles = [(labels[i], float(pm[i])) for i in order[:12]]
         r = GenreResult(scores=scores, top_labels=top, music_p=music_p, speech_p=speech_p,
                         evidence=float(pm[order[:5]].sum()), energy=float(np.clip(energy, -1, 1)),
                         valence=float(np.clip(valence, -1, 1)), source="ai", updated=time.time())
         r.styles = styles
+        r.moods = moods
         return r
 
 
@@ -477,6 +509,7 @@ class GenreTracker:
         self.song_results: list = []     # every AI check of this song (for song learning)
         self.online: dict | None = None  # genre shares from the online lookup
         self.last_styles: list = []      # latest detailed Discogs styles [(label, p)]
+        self.last_moods: dict = {}       # latest mood-head output (smoothed)
         self.online_info: dict | None = None
 
     ONLINE_WEIGHT = 0.75     # how much the online genre (what the artist *is*) counts vs what the AI hears
@@ -489,6 +522,7 @@ class GenreTracker:
         self.online = None
         self.online_info = None
         self.last_styles = []
+        self.last_moods = {}
 
     def _blend(self, heard: dict) -> dict:
         if not self.online:
@@ -527,6 +561,9 @@ class GenreTracker:
             self.song_results.append((dict(r.scores), r.music_p, r.speech_p, r.energy, r.valence))
             if getattr(r, "styles", None):
                 self.last_styles = list(r.styles)
+            if getattr(r, "moods", None):
+                lm = self.last_moods
+                self.last_moods = {k: (0.6 * lm[k] + 0.4 * v if k in lm else v) for k, v in r.moods.items()}
         talk = r.source in ("ai", "preview") and (r.music_p < 0.2 or (r.speech_p > 0.35 and r.speech_p > r.music_p)
                                      or r.evidence < 0.03)
         if not talk and getattr(self, "online", None):
