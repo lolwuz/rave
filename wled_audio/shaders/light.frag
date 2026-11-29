@@ -110,12 +110,39 @@ vec3 liquidLight(vec2 uv) {
     return min(c, vec3(8.0));
 }
 
+vec3 curtainLight(vec2 uv) {
+    float cols = curtainCols();
+    float rows = cols / aspect();
+    return curtainAt(uv.x, (1.0 - uv.y) * rows, rows) * 0.9;
+}
+
+vec3 floorLight(vec2 uv) {
+    return uv.y < HZ ? floorAt(uv, false) * 0.8 : floorSky(uv);
+}
+
+vec3 eqLight(vec2 uv) {
+    float cols = eqCols();
+    float rows = cols / aspect();
+    float rowsUp = (1.0 - EQ0) * rows;
+    float yy = abs(uv.y - EQ0) * rows;
+    vec3 c = eqAt((floor(uv.x * cols) + 0.5) / cols, yy, rowsUp);
+    return uv.y >= EQ0 ? c * 0.8 : c * 0.25 * exp(-yy * 0.35);
+}
+
+vec3 hiveLight(vec2 uv) {
+    return hiveAt(uv, false) * 0.85;
+}
+
 void main() {
     int look = int(cfg.x + 0.5);
     vec3 c;
     if (look == 0) c = stageLight(vUV);
     else if (look == 1) c = wallLight(vUV);
     else if (look == 2) c = tunnelLight(vUV);
-    else c = liquidLight(vUV);
+    else if (look == 3) c = liquidLight(vUV);
+    else if (look == 4) c = curtainLight(vUV);
+    else if (look == 5) c = floorLight(vUV);
+    else if (look == 6) c = eqLight(vUV);
+    else c = hiveLight(vUV);
     fragColor = vec4(max(c, vec3(0.0)), 1.0);
 }

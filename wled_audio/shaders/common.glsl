@@ -138,3 +138,106 @@ vec3 liquidRing(vec2 uv, float thick) {
     float d = (r - R) / thick;
     return led(x) * exp(-d * d);
 }
+
+
+// ---------------------------------------------------------------- LED-matrix family (like the light wall)
+// rounded-square LED mask for a cell-local coordinate l (-0.5..0.5)
+float squareMask(vec2 l, float aa) {
+    vec2 q = abs(l) - vec2(0.27);
+    return 1.0 - smoothstep(-aa, aa, length(max(q, vec2(0.0))) - 0.12);
+}
+
+// curtain: round LEDs, the newest light at the top row, raining down
+float curtainCols() { return min(nLeds(), 96.0); }
+vec3 curtainAt(float x, float d, float rows) {
+    float rate = clamp(tm.w, 60.0, 200.0) / 60.0 * 4.0;      // four rows per beat
+    vec3 c = histAt(x, max(d - 0.5, 0.0) / rate);
+    c *= exp(-d / (rows * 0.55));
+    c *= 1.0 + 1.6 * kickEnv() * exp(-d * 0.6) + 0.25 * beatEnv();
+    return c;
+}
+
+// light floor: an LED dance floor in perspective; the newest row at your feet, running off
+// towards a glowing horizon (and mirrored faintly in the haze above it)
+const float HZ = 0.60;
+vec3 floorAt(vec2 uv, bool sharp) {
+    float y = HZ - uv.y;
+    if (y <= 0.001) return vec3(0.0);
+    float z = 0.30 / y;                                      // depth: 0.5 at the bottom edge
+    float cols = min(nLeds(), 64.0);
+    float gx = ((uv.x - 0.5) * aspect() * z / 1.7 + 0.5) * cols;
+    float gz = (z - 0.5) * 5.0;                              // rows from the front edge
+    if (gx < 0.0 || gx > cols || gz < 0.0) return vec3(0.0);
+    vec2 g = vec2(gx, gz);
+    vec2 cell = sharp ? floor(g) + 0.5 : g;
+    float rate = clamp(tm.w, 60.0, 200.0) / 60.0 * 3.0;
+    vec3 c = histAt(cell.x / cols, cell.y / rate);
+    c *= exp(-cell.y / 30.0);                                // haze in the distance
+    c *= 1.0 + 1.5 * kickEnv() * exp(-cell.y * 0.35) + 0.25 * beatEnv();
+    if (sharp) {
+        vec2 l = fract(g) - 0.5;
+        vec2 fw = max(fwidth(g), vec2(1e-4));
+        vec2 e = smoothstep(vec2(0.04), vec2(0.04) + 0.1 + fw, vec2(0.5) - abs(l));
+        float m = e.x * e.y * (1.0 + 1.2 * exp(-dot(l, l) * 8.0));
+        m = mix(m, 0.75, clamp(max(fw.x, fw.y) * 2.0 - 0.6, 0.0, 1.0));   // far away: tiles blur together
+        c *= m;
+    }
+    return c;
+}
+vec3 floorSky(vec2 uv) {
+    float h = uv.y - HZ;
+    vec3 c = floorAt(vec2(uv.x, HZ - h * 1.6), false) * 0.10 * exp(-h * 7.0);     // reflection in the haze
+    c += avg.rgb * exp(-abs(h) * 45.0) * (0.5 + 1.2 * kickEnv());                 // the horizon glows
+    return c;
+}
+
+// LED EQ: chunky meter bars in the strip's own colours, bass in the middle, peak caps that
+// hang for a moment, reflected in the floor
+float eqCols() { return min(nLeds(), 40.0); }
+const float EQ0 = 0.22;
+float eqLevel(float x, float age) {
+    float b = bandAt(abs(x - 0.5) * 2.0);
+    float l = sqrt(luma(histAt(x, age))) * 1.25;
+    return clamp(max(l, age < 0.02 ? b : 0.0), 0.0, 1.0);
+}
+vec3 eqAt(float x, float row, float rowsUp) {
+    float h = eqLevel(x, 0.0) * rowsUp;
+    float pk = h;
+    for (int k = 1; k <= 5; k++) pk = max(pk, eqLevel(x, float(k) * 0.1) * rowsUp);
+    vec3 c = histAt(x, 0.0);
+    float m = max(max(c.r, c.g), c.b);
+    vec3 hue = m > 1e-4 ? c / m : pal(x * 0.3 + tm.x * 0.01);
+    // the strip's colour at full saturation, a bit brighter towards the top of each bar
+    if (row < h) return hue * (0.12 + 0.38 * row / max(h, 1.0)) * (1.0 + 0.6 * kickEnv());
+    if (row < pk + 1.0 && row >= pk) return mix(hue, vec3(1.0), 0.3) * 0.55;          // the peak cap
+    return vec3(0.0);
+}
+
+// hive: hexagonal LED panels; the newest light in the centre, spreading out in rings
+vec4 hexCell(vec2 p) {
+    const vec2 s = vec2(1.0, 1.7320508);
+    vec4 hC = floor(vec4(p, p - vec2(0.5, 1.0)) / s.xyxy) + 0.5;
+    vec4 h = vec4(p - hC.xy * s, p - (hC.zw + 0.5) * s);
+    return dot(h.xy, h.xy) < dot(h.zw, h.zw) ? vec4(h.xy, hC.xy * s) : vec4(h.zw, (hC.zw + 0.5) * s);
+}
+float hexDist(vec2 p) {
+    p = abs(p);
+    return max(dot(p, normalize(vec2(1.0, 1.7320508))), p.x);
+}
+vec3 hiveAt(vec2 uv, bool sharp) {
+    const float N = 13.0;                                    // hexes per screen height
+    vec2 P = vec2((uv.x - 0.5) * aspect(), uv.y - 0.5) * N;
+    vec4 hc = hexCell(P);
+    vec2 ctr = sharp ? hc.zw : P;
+    float r = length(ctr) / N;
+    float x = abs(fract(atan(ctr.x, ctr.y) / (2.0 * PI) + 0.5) * 2.0 - 1.0);
+    float v = 0.32 * clamp(tm.w, 60.0, 200.0) / 120.0;       // rings travel with the tempo
+    vec3 c = histAt(x, r / v);
+    c *= exp(-r * 1.6) * (1.0 + 1.6 * kickEnv() * exp(-r * 7.0) + 0.25 * beatEnv());
+    if (sharp) {
+        float aa = 1.5 * N / res.y;
+        float d = hexDist(hc.xy);
+        c *= (1.0 - smoothstep(0.40 - aa, 0.40 + aa, d)) * (1.0 + 1.4 * exp(-dot(hc.xy, hc.xy) * 9.0));
+    }
+    return c;
+}

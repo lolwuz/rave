@@ -35,7 +35,8 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, Prima
                             SimpleCardWidget, SubtitleLabel, SwitchButton, TitleLabel)
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
-LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), ("liquid", "Liquid"))
+LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), ("liquid", "Liquid"),
+         ("curtain", "Curtain"), ("floor", "Light floor"), ("eq", "LED EQ"), ("hive", "Hive"))
 LOOK_KEYS = [k for k, _ in LOOKS]
 LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
 UBUF_SIZE = 14 * 16       # 8 vec4 + bands[6]
@@ -591,7 +592,7 @@ class VisWindow(QWindow):
             self.step_look.emit(1)
         elif k in (Qt.Key.Key_Left, Qt.Key.Key_Up):
             self.step_look.emit(-1)
-        elif Qt.Key.Key_1 <= k <= Qt.Key.Key_4:
+        elif Qt.Key.Key_1 <= k <= Qt.Key.Key_8:
             self.step_look.emit(100 + k - Qt.Key.Key_1)
         else:
             super().keyPressEvent(e)
@@ -677,7 +678,7 @@ class VisualizerPage(QWidget):
         self.stack = cl
         lay.addWidget(self.card, 1)
         self.hint = CaptionLabel("Double-click the picture or press F11 for fullscreen  ·  Esc leaves fullscreen  ·  "
-                                 "← → or 1–4 switch looks", self)
+                                 "← → or 1–8 switch looks", self)
         lay.addWidget(self.hint)
 
         self._fill_displays()

@@ -52,6 +52,41 @@ vec3 wallSharp(vec2 uv) {
     return c * mask * (1.1 + 1.6 * inner) + vec3(0.004) * mask;
 }
 
+vec3 curtainSharp(vec2 uv) {
+    float cols = curtainCols();
+    float rows = cols / aspect();
+    vec2 g = vec2(uv.x * cols, (1.0 - uv.y) * rows);
+    vec2 cell = floor(g) + 0.5;
+    vec2 l = fract(g) - 0.5;
+    vec3 c = curtainAt(cell.x / cols, cell.y, rows);
+    float aa = 1.2 / max(res.x / cols, 1.0);
+    float mask = 1.0 - smoothstep(0.33 - aa, 0.33 + aa, length(l));          // round LEDs
+    return c * mask * (1.1 + 1.8 * exp(-dot(l, l) * 14.0)) + vec3(0.004) * mask;
+}
+
+vec3 floorSharp(vec2 uv) {
+    return uv.y < HZ ? floorAt(uv, true) : floorSky(uv) * 0.6;
+}
+
+vec3 eqSharp(vec2 uv) {
+    float cols = eqCols();
+    float rows = cols / aspect();
+    float rowsUp = (1.0 - EQ0) * rows;
+    vec2 g = vec2(uv.x * cols, abs(uv.y - EQ0) * rows);
+    vec2 cell = floor(g) + 0.5;
+    vec2 l = fract(g) - 0.5;
+    vec3 c = eqAt(cell.x / cols, floor(g.y), rowsUp);
+    float aa = 1.2 / max(res.x / cols, 1.0);
+    float mask = squareMask(l, aa);
+    vec3 lit = c * mask * (1.1 + 1.4 * exp(-dot(l, l) * 9.0)) + vec3(0.005) * mask * step(g.y, rowsUp);
+    if (uv.y < EQ0) lit *= 0.22 * exp(-g.y * 0.35) * (0.8 + 0.2 * sin(g.y * 9.0 + tm.x * 2.0));   // floor reflection
+    return lit;
+}
+
+vec3 hiveSharp(vec2 uv) {
+    return hiveAt(uv, true);
+}
+
 vec3 finish(vec3 c, vec2 uv) {
     vec2 v = (uv - 0.5) * vec2(1.0, 1.15);
     c *= 1.0 - 0.5 * smoothstep(0.3, 0.9, length(v));
@@ -83,7 +118,11 @@ void main() {
     if (look == 0) c = base + b * 0.35 + stageSharp(uv);
     else if (look == 1) c = wallSharp(uv) + base * 0.18 + b * 0.5;
     else if (look == 2) c = tunnel(uv, 1.0 / res.y) * 0.8 + base * 0.3 + b * 0.4;
-    else c = base + b * 0.35 + liquidRing(uv, 0.0028) * 1.3;
+    else if (look == 3) c = base + b * 0.35 + liquidRing(uv, 0.0028) * 1.3;
+    else if (look == 4) c = curtainSharp(uv) + base * 0.18 + b * 0.5;
+    else if (look == 5) c = floorSharp(uv) + base * 0.22 + b * 0.5;
+    else if (look == 6) c = eqSharp(uv) + base * 0.18 + b * 0.55;
+    else c = hiveSharp(uv) + base * 0.18 + b * 0.5;
     c += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.08;  // blinder: the whole room lights up a bit
     fragColor = vec4(finish(c, uv), 1.0);
 }
