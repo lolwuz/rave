@@ -138,6 +138,9 @@ TRUSS_CALM = {                     # ambient, ballads, jazz, classical: no blind
 ROLE_ENERGY = {"": 0.2, "idle": 0.0, "intro": 0.2, "breakdown": 0.3, "verse": 0.5, "build": 0.7, "chorus": 0.8,
                "drop": 1.0}
 # extra brightness on the kick, per part (verses breathe, choruses and drops punch)
+# how much light a part should have at least (2 s average): a sparse look (lasers, strobe bars...)
+# gets a stage wash underneath that pumps with the kick, like the wash that's always on at a concert
+PRESENCE = {"intro": 0.08, "verse": 0.16, "chorus": 0.2, "build": 0.16, "drop": 0.24, "breakdown": 0.06}
 KICK_ACCENT = {"verse": 0.08, "build": 0.12, "chorus": 0.18, "drop": 0.25}
 TOP_LEVEL = {"intro": 0.45, "verse": 0.6, "chorus": 1.0, "breakdown": 0.5, "build": 0.6, "drop": 1.0, "idle": 1.0}
 
@@ -189,6 +192,8 @@ class Director:
         self.scene: str | None = None   # concert scene (scenes.py) for this song
         self.trans = "fade"             # current transition: cut | dip | wipe | fade
         self.pending_role: str | None = None
+        self.drop_handed = False          # a long drop handed over from its hit cue to the full show
+        self.presence, self.wash, self.wash_k = 0.2, 0.0, 0.0
         self.pending_beats = 0
         self.pending_t = 0.0
         self.committed = False          # the song's theme is decided (once, maybe one correction)
@@ -475,10 +480,22 @@ class Director:
     def _role_for(self, f: Features, silent_look: bool) -> str:
         if silent_look:
             return "idle"
+        r = f.role or ("drop" if f.section == "drop" else "")
+        if r == "drop":
+            # the drop cue is a hit (strobe bars, blinders, lasers...): it owns the first 4 bars,
+            # then the full high-energy show takes over on a "1", like a real drop
+            bar = 240.0 / max(60.0, f.bpm)
+            if self.role == "chorus" and self.drop_handed:
+                return "chorus"
+            if self.role == "drop" and f.section_age > 4 * bar - 0.15 and (f.downbeat or f.section_age > 5 * bar):
+                self.drop_handed = True
+                return "chorus"
+            if self.role != "drop":
+                self.drop_handed = False
+            return "drop"
+        self.drop_handed = False
         if f.role:                       # learned song: the exact cue for this moment
             return f.role
-        if f.section == "drop":
-            return "drop"
         if f.section == "breakdown":
             return "breakdown"
         if f.section == "build":
@@ -621,6 +638,8 @@ class Director:
             kind, beats = "fade", 6                    # the song starts: fade the look up
         elif role == "idle":
             kind, beats = "fade", 8
+        elif prev == "drop" and role == "chorus" and self.drop_handed:
+            kind, beats = "cut", 0                     # after the drop hit: the full show, on the 1
         elif de > 0.15:
             kind, beats = "cut", 0                     # energy up: hard cut on the 1
             if prof.hits and role in ("chorus", "drop"):
@@ -658,6 +677,26 @@ class Director:
                 cur = old * (1 - m) + cur * m
             else:
                 cur = old * (1 - sm(a)) + cur * sm(a)
+        # the drop hit: its cue (strobes, blinders, lasers, CO2...) fires on top of the full rig
+        # (the chorus look), not instead of it, so the biggest moment is also the brightest
+        if self.role == "drop" and self.mode != "effect" and self.theme:
+            rig = self._cue("chorus")
+            if rig != self.cur_name and rig != self.prev_name:
+                base = self.effect(rig).render(f, dt, pal, ctx)
+                cur = np.maximum(cur, base * 0.8)
+        # presence floor: a look that's too empty for this part gets a pumping stage wash below it
+        lum = float(cur.max(axis=1).mean())
+        self.presence += (lum - self.presence) * min(1.0, dt / 1.5)
+        floor = PRESENCE.get(self.role, 0.0) if self.mode != "effect" and not f.silent else 0.0
+        need = float(np.clip((floor - self.presence) / max(floor, 1e-3), 0.0, 1.0))
+        self.wash += (min(1.0, 2.0 * need) - self.wash) * min(1.0, dt / 0.8)
+        if self.wash > 0.02:
+            if f.kick:
+                self.wash_k = 1.0
+            self.wash_k *= float(np.exp(-dt / 0.18))
+            u = np.linspace(0.0, 1.0, len(cur), dtype=np.float32)
+            wash = pal(u * 0.25 + ctx["shift"] + 0.5) * (floor * 1.6 * self.wash * (0.45 + 0.55 * self.wash_k))
+            cur = np.maximum(cur, wash)
         # verses sit a little lower so choruses and drops hit harder
         target = ROLE_LEVEL.get(self.role, 0.85) if self.mode != "effect" else 1.0
         # learned song: hold your breath for the last beat before a drop, then hit it at full power

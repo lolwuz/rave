@@ -937,10 +937,13 @@ class SongLearner:
         i0 = max(0, min(i1, int((tp - sg.pos0) * HOP_RATE) + 1))
         fl = int(np.bitwise_or.reduce(sg.flags[i0:i1 + 1])) if i1 >= i0 else int(sg.flags[i1])
         raw = sg.bands[i1].astype(np.float32) / 255.0
+        # like the live analyzer (which smooths every 10 ms hop): attack on the loudest hop since
+        # the last frame, so a kick between two frames isn't missed
+        peak = (sg.bands[i0:i1 + 1].max(axis=0) if i1 >= i0 else sg.bands[i1]).astype(np.float32) / 255.0
         k = 1.0 - (1.0 - 0.16) ** (dt * HOP_RATE)
-        self._bs = np.where(raw > self._bs, self._bs + (raw - self._bs) * 0.7, self._bs + (raw - self._bs) * k)
-        v = sg.vol[i1] / 255.0
-        self._vol += (v - self._vol) * (0.6 if v > self._vol else k * 0.75)
+        self._bs = np.where(peak > self._bs, self._bs + (peak - self._bs) * 0.7, self._bs + (raw - self._bs) * k)
+        # the stored volume is already the live-smoothed volume: use it as is (no second smoothing)
+        self._vol = float((sg.vol[i0:i1 + 1].max() if i1 >= i0 else sg.vol[i1]) / 255.0)
         bi = np.searchsorted(sg.beats, t)
         beat = bool(np.any((sg.beats > tp) & (sg.beats <= t)))
         if 0 < bi < len(sg.beats):
@@ -959,7 +962,7 @@ class SongLearner:
         f.volume = float(self._vol)
         f.onset, f.kick, f.snare, f.hihat = bool(fl & 1), bool(fl & 2), bool(fl & 4), bool(fl & 8)
         f.kick_strength = float(sg.kstr[i0:i1 + 1].max() / 255.0) if i1 >= i0 else 0.0
-        f.onset_strength = 0.8 if f.onset else 0.0
+        f.onset_strength = max(0.6, f.kick_strength) if f.onset else 0.0
         f.beat, f.drop, f.beat_phase, f.bpm, f.beat_conf = beat, drop, float(phase), float(bpm), 1.0
         f.beat_count = int(bi)
         dbs = sg.downbeats
@@ -968,7 +971,10 @@ class SongLearner:
         di = int(np.searchsorted(dbs, t)) - 1
         if di >= 0 and 0 < bi < len(sg.beats):
             f.bar_beat = int(np.clip(round((sg.beats[bi - 1] - dbs[di]) / max(1e-3, 60.0 / max(f.bpm, 40.0))), 0, 3))
-        f.intensity = sg.inten[i1] / 255.0
+        # the song-relative loudness rank (0..1) mapped to the live scale the effects are tuned on:
+        # loud parts reach the "intense" variants (eighth-note strobes, denser confetti...), quiet
+        # parts stay around the live baseline
+        f.intensity = 0.3 + 0.7 * sg.inten[i1] / 255.0
         f.section, f.section_age = section, age
         f.part, f.part_age = ("chorus" if role == "chorus" else "verse"), age
         f.role = role
