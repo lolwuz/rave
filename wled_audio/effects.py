@@ -22,18 +22,29 @@ def gauss(x: np.ndarray, mu: float, sigma: float) -> np.ndarray:
     return np.exp(-0.5 * ((x - mu) / max(sigma, 1e-3)) ** 2)
 
 
+def ease_out(p: float) -> float:
+    """Fast start, soft landing: motion that 'kicks' on the beat and settles before the next."""
+    return 1.0 - (1.0 - p) ** 3
+
+
 class Effect:
     name = "Effect"
     energy = 0.5
     strobe = False
     description = ""
+    release = 0.0          # lamp afterglow (s): light falls off smoothly instead of snapping off
 
     def __init__(self, n: int):
         self.n = n
         self.x = np.arange(n, dtype=np.float32)            # pixel index
         self.u = (self.x + 0.5) / n                         # 0..1 along strip
         self.d = np.abs(self.u - 0.5) * 2                   # 0 centre .. 1 ends
+        self.px = 1.0 / n                                   # one LED in u units
         self.t = 0.0
+        self.bars = 0                                       # real bar count (from the downbeats)
+        self.swell = 0.0                                    # rises on every "1", fades over the bar
+        self.beat_pos = 0.0                                 # continuous beat clock
+        self._prev = None
         self.setup()
 
     def setup(self):
@@ -41,7 +52,40 @@ class Effect:
 
     def render(self, f: Features, dt: float, pal: Palette, ctx: dict) -> np.ndarray:
         self.t += dt
-        return self.draw(f, dt, pal, ctx)
+        self.beat_pos = f.beat_count + f.beat_phase
+        if f.downbeat:
+            self.bars += 1
+            self.swell = 1.0
+        self.swell *= math.exp(-dt / max(0.4, 2.5 * f.beat_period))
+        out = self.draw(f, dt, pal, ctx)
+        if self.release > 0:
+            out = np.asarray(out, np.float32)
+            if self._prev is not None and self._prev.shape == out.shape:
+                out = np.maximum(out, self._prev * math.exp(-dt / self.release))
+            self._prev = out
+        return out
+
+    def punch(self, rate: float = 1.0) -> float:
+        """Beat clock with an eased step per beat: patterns jump forward on the beat."""
+        b = self.beat_pos * rate
+        return math.floor(b) + ease_out(b - math.floor(b))
+
+    def dot(self, pos, width_leds: float = 1.0) -> np.ndarray:
+        """A soft dot at `pos` (0..1) at least ~1 LED wide, so it glides between LEDs
+        instead of stepping."""
+        return gauss(self.u, pos, max(0.8, width_leds) * self.px)
+
+    def splat(self, out: np.ndarray, pos: np.ndarray, cols: np.ndarray):
+        """Draw point particles anti-aliased: each one is shared between its two nearest
+        LEDs by distance, so moving sparks glide."""
+        x = np.asarray(pos) * self.n - 0.5
+        i0 = np.floor(x).astype(int)
+        w1 = (x - i0)[:, None]
+        for i, w in ((i0, 1.0 - w1), (i0 + 1, w1)):
+            ok = (i >= 0) & (i < self.n)
+            if ok.any():
+                np.maximum.at(out, i[ok], cols[ok] * w[ok])
+        return out
 
     def draw(self, f, dt, pal, ctx):  # pragma: no cover
         raise NotImplementedError
@@ -96,7 +140,7 @@ class Waterfall(Effect):
         self.acc -= steps
         nb = len(f.bands)
         dom = float(np.argmax(f.bands)) / (nb - 1) if f.bands.max() > 0.05 else 0.0
-        b = f.volume ** 1.2 + (0.5 if f.kick else 0.0) * f.kick_strength
+        b = 0.08 + 0.3 * f.volume ** 1.5 + (0.6 + 0.4 * f.kick_strength if f.kick else 0.0)
         new = pal(dom * 0.8 + ctx["shift"]) * min(1.0, b)
         for _ in range(min(steps, self.half)):
             self.buf = np.roll(self.buf, 1, axis=0)
@@ -148,12 +192,12 @@ class BeatPulse(Effect):
 
     def draw(self, f, dt, pal, ctx):
         if f.pulse:
-            self.flash = 1.0
+            self.flash = 1.0 if f.downbeat else 0.75
             self.ci += 0.17
         self.flash *= math.exp(-dt / max(0.06, f.beat_period * 0.35))
         col = pal(self.ci + self.d * 0.15 + ctx["shift"])
         shape = 1.0 - 0.35 * self.d                      # brighter centre
-        base = 0.08 + 0.25 * f.bass
+        base = 0.015 + 0.08 * f.bass ** 2
         return col * (base + 0.92 * self.flash ** 1.5) * shape[:, None]
 
 
@@ -169,7 +213,7 @@ class Ripples(Effect):
         if f.kick or (f.beat and f.beat_conf > 0.3 and not self.rip):
             self.rip.append([0.0, 0.5 + 0.5 * max(f.kick_strength, 0.5), RNG.random()])
         speed = 1.4 * ctx["speed"] * (f.bpm / 120.0)
-        out = pal(self.d * 0.3 + ctx["shift"]) * (0.05 + 0.15 * f.bass)
+        out = pal(self.d * 0.3 + ctx["shift"]) * (0.01 + 0.06 * f.bass ** 2)
         alive = []
         for r in self.rip:
             r[0] += speed * dt
@@ -230,9 +274,9 @@ class Sparkle(Effect):
         for _ in range(k):
             i = RNG.integers(0, self.n)
             self.b[i] = 1.0
-            self.c[i] = pal(RNG.random()) * 0.7 + 0.3
+            self.c[i] = pal(RNG.random() * 0.5 + ctx["shift"]) * 0.85 + 0.15
         self.b *= math.exp(-dt / 0.18)
-        glow = pal(self.u * 0.3 + self.t * 0.02 + ctx["shift"]) * (0.04 + 0.22 * f.bass)
+        glow = pal(self.u * 0.3 + self.t * 0.02 + ctx["shift"]) * (0.01 + 0.12 * f.bass ** 2)
         return np.maximum(glow, self.c * self.b[:, None])
 
 
@@ -258,7 +302,7 @@ class Comets(Effect):
             if -0.3 < c[0] < 1.3:
                 behind = (c[0] - self.u) * c[1]          # >0 behind the head
                 tail = np.where(behind >= 0, np.exp(-behind / 0.12), 0) * (behind < 0.6)
-                head = gauss(self.u, c[0], 0.012)
+                head = self.dot(c[0], 1.0)
                 v = (tail * 0.8 + head) * c[3]
                 col = pal(c[2] + ctx["shift"])
                 out = np.maximum(out, col[None, :] * v[:, None] + head[:, None] * 0.4)
@@ -278,12 +322,12 @@ class Strobe(Effect):
         self.ci = 0.0
 
     def draw(self, f, dt, pal, ctx):
-        if f.pulse:
+        if f.drop or (f.pulse and (f.downbeat or f.intensity > 0.62 or f.beat_conf < 0.35)):
             self.hold = 0.035
             self.ci += 0.25
         self.flash = 1.0 if self.hold > 0 else 0.0
         self.hold -= dt
-        base = pal(self.ci + self.u * 0.2 + ctx["shift"]) * (0.1 + 0.3 * f.bass)
+        base = pal(self.ci + self.u * 0.2 + ctx["shift"]) * (0.02 + 0.1 * f.bass ** 2)
         w = np.ones((self.n, 3), np.float32) * self.flash
         return np.maximum(base, w)
 
@@ -305,6 +349,7 @@ class Aurora(Effect):
         v = (v / 2.4 + 1) / 2
         self.lvl += ((0.25 + 0.75 * f.volume) - self.lvl) * min(1, dt * 1.5)
         bright = (0.35 + 0.65 * (np.sin(u * 7 - self.p[1] * 2) * 0.5 + 0.5)) * self.lvl
+        bright = bright * (0.85 + 0.15 * self.swell)
         return pal(v * 0.6 + self.t * 0.01 + ctx["shift"]) * bright[:, None]
 
 
@@ -318,16 +363,17 @@ class Waves(Effect):
 
     def draw(self, f, dt, pal, ctx):
         self.amp += ((0.3 + 0.7 * max(f.bass, f.volume)) - self.amp) * min(1, dt * 6)
-        ph = (f.beat_count + f.beat_phase) * ctx["speed"]
+        ph = (0.5 * self.beat_pos + 0.5 * self.punch()) * ctx["speed"]
         w = (np.sin(2 * np.pi * (self.d * 1.5 - ph)) * 0.5 + 0.5) ** 2
         col = pal(self.d * 0.4 + ph * 0.05 + ctx["shift"])
-        return col * (0.08 + w * self.amp)[:, None]
+        return col * (0.012 + w * self.amp)[:, None]
 
 
 class Bounce(Effect):
     name = "Bounce"
     energy = 0.6
     description = "Bass, mid and treble balls kicked outward from the centre by the music"
+    release = 0.12
 
     def setup(self):
         self.h = np.zeros(3)
@@ -336,20 +382,24 @@ class Bounce(Effect):
     def draw(self, f, dt, pal, ctx):
         lv = np.array([f.bass, f.mid, f.treble])
         hit = np.array([f.kick, f.snare or f.onset, f.hihat])
-        g = 3.0
+        g = 5.0 * max(0.7, f.bpm / 120.0)                  # snappier falls at faster tempos
         self.v -= g * dt
         self.h += self.v * dt
         for i in range(3):
             if self.h[i] <= 0:
                 self.h[i] = 0
                 self.v[i] = 0
-            if hit[i] or lv[i] > self.h[i] + 0.15:
-                self.v[i] = max(self.v[i], math.sqrt(2 * g * max(0.05, lv[i] * 0.95)))
-        out = pal(self.d * 0.2 + ctx["shift"]) * (0.03 + 0.1 * f.volume)
+            if self.h[i] >= 0.92:                          # the ends are a ceiling
+                self.h[i], self.v[i] = 0.92, min(0.0, self.v[i])
+            # a hit launches a ball that is (nearly) down, higher when that band is loud
+            if hit[i] and self.h[i] < 0.12:
+                top = 0.2 + 0.65 * lv[i] ** 1.5
+                self.v[i] = max(self.v[i], math.sqrt(2 * g * top))
+        out = pal(self.d * 0.2 + ctx["shift"]) * (0.01 + 0.04 * f.volume)
         for i in range(3):
             col = pal(i / 3 + ctx["shift"])
-            b = gauss(self.d, min(1, self.h[i]), 0.035)
-            out = np.maximum(out, col[None, :] * b[:, None])
+            b = gauss(self.d, min(1, self.h[i]), 1.3 * 2 * self.px)
+            out = np.maximum(out, col[None, :] * (b * (0.6 + 0.4 * lv[i]))[:, None])
         return out
 
 
@@ -402,7 +452,7 @@ class Harmony(Effect):
         left = self.u[:, None] < 0.5
         edge = np.where(left, self.cols[1], self.cols[2])
         out = self.cols[0] * (1 - a) + edge * a
-        breath = 0.85 + 0.15 * math.sin(self.t * 1.3)
+        breath = 0.82 + 0.18 * self.swell
         return out * self.lvl * breath
 
 
@@ -410,6 +460,7 @@ class Lightning(Effect):
     name = "Lightning"
     energy = 0.9
     description = "Snares strike lightning over smouldering embers"
+    release = 0.04
 
     def setup(self):
         self.bolts: list[list[float]] = []   # start, length, amp
@@ -422,7 +473,7 @@ class Lightning(Effect):
             self.kick = 1.0
         self.kick *= math.exp(-dt / 0.15)
         base_col = pal(0.15 + ctx["shift"] * 0.2)
-        out = base_col[None, :] * (self.ember * (0.05 + 0.25 * f.bass) + 0.3 * self.kick)[:, None]
+        out = base_col[None, :] * (self.ember * (0.015 + 0.12 * f.bass ** 2) + 0.22 * self.kick)[:, None]
         if f.snare or (f.onset and f.onset_strength > 0.8):
             ln = RNG.integers(4, max(6, self.n // 3))
             st = RNG.integers(0, max(1, self.n - ln))
@@ -454,9 +505,12 @@ class Scanner(Effect):
         pos = tri if tri <= 1 else 2 - tri
         pos = 0.03 + 0.94 * (pos * pos * (3 - 2 * pos))   # ease in/out
         self.trail *= math.exp(-dt / 0.18)
-        col = pal(f.beat_count / 8.0 + ctx["shift"])
+        if f.pulse:
+            self.flare = 1.0
+        self.flare = getattr(self, "flare", 0.0) * math.exp(-dt / 0.12)
+        col = pal(self.bars * 0.125 + ctx["shift"])
         head = gauss(self.u, pos, 0.025)[:, None]
-        amp = 0.6 + 0.4 * f.volume
+        amp = min(1.0, 0.5 + 0.3 * f.volume + 0.4 * self.flare)
         self.trail = np.maximum(self.trail, col[None, :] * head * amp)
         return np.maximum(self.trail, head * 0.35 * amp)
 
@@ -479,7 +533,7 @@ class Blocks(Effect):
                 b = RNG.integers(0, self.nblk)
                 self.amp[b] = 1.0
                 self.col[b] = pal(RNG.random() * 0.999 + ctx["shift"])
-            if f.beat_count % 4 == 0:
+            if f.downbeat:
                 self.amp = np.maximum(self.amp, 0.35)
         self.amp *= math.exp(-dt / max(0.1, f.beat_period * 0.6))
         gap = ((self.x * self.nblk / self.n) % 1.0)
@@ -523,13 +577,13 @@ class Rain(Effect):
         if f.hihat or (f.onset and RNG.random() < 0.5):
             self.drops.append([RNG.random(), RNG.choice([-1, 1]) * (0.05 + 0.1 * RNG.random()),
                                0.6 + 0.4 * f.volume, RNG.random()])
-        out = pal(self.u * 0.2 + 0.6 + ctx["shift"]) * (0.03 + 0.12 * f.bass)
+        out = pal(self.u * 0.2 + 0.6 + ctx["shift"]) * (0.01 + 0.06 * f.bass ** 2)
         alive = []
         for d in self.drops:
             d[0] += d[1] * dt * ctx["speed"]
             d[2] *= math.exp(-dt / 0.8)
             if d[2] > 0.03 and 0 <= d[0] <= 1:
-                out = np.maximum(out, pal(d[3] * 0.5 + ctx["shift"])[None, :] * (gauss(self.u, d[0], 0.012) * d[2])[:, None])
+                out = np.maximum(out, pal(d[3] * 0.5 + ctx["shift"])[None, :] * (self.dot(d[0]) * d[2])[:, None])
                 alive.append(d)
         self.drops = alive[-30:]
         return out
@@ -552,7 +606,7 @@ class Plasma(Effect):
         u = self.u * 6.0
         v = np.sin(u + self.p) + np.sin(u * 0.7 - self.p * 1.3) + np.sin(u * 1.9 + self.p * 0.6)
         v = (v / 3 + 1) / 2
-        lvl = 0.3 + 0.5 * f.volume + 0.3 * self.boost
+        lvl = 0.25 + 0.45 * f.volume + 0.25 * self.boost + 0.12 * self.swell
         return pal(v + ctx["shift"]) * min(1.0, lvl)
 
 
@@ -578,8 +632,8 @@ class TheaterChase(Effect):
     def draw(self, f, dt, pal, ctx):
         step = int((f.beat_count + f.beat_phase) * 4)
         on = ((self.x.astype(int) + step) % 4 == 0).astype(np.float32)
-        col = pal((f.beat_count // 4) * 0.21 + self.u * 0.2 + ctx["shift"])
-        return col * (on * (0.35 + 0.65 * f.volume) + 0.03)[:, None]
+        col = pal(self.bars * 0.21 + self.u * 0.2 + ctx["shift"])
+        return col * (on * (0.35 + 0.65 * f.volume) + 0.008)[:, None]
 
 
 class IdleGlow(Effect):
@@ -639,7 +693,7 @@ class Lasers(Effect):
             ln[0] += ln[1] * dt * ctx["speed"]
             ln[2] *= math.exp(-dt / 0.18)
             if ln[2] > 0.03 and ln[0] < 1.1:
-                b = gauss(self.d, ln[0], 0.6 / self.n) * ln[2]
+                b = gauss(self.d, ln[0], 1.7 / self.n) * ln[2]
                 out = np.maximum(out, pal(ln[3] + ctx["shift"])[None, :] * b[:, None])
                 alive.append(ln)
         self.lines = alive[-40:]
@@ -670,7 +724,7 @@ class Pyro(Effect):
                 self._burst(at, 26, 1.4)
         elif f.kick and (f.kick_strength > 0.75 or f.section == "drop"):
             self._burst(0.5 + RNG.normal(0, 0.15), 10, 0.9)
-        elif f.beat and f.beat_count % 4 == 0 and f.volume > 0.55:
+        elif f.downbeat and f.volume > 0.55:
             self._burst(0.5, 8, 0.7)
         self.flash *= math.exp(-dt / 0.12)
         out = np.ones((self.n, 3), np.float32) * self.flash * 0.8
@@ -682,10 +736,9 @@ class Pyro(Effect):
             p[:, 4] *= math.exp(-dt / 0.25)
             p = p[(p[:, 2] > 0) & (p[:, 0] > -0.05) & (p[:, 0] < 1.05)]
             self.p = p
-            idx = np.clip((p[:, 0] * self.n).astype(int), 0, self.n - 1)
             amp = np.clip(p[:, 2], 0, 1)
             cols = pal(p[:, 3] + ctx["shift"]) * (1 - p[:, 4:5]) + p[:, 4:5]   # white-hot first
-            np.maximum.at(out, idx, cols * amp[:, None])
+            self.splat(out, p[:, 0], cols * amp[:, None])
         return np.clip(out, 0, 1)
 
 
@@ -699,7 +752,7 @@ class Fireworks(Effect):
         self.sparks = np.zeros((0, 4), np.float32)   # pos, vel, life, colour
 
     def draw(self, f, dt, pal, ctx):
-        if (f.snare or (f.beat and f.beat_count % 2 == 0)) and len(self.rockets) < 3:
+        if (f.snare or (f.beat and f.bar_beat % 2 == 0)) and len(self.rockets) < 3:
             side = RNG.integers(0, 2)
             target = 0.25 + 0.5 * RNG.random()
             self.rockets.append([0.0 if side == 0 else 1.0, target, RNG.random()])
@@ -713,7 +766,7 @@ class Fireworks(Effect):
                                r[2] + RNG.normal(0, 0.05, k)], 1)
                 self.sparks = np.vstack([self.sparks, sp])[-200:]
             else:
-                out = np.maximum(out, gauss(self.u, r[0], 0.01)[:, None] * 0.8)
+                out = np.maximum(out, self.dot(r[0])[:, None] * 0.8)
                 keep.append(r)
         self.rockets = keep
         s = self.sparks
@@ -723,9 +776,8 @@ class Fireworks(Effect):
             s[:, 2] -= dt
             s = s[(s[:, 2] > 0) & (s[:, 0] >= 0) & (s[:, 0] < 1)]
             self.sparks = s
-            idx = (s[:, 0] * self.n).astype(int)
-            tw = 0.6 + 0.4 * RNG.random(len(s))
-            np.maximum.at(out, idx, pal(s[:, 3] + ctx["shift"]) * (np.clip(s[:, 2], 0, 1) * tw)[:, None])
+            tw = 0.75 + 0.25 * RNG.random(len(s))
+            self.splat(out, s[:, 0], pal(s[:, 3] + ctx["shift"]) * (np.clip(s[:, 2], 0, 1) * tw)[:, None])
         return out
 
 
@@ -768,7 +820,7 @@ class Lighters(Effect):
         for i, p in enumerate(self.pos):
             flick = 0.75 + 0.25 * math.sin(self.t * (7 + i) + self.ph[i]) * RNG.random()
             col = 0.7 * warm + 0.3 * pal(p + ctx["shift"])
-            out = np.maximum(out, col[None, :] * (gauss(self.u, p + sway[i], 0.012) * flick)[:, None])
+            out = np.maximum(out, col[None, :] * (self.dot(p + sway[i], 1.1) * flick)[:, None])
         return out * self.lvl
 
 
@@ -779,19 +831,20 @@ class Heartbeat(Effect):
 
     def draw(self, f, dt, pal, ctx):
         ph = f.beat_phase
-        e1 = math.exp(-ph / 0.07)
-        e2 = 0.7 * math.exp(-(ph - 0.22) / 0.07) if ph > 0.22 else 0.0
-        env = max(e1, e2) if f.beat_conf > 0.15 else 0.0
-        spread = 0.35 + 0.65 * env
-        shape = np.clip(1 - self.d / spread, 0, 1) ** 1.5
+        e1 = math.exp(-ph / 0.12)
+        e2 = 0.75 * math.exp(-(ph - 0.25) / 0.12) if ph > 0.25 else 0.0
+        env = max(e1, e2) if f.beat_conf > 0.15 else 0.3
+        spread = 0.4 + 0.6 * env
+        shape = np.clip(1 - self.d / spread, 0, 1)
         col = pal(f.beat_count * 0.05 + self.d * 0.2 + ctx["shift"])
-        return col * (shape * (0.08 + 0.92 * env) * (0.5 + 0.5 * f.volume))[:, None]
+        return col * (shape * (0.06 + 0.94 * env) * (0.6 + 0.4 * f.volume))[:, None]
 
 
 class CodeRain(Effect):
     name = "Code Rain"
     energy = 0.5
     description = "Digital streaks pour in from both ends towards the centre"
+    release = 0.04
 
     def setup(self):
         self.s: list[list[float]] = []   # d position (1 -> 0), speed, side, colour
@@ -810,7 +863,7 @@ class CodeRain(Effect):
                 head = (np.abs(behind) < 1.0 / self.n) & (side == st[2])
                 col = pal(st[3] + ctx["shift"])
                 out = np.maximum(out, col[None, :] * tail[:, None] * 0.8)
-                out[head] = np.maximum(out[head], 0.9)
+                out[head] = np.maximum(out[head], col * 0.45 + 0.45)
                 keep.append(st)
         self.s = keep[-24:]
         return out
@@ -820,6 +873,7 @@ class Glitch(Effect):
     name = "Glitch"
     energy = 0.85
     description = "Snares tear and shift the image, kicks jolt it"
+    release = 0.05
 
     def setup(self):
         self.off = 0
@@ -832,8 +886,8 @@ class Glitch(Effect):
             ln = int(RNG.integers(3, max(4, self.n // 4)))
             self.tears.append([int(RNG.integers(0, self.n - ln)), ln, int(RNG.integers(-8, 8)), 0.15,
                                int(RNG.integers(0, 3))])
-        base = pal((self.u * 2).round(1) * 0.5 + ctx["shift"] + f.beat_count * 0.125)
-        img = np.roll(base, self.off, axis=0) * (0.25 + 0.75 * f.volume)
+        base = pal((self.u * 2).round(1) * 0.5 + ctx["shift"] + self.bars * 0.125)
+        img = np.roll(base, self.off, axis=0) * (0.12 + 0.6 * f.volume)
         keep = []
         for t in self.tears:
             t[3] -= dt
@@ -866,13 +920,12 @@ class Meteors(Effect):
             d = RNG.choice([-1, 1])
             self.m.append([0.0 if d > 0 else 1.0, d * (0.5 + 1.0 * RNG.random() * (0.5 + f.intensity)),
                            RNG.random(), 0.05 + 0.2 * RNG.random()])
-        self.img *= math.exp(-dt / 0.12) * (0.8 + 0.2 * RNG.random(self.n))[:, None]
+        self.img *= math.exp(-dt / 0.14)
         keep = []
         for m in self.m:
             m[0] += m[1] * dt * ctx["speed"]
             if 0 <= m[0] <= 1:
-                i = int(m[0] * (self.n - 1))
-                self.img[i] = np.maximum(self.img[i], pal(m[2] + ctx["shift"]) * 0.7 + 0.3)
+                self.splat(self.img, np.array([m[0]]), (pal(m[2] + ctx["shift"]) * 0.75 + 0.25)[None, :])
                 keep.append(m)
         self.m = keep[-12:]
         return self.img
@@ -895,7 +948,7 @@ class Kaleidoscope(Effect):
         lv = np.interp(tri * (nb - 1), np.arange(nb), f.bands)
         which = (self.u * 4).astype(int)
         col = pal(which * 0.25 + self.rot + tri * 0.2 + ctx["shift"])
-        return col * (0.05 + lv[:, None] ** 1.3)
+        return col * (0.01 + lv[:, None] ** 1.3)
 
 
 class StageWash(Effect):
@@ -910,7 +963,7 @@ class StageWash(Effect):
         self.bump = 0.0
 
     def draw(self, f, dt, pal, ctx):
-        if f.beat and f.beat_count % (4 if f.intensity > 0.55 else 8) == 0:
+        if f.downbeat and (f.intensity > 0.55 or self.bars % 2 == 0):
             self.c0 = self.c0 + (self.c1 - self.c0) * self.mix
             self.c1 = self.c0 + 0.2 + 0.15 * RNG.random()
             self.mix = 0.0
@@ -921,7 +974,7 @@ class StageWash(Effect):
         self.lvl += ((0.35 + 0.65 * f.volume) - self.lvl) * min(1, dt * 4)
         c = self.c0 + (self.c1 - self.c0) * self.mix
         col = pal(c + self.d * 0.08 + ctx["shift"])
-        return col * min(1.0, self.lvl + 0.15 * self.bump) * (1 - 0.25 * self.d)[:, None]
+        return col * min(1.0, self.lvl + 0.12 * self.bump + 0.1 * self.swell) * (1 - 0.25 * self.d)[:, None]
 
 
 class Duo(Effect):
@@ -942,7 +995,7 @@ class Duo(Effect):
         side = ((self.u * segs).astype(int) + self.swap) % 2
         a, b = pal(0.0 + ctx["shift"]), pal(0.5 + ctx["shift"])
         col = np.where(side[:, None] == 0, a, b)
-        return col * (0.25 + 0.75 * self.flash) * (0.5 + 0.5 * f.volume)
+        return col * (0.1 + 0.9 * self.flash) * (0.5 + 0.5 * f.volume)
 
 
 class Converge(Effect):
@@ -1009,14 +1062,14 @@ class Candlelight(Effect):
         self.flare = 0.0
 
     def draw(self, f, dt, pal, ctx):
-        self.fl += (RNG.random(self.n).astype(np.float32) - self.fl) * min(1, dt * 8)
-        sm = np.convolve(self.fl, np.ones(5) / 5, mode="same")
+        self.fl += (RNG.random(self.n).astype(np.float32) - self.fl) * min(1, dt * 4)
+        sm = np.convolve(self.fl, np.ones(5) / 5, mode="same") ** 1.6
         if f.onset:
             self.flare = 0.6
         self.flare *= math.exp(-dt / 0.4)
         warm = np.array([1.0, 0.45, 0.12], np.float32)
         col = 0.65 * warm + 0.35 * pal(self.u * 0.2 + ctx["shift"])
-        b = (0.3 + 0.5 * sm) * (0.35 + 0.65 * f.volume) + 0.2 * self.flare
+        b = (0.12 + 0.75 * sm) * (0.35 + 0.65 * f.volume) + 0.2 * self.flare
         return col * b[:, None]
 
 
@@ -1047,7 +1100,7 @@ class LEDBars(Effect):
             col = pal(k / 3 + pos * 0.25 + ctx["shift"])
             seg = col * on[:, None]
             pk = np.abs(pos - self.peak[k]) < 1.5 / m
-            seg[pk] = 0.9
+            seg[pk] = col[pk] * 0.5 + 0.45
             out[lo:hi] = seg
         return out
 
@@ -1095,7 +1148,7 @@ class MovingHeads(Effect):
         self.flash *= math.exp(-dt / 0.12)
         beats = (f.beat_count + f.beat_phase) * ctx["speed"]
         bar = beats / 4.0
-        pattern = int(bar // 4) % 3                     # new choreography every 4 bars
+        pattern = (self.bars // 4) % 3                  # new choreography every 4 (real) bars
         ph = 2 * math.pi * bar * 0.5                    # one full sweep per 2 bars
         k = 4
         out = pal(self.u * 0.1 + ctx["shift"]) * 0.02
@@ -1124,15 +1177,24 @@ class Blinders(Effect):
     def setup(self):
         self.hit = 0.0
         self.last = -10.0
+        self.kick = 0.0
 
     def draw(self, f, dt, pal, ctx):
-        big = f.drop or (f.beat and f.beat_count % 4 == 0 and f.intensity > 0.62) or \
-            (f.kick and f.kick_strength > 0.9 and f.intensity > 0.7)
-        if big and self.t - self.last > 0.9:
+        # full blast on the big moments (drops, a loud 4-bar phrase start, learned accents),
+        # a smaller hit on a loud "1"; in between the coloured lamp banks pump with the kick
+        big = f.drop or (f.downbeat and self.bars % 4 == 1 and f.intensity > 0.62) or \
+            (getattr(f, "accent", False) and f.intensity > 0.6)
+        if big and self.t - self.last > 1.5:
             self.hit, self.last = 1.0, self.t
+        elif f.downbeat and f.intensity > 0.62:
+            self.hit = max(self.hit, 0.5)
         self.hit *= math.exp(-dt / 0.55)                # lamps cool down slowly
+        if f.kick:
+            self.kick = 1.0
+        self.kick *= math.exp(-dt / 0.14)
         bank = ((self.x.astype(int) // max(2, self.n // 8)) % 2 == 0).astype(np.float32)   # lamp banks
-        base = pal(self.u * 0.3 + ctx["shift"]) * (0.06 + 0.2 * f.bass)
+        pump = (0.03 + 0.4 * self.kick * (0.4 + 0.6 * f.volume)) * (0.35 + 0.65 * bank)
+        base = pal(self.u * 0.3 + ctx["shift"]) * pump[:, None]
         lamp = WARM_WHITE[None, :] * (self.hit ** 1.3 * (0.75 + 0.25 * bank))[:, None]
         return np.clip(base + lamp, 0, 1)
 
@@ -1151,8 +1213,8 @@ class FollowSpot(Effect):
             0.15 + 0.7 * (((int(np.argmax(f.chroma)) * 7) % 12) / 11.0)
         self.pos += (target - self.pos) * min(1, dt * 0.8)          # operators move smoothly
         self.lvl += ((0.45 + 0.55 * f.volume) - self.lvl) * min(1, dt * 3)
-        spot = np.exp(-0.5 * ((self.u - self.pos) / 0.07) ** 2)
-        wash = pal(self.u * 0.4 + ctx["shift"]) * (0.12 + 0.1 * f.mid)
+        spot = np.exp(-0.5 * ((self.u - self.pos) / 0.07) ** 2) * (0.9 + 0.1 * self.swell)
+        wash = pal(self.u * 0.4 + ctx["shift"]) * (0.07 + 0.08 * f.mid + 0.05 * self.swell)
         return np.clip(wash + WARM_WHITE[None, :] * (spot * self.lvl)[:, None], 0, 1)
 
 
@@ -1172,7 +1234,7 @@ class HazeBeams(Effect):
         for i in range(3):
             pos = 0.5 + 0.4 * math.sin(self.p[i] * 2 + i * 2.1)
             beam = np.exp(-0.5 * ((self.u - pos) / 0.12) ** 2) * (0.75 + 0.25 * self.noise)
-            out = out + pal(i / 3 + ctx["shift"])[None, :] * (beam * (0.25 + 0.6 * f.volume))[:, None]
+            out = out + pal(i / 3 + ctx["shift"])[None, :] * (beam * (0.22 + 0.55 * f.volume + 0.12 * self.swell))[:, None]
         return np.clip(out, 0, 1)
 
 
@@ -1188,13 +1250,13 @@ class MirrorBall(Effect):
         self.tw = np.zeros(k)
 
     def draw(self, f, dt, pal, ctx):
-        self.pos = (self.pos + dt * 0.04 * (f.bpm / 120) * ctx["speed"]) % 1.0      # the ball turns
+        self.pos = (self.pos + dt * 0.04 * (f.bpm / 120) * (0.7 + 0.6 * f.intensity) * ctx["speed"]) % 1.0
         if f.hihat or f.onset:
             self.tw[RNG.integers(0, len(self.tw), 2)] = 1.0
         self.tw *= math.exp(-dt / 0.25)
         out = pal(self.u * 0.2 + ctx["shift"]) * 0.03
         for p, c, tw in zip(self.pos, self.col, self.tw):
-            dot = np.exp(-0.5 * ((self.u - p) / 0.008) ** 2)
+            dot = self.dot(p, 0.9)
             col = 0.55 * WARM_WHITE + 0.45 * pal(c + ctx["shift"])
             out = np.maximum(out, col[None, :] * (dot * (0.45 + 0.35 * f.volume + 0.5 * tw))[:, None])
         return np.clip(out, 0, 1)
@@ -1240,7 +1302,7 @@ class BeamFan(Effect):
         for i in range(k):
             off = (i + 0.5) / k * spread * 0.5
             for pos in (0.5 - off, 0.5 + off):
-                beam = np.exp(-0.5 * ((self.u - pos) / 0.012) ** 2)
+                beam = self.dot(pos, 0.9)
                 out = np.maximum(out, pal(i / k + ctx["shift"])[None, :] * (beam * (0.5 + 0.5 * f.volume))[:, None])
         return out
 
@@ -1260,7 +1322,7 @@ class CO2Jets(Effect):
         elif f.kick and f.kick_strength > 0.8 and f.intensity > 0.6:
             self.plume[RNG.integers(0, len(self.plume))] = 0.8
         self.plume *= math.exp(-dt / 0.35)
-        out = pal(self.u * 0.2 + ctx["shift"]) * (0.08 + 0.3 * f.bass)
+        out = pal(self.u * 0.2 + ctx["shift"]) * (0.02 + 0.12 * f.bass ** 2)
         for nz, a in zip(self.nozzles, self.plume):
             if a > 0.02:
                 w = 0.03 + 0.07 * (1 - a)                    # the plume widens as it fades
@@ -1277,11 +1339,11 @@ class TrussChase(Effect):
     def draw(self, f, dt, pal, ctx):
         groups = 8
         step = int((f.beat_count + f.beat_phase) * 2)              # eighth notes
-        direction = 1 if (f.beat_count // 4) % 2 == 0 else -1
+        direction = 1 if self.bars % 2 == 0 else -1
         g = (self.x * groups / self.n).astype(int)
         lit = (g == (step * direction) % groups).astype(np.float32)
         trail = (g == (step * direction - direction) % groups).astype(np.float32) * 0.3
-        col = pal((f.beat_count // 4) * 0.13 + g / groups * 0.2 + ctx["shift"])
+        col = pal(self.bars * 0.13 + g / groups * 0.2 + ctx["shift"])
         return col * ((lit + trail) * (0.4 + 0.6 * f.volume) + 0.03)[:, None]
 
 

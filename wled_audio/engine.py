@@ -372,8 +372,7 @@ class Engine(threading.Thread):
             return x
 
         img, top = post(img), post(top)
-        out = ((np.power(img, 2.2) * 255.0 + 0.5).astype(np.uint8),
-               (np.power(top, 2.2) * 255.0 + 0.5).astype(np.uint8))
+        out = (self._quantize(img, 0), self._quantize(top, 1))
 
         # optional delay so the light lines up with laggy (wireless) speakers
         # the learned show is already shifted; live mode can only delay (never predict) except beats
@@ -400,6 +399,27 @@ class Engine(threading.Thread):
             self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma
             self.frame_top = (top * 255).astype(np.uint8) if self.director.has_top else None
             self.features = f
+
+    def _quantize(self, x: np.ndarray, key: int) -> np.ndarray:
+        """Perceptual 0..1 -> 8-bit LED values (gamma 2.2) with temporal dithering: dim
+        levels and slow fades fall between the few lowest LED codes, so each pixel carries
+        its rounding error to the next frame. Fades glide instead of stepping, and dim
+        glows keep their colour. Near-black stays black (no sparkle)."""
+        v = np.power(np.clip(x, 0, 1), 2.2) * 255.0
+        errs = getattr(self, "_dither_err", None)
+        if errs is None:
+            errs = self._dither_err = {}
+        err = errs.get(key)
+        if err is None or err.shape != v.shape:
+            err = np.zeros_like(v)
+        acc = v + err
+        q = np.floor(acc + 0.5)
+        dark = v < 0.3
+        q[dark] = 0.0
+        err = np.clip(acc - q, -0.5, 0.5)
+        err[dark] = 0.0
+        errs[key] = err
+        return np.clip(q, 0, 255).astype(np.uint8)
 
     def stop(self):
         self.running = False
