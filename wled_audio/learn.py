@@ -1,0 +1,905 @@
+"""Song learning: the first play teaches RAVE the song, later plays are predictive.
+
+First play
+    The analyzer hands every 10 ms hop to a Recorder (spectrum, volume, onset
+    flux and kick/snare/hi-hat hits). All AI genre checks of the song are kept.
+After the song
+    analyze() looks at the whole song at once, so unlike the live analysis it
+    can look ahead: a dynamic-programming beat tracker gives an exact beat grid,
+    bass energy picks the downbeats, and bar-level energy/bass curves give the
+    song structure (intro / verse / chorus / breakdown / build-up / drop), all
+    snapped to bars. The genre is decided from *all* checks of the song.
+Next plays
+    SongSync locks onto the position in the song (Windows media position from
+    Spotify as a hint, refined by matching the live onset curve against the
+    stored one to ~10 ms). The engine then plays the learned show slightly
+    ahead of time (auto lag compensation), so beats and drops land exactly.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import time
+import zlib
+
+import numpy as np
+from collections import deque
+
+from .analysis import HOP_RATE, NB, Features
+
+SONG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "songs")
+INDEX_FILE = os.path.join(SONG_DIR, "index.json")
+MAX_HOPS = HOP_RATE * 60 * 15          # 15 minutes
+VERSION = 1
+
+
+def song_file(key: str) -> str:
+    return os.path.join(SONG_DIR, f"{zlib.crc32(key.encode('utf-8')):08x}.npz")
+
+
+# ============================================================================= recording
+class Recorder:
+    def __init__(self, key: str, title: str, pos0: float, duration: float = 0.0):
+        self.key, self.title, self.pos0 = key, title, max(0.0, pos0)
+        self.duration = duration          # full song length from the player (0 = unknown)
+        self.n = 0
+        self.bands = np.zeros((MAX_HOPS, NB), np.uint8)
+        self.vol = np.zeros(MAX_HOPS, np.uint8)
+        self.flux = np.zeros(MAX_HOPS, np.float16)
+        self.fkick = np.zeros(MAX_HOPS, np.float16)
+        self.flags = np.zeros(MAX_HOPS, np.uint8)
+        self.kstr = np.zeros(MAX_HOPS, np.uint8)
+        self.ldb = np.zeros(MAX_HOPS, np.float16)    # raw loudness (dB, no auto-gain)
+        self.bdb = np.zeros(MAX_HOPS, np.float16)    # raw bass level (dB)
+        self.started = time.time()
+        self.aborted = ""
+
+    def push(self, bands, vol, flux, fkick, flags, kstr, ldb=-100.0, bdb=-100.0):
+        i = self.n
+        if i >= MAX_HOPS:
+            return
+        self.bands[i] = np.clip(bands * 255, 0, 255)
+        self.vol[i] = min(255, int(vol * 255))
+        self.flux[i] = flux
+        self.fkick[i] = fkick
+        self.flags[i] = flags
+        self.kstr[i] = min(255, int(kstr * 255))
+        self.ldb[i] = ldb
+        self.bdb[i] = bdb
+        self.n = i + 1
+
+    @property
+    def seconds(self) -> float:
+        return self.n / HOP_RATE
+
+    def song_time(self) -> float:
+        return self.pos0 + self.seconds
+
+
+# ============================================================================= analysis
+def _pct(x: np.ndarray) -> np.ndarray:
+    """Rank-percentile of every value within the song (0..1)."""
+    if len(x) < 2:
+        return np.full(len(x), 0.5)
+    order = np.argsort(np.argsort(x))
+    return order / (len(x) - 1)
+
+
+def _tempo(o: np.ndarray) -> float:
+    n = len(o)
+    f = np.fft.rfft(o - o.mean(), 2 * n)
+    ac = np.fft.irfft(f * np.conj(f))[:n]
+    ac /= ac[0] + 1e-9
+    lags = np.arange(30, 101)
+    score = ac[lags] + 0.5 * ac[np.minimum(lags * 2, n - 1)]
+    score *= np.exp(-0.5 * (np.log2(6000.0 / lags / 120.0) / 0.9) ** 2)
+    i = int(np.argmax(score))
+    L = float(lags[i])
+    if 0 < i < len(lags) - 1:
+        a, b, c = score[i - 1], score[i], score[i + 1]
+        den = a - 2 * b + c
+        if abs(den) > 1e-9:
+            L += 0.5 * (a - c) / den
+    return L
+
+
+def _beats_dp(o: np.ndarray, period: float, tightness: float = 300.0) -> np.ndarray:
+    """Ellis-style dynamic-programming beat tracker (frames)."""
+    n = len(o)
+    local = o / (o.std() + 1e-9)
+    lo, hi = max(1, int(round(period * 0.5))), int(round(period * 2.0))
+    prange = np.arange(-hi, -lo + 1)
+    txcost = -tightness * np.log(-prange / period) ** 2
+    score = local.copy()
+    back = np.full(n, -1, np.int64)
+    for t in range(hi, n):
+        cand = score[t + prange] + txcost
+        k = int(np.argmax(cand))
+        score[t] = local[t] + cand[k]
+        back[t] = t + prange[k]
+    tail = max(hi, n - int(period * 2))
+    t = tail + int(np.argmax(score[tail:]))
+    beats = []
+    while t >= 0:
+        beats.append(t)
+        t = back[t]
+    return np.array(beats[::-1], np.int64)
+
+
+def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: dict | None = None) -> dict:
+    n = rec.n
+    bands = rec.bands[:n].astype(np.float32) / 255.0
+    vol = rec.vol[:n].astype(np.float32) / 255.0
+    env = 0.5 * rec.flux[:n].astype(np.float32) + 0.5 * rec.fkick[:n].astype(np.float32)
+    o = np.maximum(0.0, env - np.convolve(env, np.ones(32) / 32, mode="same"))
+
+    period = _tempo(o)
+    beats = _beats_dp(o, period)
+    bass = bands[:, bass_idx].mean(axis=1)
+    treble = bands[:, treble_idx].mean(axis=1)
+    if len(beats) < 8:                      # no pulse (ambient...): 2 s pseudo-bars
+        beats = np.arange(0, n, HOP_RATE // 2)
+    # downbeats: musical changes (loudness / bass) happen on bar lines, so pick the
+    # beat phase whose beats line up with the biggest changes; bass on beats breaks ties
+    ldb_all = rec.ldb[:n].astype(np.float64)
+    bdb_all = rec.bdb[:n].astype(np.float64)
+    w = max(10, int(period))
+
+    def novelty(x):
+        cs = np.concatenate([[0.0], np.cumsum(np.maximum(x, -90.0))])
+        t = np.clip(beats, w, n - w)
+        return np.abs((cs[t + w] - cs[t]) - (cs[t] - cs[t - w])) / w
+
+    nov = novelty(ldb_all) + novelty(bdb_all)
+    be = bass[np.clip(beats, 0, n - 1)]
+    score = [(nov[k::4].sum() / (nov.sum() + 1e-9)) + 0.1 * (be[k::4].mean() if len(be[k::4]) else 0)
+             for k in range(4)]
+    phase = int(np.argmax(score))
+    downbeats = beats[phase::4]
+    if len(downbeats) < 2 or downbeats[0] > 0:
+        downbeats = np.concatenate([[0], downbeats])
+    bar_edges = np.concatenate([downbeats, [n]])
+    nb = len(bar_edges) - 1
+
+    def bar_mean(x):
+        return np.array([x[bar_edges[i]:max(bar_edges[i] + 1, bar_edges[i + 1])].mean() for i in range(nb)])
+
+    ldb = rec.ldb[:n].astype(np.float32)
+    bdb = rec.bdb[:n].astype(np.float32)
+    Lb, Bb = bar_mean(ldb), bar_mean(bdb)
+    E, B = _pct(Lb), _pct(Bb)
+    live_bars = Lb > -90                          # bars that are not silent
+    Lmed = float(np.median(Lb[live_bars])) if live_bars.any() else -30.0
+    Bmed = float(np.median(Bb[live_bars])) if live_bars.any() else -30.0
+    roles = np.array(["verse"] * nb, dtype=object)
+    # breakdown: the bass drops out (well below the song's normal bass), loud pads or not
+    bd = Bb < Bmed - 9.0
+    # chorus: the louder of two loudness groups among the normal (bass-carrying) bars
+    mix = Lb + 0.5 * Bb
+    norm = live_bars & ~bd
+    if norm.sum() >= 4:
+        x = mix[norm]
+        lo, hi = float(x.min()), float(x.max())
+        for _ in range(12):                       # 1-D two-cluster k-means
+            mid = 0.5 * (lo + hi)
+            a, b = x[x < mid], x[x >= mid]
+            if len(a) == 0 or len(b) == 0:
+                break
+            lo, hi = float(a.mean()), float(b.mean())
+        if hi - lo >= 2.5:
+            roles[norm & (mix >= 0.5 * (lo + hi))] = "chorus"
+    roles[bd] = "breakdown"
+    # intro: the quiet opening bars (clearly below the song's normal loudness)
+    for i in range(min(nb, 16)):
+        if Lb[i] >= Lmed - 8.0:
+            break
+        roles[i] = "intro"
+    # phrase smoothing: majority vote in 4-bar groups (keeps the intro as is)
+    first = int(np.argmax(roles != "intro")) if (roles != "intro").any() else nb
+    for g in range(first, nb, 4):
+        grp = roles[g:g + 4]
+        vals, cnt = np.unique(grp, return_counts=True)
+        roles[g:g + 4] = vals[int(np.argmax(cnt))]
+    # drops: bass comes back hard after a breakdown; build-up = rising end of that breakdown
+    drops = []
+    i = first
+    while i < nb:
+        if roles[i] == "breakdown":
+            j = i
+            while j < nb and roles[j] == "breakdown":
+                j += 1
+            if j < nb and Bb[j] >= Bmed - 4.0 and j - i >= 2:
+                k = j
+                while k < nb and k - j < 16 and Bb[k] >= Bmed - 6.0:
+                    roles[k] = "drop"
+                    k += 1
+                # snap the drop to the exact beat where the bass slams back in
+                cand = beats[(beats >= bar_edges[j] - 4 * period) & (beats <= bar_edges[j] + 4 * period)]
+                if len(cand):
+                    cs = np.concatenate([[0.0], np.cumsum(np.maximum(bdb_all, -90.0))])
+                    c = np.clip(cand, w, n - w)
+                    rise = (cs[c + w] - cs[c]) - (cs[c] - cs[c - w])
+                    drop_at = int(cand[int(np.argmax(rise))])
+                else:
+                    drop_at = int(bar_edges[j])
+                drops.append(drop_at)
+                seg = E[i:j]
+                if len(seg) >= 4 and seg[len(seg) // 2:].mean() > seg[: len(seg) // 2].mean() + 0.05:
+                    roles[j - min(4, len(seg) // 2):j] = "build"
+                i = k
+                continue
+            i = j
+        else:
+            i += 1
+    sections = []
+    for b in range(nb):
+        t0, t1 = bar_edges[b] / HOP_RATE, bar_edges[b + 1] / HOP_RATE
+        if sections and sections[-1][2] == roles[b]:
+            sections[-1][1] = t1
+        else:
+            sections.append([t0, t1, str(roles[b])])
+    # move each drop section's start to its exact (beat-snapped) drop time
+    for d in drops:
+        td = d / HOP_RATE
+        for si, sec in enumerate(sections):
+            if sec[2] == "drop" and abs(sec[0] - td) < 4 * period / HOP_RATE:
+                sec[0] = td
+                if si > 0:
+                    sections[si - 1][1] = td
+                break
+
+    # song-relative intensity per hop (3 s smoothed loudness percentile)
+    sm = np.convolve(ldb, np.ones(300) / 300, mode="same")
+    inten = (_pct(sm[::10]).repeat(10)[:n] * 255).astype(np.uint8)
+    if len(inten) < n:
+        inten = np.pad(inten, (0, n - len(inten)), mode="edge")
+
+    # genre from every check of the whole song
+    acc, wsum, en, va = {}, 0.0, 0.0, 0.0
+    for scores, music_p, speech_p, energy, valence in genre_results:
+        w = max(0.0, music_p - 0.5 * speech_p)
+        if w <= 0:
+            continue
+        for g, v in scores.items():
+            acc[g] = acc.get(g, 0.0) + w * v
+        en += w * energy
+        va += w * valence
+        wsum += w
+    genre, gscores = None, {}
+    if wsum > 0:
+        gscores = {g: v / wsum for g, v in acc.items()}
+        en, va = en / wsum, va / wsum
+    if online:                                   # what the artist is counts most
+        keys = set(gscores) | set(online)
+        gscores = {g: 0.75 * online.get(g, 0.0) + (0.25 if gscores else 0.0) * gscores.get(g, 0.0) for g in keys}
+    if gscores:
+        genre = max(gscores, key=gscores.get)
+
+    meta = dict(version=VERSION, key=rec.key, title=rec.title, pos0=rec.pos0, seconds=rec.seconds,
+                duration=rec.duration,
+                bpm=60.0 * HOP_RATE / period, sections=sections, drops=[d / HOP_RATE for d in drops],
+                genre=genre, genre_scores=gscores, energy=en, valence=va, checks=len(genre_results),
+                learned_at=time.time())
+    try:                                         # movements + colour groups + accents
+        meta.update(compute_movements(rec.bands[:n], rec.flags[:n], inten, env, downbeats / HOP_RATE))
+    except Exception:
+        meta.update(movements=[], accents=[], groups={})
+    arrays = dict(bands=rec.bands[:n], vol=rec.vol[:n], env=env.astype(np.float16), flags=rec.flags[:n],
+                  kstr=rec.kstr[:n], inten=inten, beats=(beats / HOP_RATE).astype(np.float32),
+                  downbeats=(downbeats / HOP_RATE).astype(np.float32))
+    return dict(meta=meta, arrays=arrays)
+
+
+# ============================================================================= stored song
+class LearnedSong:
+    def __init__(self, path: str):
+        z = np.load(path, allow_pickle=False)
+        self.meta = json.loads(str(z["meta"]))
+        self.bands = z["bands"]
+        self.vol = z["vol"]
+        self.env = z["env"].astype(np.float32)
+        self.flags = z["flags"]
+        self.kstr = z["kstr"]
+        self.inten = z["inten"]
+        self.pos0 = float(self.meta["pos0"])
+        self.beats = z["beats"].astype(np.float64) + self.pos0
+        self.downbeats = z["downbeats"].astype(np.float64) + self.pos0
+        self.sections = [(a + self.pos0, b + self.pos0, r) for a, b, r in self.meta["sections"]]
+        self.drops = np.array([d + self.pos0 for d in self.meta["drops"]])
+        self.n = len(self.vol)
+        self.end = self.pos0 + self.n / HOP_RATE
+        self.genre = self.meta.get("genre")
+        if "movements" not in self.meta:              # songs learned before movements existed
+            try:
+                mv = compute_movements(z["bands"], self.flags, self.inten, self.env, z["downbeats"])
+                self.meta.update(mv)
+            except Exception:
+                self.meta.update(movements=[], accents=[], groups={})
+        self.movements = [(a + self.pos0, b + self.pos0, g, s) for a, b, g, s in self.meta["movements"]]
+        self.accents = np.array([a + self.pos0 for a in self.meta["accents"]])
+        self.groups = {int(k): v for k, v in self.meta.get("groups", {}).items()}
+
+    def covers(self, t: float) -> bool:
+        return self.pos0 <= t < self.end - 0.05
+
+    def movement_at(self, t: float):
+        """(group id, boundary sharpness) of the movement playing at t, or (-1, 0)."""
+        for a, b, g, s in self.movements:
+            if a <= t < b:
+                return g, s
+        return -1, 0.0
+
+    def role_at(self, t: float):
+        for a, b, r in self.sections:
+            if a <= t < b:
+                return r, t - a
+        return "verse", 0.0
+
+
+def compute_movements(bands_u8, flags, inten_u8, env, downbeats_s) -> dict:
+    """Split the song into movements and give similar movements the same colour group.
+
+    * Abrupt changes: Foote novelty on a bar-level self-similarity matrix of the
+      sound's character (spectral shape, onset / kick / snare / hi-hat density,
+      loudness). Peaks start a new movement; movements that sound alike share a group.
+    * Gradual changes: a long movement whose loudness/brightness climbs (or falls)
+      steadily is split into stages along that ramp, so the colours travel with it.
+    * Accents: bars clearly louder than their neighbours.
+    Returns {"movements": [[t0, t1, group, sharpness]], "accents": [t], "groups": {g: info}}.
+    """
+    n = len(inten_u8)
+    if n < HOP_RATE * 20:
+        return dict(movements=[], accents=[], groups={})
+    bands = bands_u8.astype(np.float32) / 255.0
+    inten = inten_u8.astype(np.float32) / 255.0
+    edges = np.unique(np.concatenate([[0], np.asarray(downbeats_s) * HOP_RATE, [n]]).astype(int))
+    edges = edges[(edges >= 0) & (edges <= n)]
+    if len(edges) < 12:                                    # no usable bars: 2 s blocks
+        edges = np.arange(0, n + 1, 2 * HOP_RATE)
+    nb = len(edges) - 1
+
+    def per_bar(x):
+        return np.array([x[edges[i]:max(edges[i] + 1, edges[i + 1])].mean(axis=0) for i in range(nb)])
+
+    shape = per_bar(bands)
+    shape = shape / (shape.sum(axis=1, keepdims=True) + 1e-6)
+    hi = per_bar(bands[:, 17:].mean(axis=1))
+    rate = lambda bit: per_bar(((flags & bit) > 0).astype(np.float32)) * HOP_RATE
+    loud = per_bar(inten)
+    F = np.column_stack([shape * 4, rate(1), rate(2), rate(4), rate(8), loud * 2, per_bar(env), hi * 2])
+    F = (F - F.mean(0)) / (F.std(0) + 1e-6)
+    F[:, :24] *= 0.35                                      # 24 shape dims shouldn't dominate
+    Fs = np.array([F[max(0, i - 1):i + 2].mean(0) for i in range(nb)])
+    D = np.sqrt(((Fs[:, None, :] - Fs[None, :, :]) ** 2).sum(-1))
+    K = 3
+    nov = np.zeros(nb)
+    for i in range(K, nb - K):
+        nov[i] = D[i - K:i, i:i + K].mean() - 0.5 * (D[i - K:i, i - K:i].mean() + D[i:i + K, i:i + K].mean())
+    thr = nov.mean() + 0.4 * nov.std()
+    bounds = [0]
+    for i in range(K, nb - K):
+        if nov[i] >= thr and nov[i] == nov[max(0, i - 2):i + 3].max() and i - bounds[-1] >= 3:
+            bounds.append(i)
+    bounds.append(nb)
+    segs = [(bounds[k], bounds[k + 1]) for k in range(len(bounds) - 1)]
+
+    # group movements that sound alike (a returning verse gets its colour back):
+    # agglomerative clustering, then merge the closest groups until at most 6 remain
+    cent = [F[s:e].mean(0) for s, e in segs]
+    size = [e - s for s, e in segs]
+    dd = [np.linalg.norm(cent[i] - cent[j]) for i in range(len(cent)) for j in range(i + 1, len(cent))]
+    tau = float(np.median(dd)) * 0.5 if dd else 1.0
+    clusters = [[i] for i in range(len(segs))]
+
+    def ccent(c):
+        w = np.array([size[i] for i in c], np.float64)
+        return (np.array([cent[i] for i in c]) * w[:, None]).sum(0) / w.sum()
+
+    while len(clusters) > 1:
+        cc = [ccent(c) for c in clusters]
+        best, bi, bj = 1e9, 0, 1
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                d = np.linalg.norm(cc[i] - cc[j])
+                if d < best:
+                    best, bi, bj = d, i, j
+        if best >= tau and len(clusters) <= 6:
+            break
+        clusters[bi] += clusters.pop(bj)
+    # number groups in order of first appearance
+    order = sorted(range(len(clusters)), key=lambda k: min(clusters[k]))
+    gid = [0] * len(segs)
+    for new_id, k in enumerate(order):
+        for i in clusters[k]:
+            gid[i] = new_id
+    # how sudden a boundary is, relative to this song's typical change (not its single biggest)
+    bn = [nov[k] for k in bounds[1:-1]]
+    nref = max(float(np.median(bn)) if bn else nov.max(), 1e-6)
+    nmax = nref * 1.6
+
+    # long movements with a real, steady ramp in loudness/brightness: colour journey in stages
+    out, groups = [], {}
+    ramp_ids = {}
+    next_g = len(clusters)
+    for (s, e), g in zip(segs, gid):
+        sharp = float(min(1.0, max(0.0, nov[s] / nmax))) if s > 0 else 0.0
+        lv = loud[s:e] + 0.5 * hi[s:e]
+        level = np.convolve(np.pad(lv, (4, 4), mode="edge"), np.ones(9) / 9, mode="valid")
+        trend = np.corrcoef(np.arange(len(level)), level)[0, 1] if len(level) > 2 else 0.0
+        rng = level.max() - level.min()
+        if e - s >= 16 and rng >= 0.3 and abs(trend) >= 0.6:
+            nst = int(min(4, max(2, np.ceil(rng / 0.15))))
+            lo_, step = level.min(), rng / nst
+            stage, start, st = 0 if trend > 0 else nst - 1, s, []
+            for i in range(s + 1, e):
+                x = (level[i - s] - lo_) / step
+                want = int(np.clip(np.floor(x), 0, nst - 1))
+                # hysteresis + minimum stage length; journeys only move forward
+                forward = want > stage if trend > 0 else want < stage
+                if forward and abs(x - (stage + 0.5)) > 0.85 and i - start >= 8:
+                    st.append((start, i, stage))
+                    start, stage = i, want
+            st.append((start, e, stage))
+            for k, (a, b, lvl) in enumerate(st):
+                key = (g, lvl)
+                if key not in ramp_ids:
+                    ramp_ids[key] = next_g
+                    groups[next_g] = dict(base=g, stage=int(lvl), stages=nst, loud=float(loud[a:b].mean()), ramp=True)
+                    next_g += 1
+                out.append([edges[a] / HOP_RATE, edges[b] / HOP_RATE, ramp_ids[key], sharp if k == 0 else 0.15])
+        else:
+            info = groups.setdefault(g, dict(base=g, stage=0, stages=1, loud=0.0, bars=0, ramp=False))
+            info["loud"] = (info["loud"] * info["bars"] + float(loud[s:e].sum())) / (info["bars"] + (e - s))
+            info["bars"] += e - s
+            out.append([edges[s] / HOP_RATE, edges[e] / HOP_RATE, g, sharp])
+    merged = []
+    for m in out:
+        if merged and merged[-1][2] == m[2]:
+            merged[-1][1] = m[1]
+        else:
+            merged.append(m)
+    used = {m[2] for m in merged}
+    groups = {k: v for k, v in groups.items() if k in used}
+
+    # accents: bars clearly louder than the bars around them
+    accents, last = [], -99
+    for i in range(nb):
+        around = np.median(loud[max(0, i - 4):i + 5])
+        if loud[i] > 0.45 and loud[i] - around > 0.12 and i - last >= 4:
+            accents.append(edges[i] / HOP_RATE)
+            last = i
+    return dict(movements=merged, accents=accents, groups={str(k): v for k, v in groups.items()})
+
+
+def save_song(result: dict):
+    os.makedirs(SONG_DIR, exist_ok=True)
+    meta, arr = result["meta"], result["arrays"]
+    path = song_file(meta["key"])
+    tmp = path + ".tmp.npz"
+    np.savez_compressed(tmp, meta=np.array(json.dumps(meta)), **arr)
+    os.replace(tmp, path)
+
+
+# ============================================================================= sync
+def _match(stored: np.ndarray, live: np.ndarray):
+    """Normalised cross-correlation of live against every offset in stored."""
+    from scipy.signal import fftconvolve
+    L = len(live)
+    if len(stored) < L:
+        return 0, 0.0
+    lz = (live - live.mean()) / (live.std() + 1e-9)
+    c = fftconvolve(stored, lz[::-1], mode="valid")
+    cs = np.concatenate([[0.0], np.cumsum(stored)])
+    cs2 = np.concatenate([[0.0], np.cumsum(stored * stored)])
+    mean = (cs[L:] - cs[:-L]) / L
+    var = np.maximum((cs2[L:] - cs2[:-L]) / L - mean * mean, 1e-9)
+    r = c / (L * np.sqrt(var))
+    i = int(np.argmax(r))
+    return i, float(r[i])
+
+
+class SongSync:
+    """Song clock for a learned song.
+
+    With a player position (Spotify reports it with exact timestamps, smooth to ~1 ms)
+    the clock IS the player position plus a small constant offset; matching the live
+    audio against the stored song only fine-tunes that offset (median of recent
+    matches). Without a player position the audio match anchors the clock.
+    Either way a big disagreement (wrong repeat of a riff, or a seek) is accepted
+    only after several matches in a row agree, so the clock never jitters or jumps
+    on a single bad match."""
+
+    WIN = 500          # 5 s of live onset curve
+
+    def __init__(self, song: LearnedSong):
+        self.song = song
+        self.media = None              # (player position, perf time) of the latest sample
+        self.playing = True
+        self.offset = 0.0              # song time minus player position
+        self.offsets = deque(maxlen=9)
+        self.anchor_t = None           # audio-only clock (no player position)
+        self.anchor_wall = 0.0
+        self.conf = 0.0
+        self.err_ms = None
+        self.lost = 0
+        self.last_try = 0.0
+        self.pending = None
+        self.pending_n = 0
+        self.global_next = False
+        self.first = None              # first audio-only lock candidate (t, wall) awaiting confirmation
+        self.n_updates = 0
+
+    def set_media(self, now: float, media_pos, playing: bool):
+        self.playing = playing
+        self.media = (media_pos, now) if media_pos is not None else None
+
+    def time(self, now: float):
+        if self.media is not None:
+            pos, wall = self.media
+            return pos + ((now - wall) if self.playing else 0.0) + self.offset
+        if self.anchor_t is None:
+            return None
+        return self.anchor_t + ((now - self.anchor_wall) if self.playing else 0.0)
+
+    @property
+    def locked(self) -> bool:
+        if self.media is not None:
+            return True                # the player position is a reliable clock on its own
+        return self.anchor_t is not None and self.conf >= 0.5
+
+    def freeze(self, now: float):
+        """Playback paused (audio-only clock): song time stands still."""
+        if self.anchor_t is not None and self.media is None:
+            self.anchor_t = self.anchor_t + (now - self.anchor_wall) if self.playing else self.anchor_t
+            self.anchor_wall = now
+
+    def update(self, now: float, live_env: np.ndarray, media_pos=None):
+        if now - self.last_try < 0.5:
+            return
+        self.last_try = now
+        L = self.WIN
+        live = live_env[-L:].astype(np.float64)
+        if live.std() < 1e-3 or np.count_nonzero(live) < 300:   # need >= 3 s of real audio
+            return
+        self.n_updates += 1
+        st = self.song.env
+        cur = self.time(now)
+        # audio-only clock: every ~5 s also check the whole song, in case we sit on a wrong repeat
+        if cur is not None and self.media is None and self.n_updates % 4 == 0:
+            goff, gr = _match(st, live)
+            g_end = self.song.pos0 + (goff + L) / HOP_RATE
+            if gr >= 0.62 and abs(g_end - cur) >= 0.25:
+                self._propose(g_end - cur, cur, now)
+        if cur is not None and not self.global_next:      # local search around the clock
+            span = 60 if self.conf >= 0.6 else 150         # +-0.6 s once settled, +-1.5 s before
+            centre = int(round((cur - self.song.pos0) * HOP_RATE)) - L
+            a = max(0, centre - span)
+            b = min(len(st), centre + span + L)
+            if b - a < L + 10:
+                self._miss()
+                return
+            off, r = _match(st[a:b], live)
+            off += a
+            need = 0.5
+        else:                                              # global search
+            off, r = _match(st, live)
+            need = 0.62
+        if r < need:
+            if cur is not None and self.media is None:    # audio only: maybe we sit on the wrong spot
+                goff, gr = _match(st, live)
+                if gr >= 0.62:
+                    self._propose(self.song.pos0 + (goff + L) / HOP_RATE - cur, cur, now)
+                    return
+            self._miss()
+            return
+        self.global_next = False
+        t_end = self.song.pos0 + (off + L) / HOP_RATE
+        if cur is None:                                    # first lock, audio only: needs two agreeing matches
+            if self.first is not None and abs(t_end - (self.first[0] + (now - self.first[1]))) < 0.1:
+                self.anchor_t, self.anchor_wall = t_end, now
+                self.conf = min(1.0, r + 0.2)
+                self.first = None
+            else:
+                self.first = (t_end, now)
+            self.lost = 0
+            return
+        d = t_end - cur
+        if abs(d) < 0.25:                                  # agrees: fine-tune smoothly
+            if self.media is not None:
+                self.offsets.append(self.offset + d)
+                self.offset = float(np.median(self.offsets))
+            else:
+                self.anchor_t, self.anchor_wall = cur + 0.25 * d, now
+            self.err_ms = d * 1000
+            self.pending, self.pending_n = None, 0
+        else:                                              # big disagreement: wait for agreement
+            self._propose(d, cur, now)
+        self.conf = 0.7 * self.conf + 0.3 * min(1.0, r + 0.2)
+        self.lost = 0
+
+    def _propose(self, d: float, cur: float, now: float):
+        """A jump of d seconds is accepted only when three matches in a row agree on it."""
+        if self.pending is not None and abs(d - self.pending) < 0.1:
+            self.pending_n += 1
+            self.pending = 0.5 * (self.pending + d)
+        else:
+            self.pending, self.pending_n = d, 1
+        if self.pending_n >= 3:
+            if self.media is not None:
+                self.offset += self.pending
+                self.offsets.clear()
+                self.offsets.append(self.offset)
+            else:
+                self.anchor_t, self.anchor_wall = cur + self.pending, now
+            self.err_ms = None
+            self.pending, self.pending_n = None, 0
+
+    def _miss(self):
+        self.lost += 1
+        self.conf *= 0.85
+        if self.lost >= 6:                 # keep the clock running, but search the whole song next time
+            self.global_next = True
+            self.lost = 0
+
+
+# ============================================================================= engine facade
+class SongLearner:
+    """Owns recording, the learned-song library and live sync for the engine."""
+
+    def __init__(self):
+        self.rec: Recorder | None = None
+        self.song: LearnedSong | None = None
+        self.sync: SongSync | None = None
+        self.key = ""
+        self.status = ""
+        self.analyzing = 0
+        self.preview = None            # PreviewSong (30 s pre-listened fragment), placed once heard
+        self.preview_sync: SongSync | None = None
+        self._pv_try = 0.0
+        self._pv_cand = None
+        self._song_t0 = None
+        self._prev_t = None
+        self._bs = np.zeros(NB, np.float32)
+        self._vol = 0.0
+        self.lock = threading.Lock()
+
+    # ---- library
+    @staticmethod
+    def count() -> int:
+        try:
+            return len([f for f in os.listdir(SONG_DIR) if f.endswith(".npz") and ".tmp" not in f])
+        except OSError:
+            return 0
+
+    @staticmethod
+    def forget_all():
+        try:
+            for f in os.listdir(SONG_DIR):
+                if f.endswith(".npz"):
+                    os.remove(os.path.join(SONG_DIR, f))
+        except OSError:
+            pass
+
+    def load(self, key: str):
+        p = song_file(key)
+        if not key or not os.path.exists(p):
+            return None
+        try:
+            s = LearnedSong(p)
+            return s if s.meta.get("version") == VERSION and s.meta.get("key") == key else None
+        except Exception:
+            return None
+
+    # ---- song lifecycle
+    def start_song(self, key, title, media_pos, analyzer, learn_enabled: bool, duration: float = 0.0):
+        self.key = key
+        self.preview, self.preview_sync, self._pv_cand = None, None, None
+        self._song_t0 = None                      # set on the first tick (same clock as the engine)
+        self.song = self.load(key)
+        self.sync = SongSync(self.song) if self.song else None
+        self._prev_t = None
+        self.rec = None
+        analyzer.recorder = None
+        # learn when unknown, or when the stored recording missed the start / was short
+        if learn_enabled and key:
+            sg = self.song
+            partial = sg is not None and (
+                sg.pos0 > 5.0 or sg.meta["seconds"] < 60
+                or (sg.meta.get("duration", 0) > 0 and sg.end < sg.meta["duration"] - 10))   # stopped early
+            if sg is None or partial:
+                pos0 = media_pos if media_pos is not None else 0.0
+                if pos0 < 5.0:
+                    self.rec = Recorder(key, title, pos0, duration or (sg.meta.get("duration", 0) if sg else 0))
+                    analyzer.recorder = self.rec
+
+    def finish_song(self, analyzer, genre_results, bass_idx, treble_idx, online=None):
+        rec, self.rec = self.rec, None
+        analyzer.recorder = None
+        if rec is None or rec.aborted or rec.seconds < 40:
+            return
+        old = self.load(rec.key)
+        if old is not None and old.meta["seconds"] >= rec.seconds and old.pos0 <= rec.pos0:
+            return                              # we already know more of this song
+
+        def work():
+            self.analyzing += 1
+            try:
+                save_song(analyze(rec, bass_idx, treble_idx, list(genre_results), online))
+            except Exception as e:
+                self.status = f"learning failed: {e}"
+            finally:
+                self.analyzing -= 1
+        threading.Thread(target=work, daemon=True).start()
+
+    def check_recording(self, media_pos, playing):
+        """Abort the recording when the user seeks (the timeline no longer matches)."""
+        r = self.rec
+        if r is None or media_pos is None or not playing:
+            return
+        if abs(media_pos - r.song_time()) > 2.5 and r.seconds > 3:
+            r.aborted = "seek"
+            self.rec = None
+
+    # ---- live
+    def set_preview(self, pv):
+        """The pre-listened preview arrived (analysed off the 30 s clip)."""
+        if self.song is None:
+            self.preview, self.preview_sync, self._pv_cand = pv, None, None
+
+    def _locate_preview(self, now, live_env, media_pos, raw=None):
+        """Listen for the previewed part; two agreeing matches place it in the song."""
+        pv = self.preview
+        if now - self._pv_try < 0.5:
+            return
+        self._pv_try = now
+        L = SongSync.WIN
+        live = live_env[-L:].astype(np.float64)
+        if live.std() < 1e-3 or np.count_nonzero(live) < 300:
+            return
+        # repeating loops match in many places; only a matched window that spans one of the
+        # preview's landmarks (a real change in the music) tells us where we are
+        off, r = _match(pv.env, live)
+        if r < 0.7:
+            return
+        lm = getattr(pv, "landmarks", np.array([], int))
+        if len(lm):
+            ok = False
+            for k, idx in enumerate(lm):
+                if not (off + HOP_RATE <= idx <= off + L - HOP_RATE):
+                    continue
+                if raw is None:
+                    ok = True
+                    break
+                ch, want = pv.landmark_info[k]
+                li = idx - off                            # index inside the live window
+                x = raw[ch, -L:].astype(np.float64)
+                got = x[li:li + HOP_RATE].mean() - x[li - HOP_RATE:li].mean()
+                if np.sign(got) == np.sign(want) and abs(got) >= max(3.0, 0.5 * abs(want)):
+                    ok = True                             # the same change happens live: a real landmark
+                    break
+            if not ok:
+                return
+        elif off > 10 * HOP_RATE:                        # no landmarks: only trust its first seconds
+            return
+        song_now = media_pos if media_pos is not None else now - self._song_t0
+        p0 = song_now - (off + L) / HOP_RATE
+        dur = float(pv.meta.get("duration") or 0)
+        if p0 < -0.5 or (dur > 0 and p0 + pv.n / HOP_RATE > dur + 2):
+            return                                       # the part cannot sit there in this song
+        if pv.placed and p0 < pv.end - 1.0:
+            return                                       # a repeat comes after the previous pass
+        if self._pv_cand is not None and abs(p0 - self._pv_cand) < 0.12:
+            self._pv_cand = None
+            pv.set_pos0(p0)
+            sy = SongSync(pv)
+            if media_pos is None:
+                sy.anchor_t, sy.anchor_wall, sy.conf = song_now, now, 1.0
+            self.preview_sync = sy
+        else:
+            self._pv_cand = p0
+
+    def tick(self, now, live_env, media_pos, playing, raw=None):
+        if self._song_t0 is None:
+            self._song_t0 = now - (media_pos or 0.0)
+        if self.sync is None and self.preview is not None:
+            if not self.preview.placed:
+                if playing:
+                    self._locate_preview(now, live_env, media_pos, raw)
+            else:
+                ps = self.preview_sync
+                ps.set_media(now, media_pos, playing)
+                t = ps.time(now)
+                if not playing:
+                    ps.freeze(now)
+                elif self.preview.covers(t if t is not None else -1.0):   # fine-tune inside the part
+                    ps.update(now, live_env, media_pos)
+                elif t is not None and t > self.preview.end + 1.0:
+                    self._locate_preview(now, live_env, media_pos, raw)  # wait for it to come around again
+            return
+        if self.sync is None:
+            return
+        self.sync.set_media(now, media_pos, playing)
+        if not playing:
+            self.sync.freeze(now)
+            return
+        self.sync.update(now, live_env, media_pos)
+
+    def features(self, f: Features, now: float, dt: float, lead: float, idx) -> Features:
+        """Replace the live features with the learned map at song time + lead."""
+        sg, sy = self.song, self.sync
+        if sg is None and self.preview is not None and self.preview.placed:
+            sg, sy = self.preview, self.preview_sync          # pre-listened part of a new song
+        if sg is None or sy is None or not sy.locked:
+            self._prev_t = None
+            return f
+        t = sy.time(now) + lead
+        if not sg.covers(t):
+            self._prev_t = None
+            return f
+        tp = self._prev_t if self._prev_t is not None and 0 <= t - self._prev_t < 0.25 else t - dt
+        self._prev_t = t
+        i1 = min(sg.n - 1, int((t - sg.pos0) * HOP_RATE))
+        i0 = max(0, min(i1, int((tp - sg.pos0) * HOP_RATE) + 1))
+        fl = int(np.bitwise_or.reduce(sg.flags[i0:i1 + 1])) if i1 >= i0 else int(sg.flags[i1])
+        raw = sg.bands[i1].astype(np.float32) / 255.0
+        k = 1.0 - (1.0 - 0.16) ** (dt * HOP_RATE)
+        self._bs = np.where(raw > self._bs, self._bs + (raw - self._bs) * 0.7, self._bs + (raw - self._bs) * k)
+        v = sg.vol[i1] / 255.0
+        self._vol += (v - self._vol) * (0.6 if v > self._vol else k * 0.75)
+        bi = np.searchsorted(sg.beats, t)
+        beat = bool(np.any((sg.beats > tp) & (sg.beats <= t)))
+        if 0 < bi < len(sg.beats):
+            b0, b1 = sg.beats[bi - 1], sg.beats[bi]
+            phase, bpm = (t - b0) / max(1e-3, b1 - b0), 60.0 / max(1e-3, b1 - b0)
+        else:
+            phase, bpm = 0.0, sg.meta["bpm"]
+        drop = bool(len(sg.drops) and np.any((sg.drops > tp) & (sg.drops <= t)))
+        nxt = sg.drops[sg.drops > t]
+        role, age = sg.role_at(t)
+        section = {"drop": "drop", "breakdown": "breakdown", "build": "build"}.get(role, "normal")
+        b = self._bs
+        bass_idx, mid_idx, tre_idx = idx
+        f.bands, f.bands_fast = b.copy(), raw
+        f.bass, f.mid, f.treble = float(b[bass_idx].mean()), float(b[mid_idx].mean()), float(b[tre_idx].mean())
+        f.volume = float(self._vol)
+        f.onset, f.kick, f.snare, f.hihat = bool(fl & 1), bool(fl & 2), bool(fl & 4), bool(fl & 8)
+        f.kick_strength = float(sg.kstr[i0:i1 + 1].max() / 255.0) if i1 >= i0 else 0.0
+        f.onset_strength = 0.8 if f.onset else 0.0
+        f.beat, f.drop, f.beat_phase, f.bpm, f.beat_conf = beat, drop, float(phase), float(bpm), 1.0
+        f.beat_count = int(bi)
+        f.intensity = sg.inten[i1] / 255.0
+        f.section, f.section_age = section, age
+        f.part, f.part_age = ("chorus" if role == "chorus" else "verse"), age
+        f.role = role
+        f.drop_in = float(nxt[0] - t) if len(nxt) else -1.0
+        f.movement, f.movement_sharp = sg.movement_at(t)
+        f.accent = bool(len(sg.accents) and np.any((sg.accents > tp) & (sg.accents <= t)))
+        f.learned = True
+        f.silent = False
+        return f
+
+    def describe(self, now: float) -> str:
+        pv = ""
+        if self.song is None and self.preview is not None:
+            if self.preview.placed:
+                t = self.preview_sync.time(now) if self.preview_sync else None
+                live = t is not None and self.preview.covers(t)
+                a, b = self.preview.pos0, self.preview.end
+                span = f"{int(a // 60)}:{int(a % 60):02d}–{int(b // 60)}:{int(b % 60):02d}"
+                pv = f" · ⚡ previewed part {span}" + (" playing in sync" if live else "")
+            else:
+                pv = " · 🎧 pre-listened, waiting for that part"
+        if self.rec is not None:
+            m, s = divmod(int(self.rec.seconds), 60)
+            return f"🧠 learning this song · {m}:{s:02d}" + pv
+        if self.song is not None:
+            sy = self.sync
+            if sy is not None and sy.locked:
+                err = f" · ±{abs(sy.err_ms):.0f} ms" if sy.err_ms is not None else ""
+                return f"⚡ learned · in sync{err}"
+            return "⚡ learned · finding the position…"
+        if self.analyzing:
+            return "🧠 analysing the last song…"
+        return ""

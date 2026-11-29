@@ -1,0 +1,4 @@
+# AI models are downloaded by the app (Settings -> Genre model)
+models/
+__pycache__/
+*.pyc

@@ -1,0 +1,421 @@
+"""Engine: capture -> analysis -> director -> post-processing -> WLED, at 60 fps."""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from collections import deque
+
+import numpy as np
+
+from .analysis import Analyzer, Features
+from .audio import AudioCapture, AudioDevice
+from .director import Director
+from .genre import GenreWorker, GenreResult
+from .nowplaying import NowPlaying
+from .output import WLEDTarget, resample
+from .screen import ScreenWorker
+from .learn import SongLearner
+from .online import GenreLookup
+from .scenes import pick_scene
+
+SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio")
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
+
+DEFAULTS = dict(
+    device="",                    # audio device name ("" = default speakers loopback)
+    hosts="",                     # comma separated WLED hosts ("Find WLEDs" fills this in)
+    positions={},                 # host -> "bottom" (stage floor) | "top" (truss above) | "mirror"
+    brightness=0.85,
+    sensitivity=1.0,
+    speed=1.0,
+    saturation=1.0,
+    mode="auto",                  # auto | genre | effect
+    lock_genre="edm",
+    lock_effect="Spectrum",
+    lock_palette="",
+    strobe=True,
+    silence="handback",           # handback | idle | off
+    sync_ms=0,                    # light timing offset: + later, - earlier (0 = automatic only)
+    learn_songs=True,             # learn each song on first play, predict it on the next
+    genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | ast (legacy)
+    online_genres=True,
+    prelisten=True,               # analyse the song's 30 s preview (Deezer) when a new song starts           # look up the artist's genre online (MusicBrainz / Deezer)
+    use_ai=True,
+    streaming=True,
+    # light source: music (audio show) | screen (ambient light) | both (screen colours, music dynamics)
+    source="screen",
+    screen_monitor="",            # "" = main screen, else e.g. "\\.\DISPLAY2"
+    screen_depth=0.12,            # height of the bottom band that is sampled
+    screen_hstart=0.0,            # horizontal part of the screen the strip covers
+    screen_hend=1.0,
+    screen_reverse=False,         # LED 1 on the right instead of the left
+    screen_reverse_top=False,     # same for a strip mounted above
+    screen_blackbars=True,        # skip letterbox bars in films
+    screen_taskbar=True,          # ignore the Windows taskbar while it is visible
+    screen_tame_white=True,       # white text / UI barely lights the strip; bright scenes still do
+    screen_smooth_ms=150,
+    screen_sat=1.15,
+    screen_gamma=1.5,             # like HyperHDR's gamma (your HyperHDR uses 1.5)
+)
+
+
+def load_settings() -> dict:
+    s = dict(DEFAULTS)
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as fh:
+            s.update(json.load(fh))
+    except Exception:
+        pass
+    return s
+
+
+def save_settings(s: dict):
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(s, fh, indent=2)
+    except Exception:
+        pass
+
+
+class Engine(threading.Thread):
+    FPS = 60
+
+    def __init__(self, settings: dict):
+        super().__init__(daemon=True)
+        self.s = settings
+        self.capture: AudioCapture | None = None
+        self.analyzer: Analyzer | None = None
+        self.targets: list[WLEDTarget] = []
+        self.n = 60
+        self.director = Director(self.n)
+        self.genre = GenreWorker(self, interval=4.5)
+        self.genre.use_ai = settings.get("use_ai", True)
+        self.nowplaying = NowPlaying(on_change=self._on_song)
+        self.screen = ScreenWorker(self)
+        self.learner = SongLearner()
+        self.online = GenreLookup()
+        self._online_event = None
+        self._song_key = ""
+        self._scene_upd = 0.0
+        self._preview_event = None
+        self.auto_lead = 0.0
+        self.lead = 0.0
+        self._pulse = 0.0
+        self.running = True
+        self.lock = threading.Lock()
+        self.frame = np.zeros((self.n, 3), np.uint8)
+        self.frame_top = None
+        self.features = Features()
+        self.fps = 0.0
+        self.status = "starting"
+        self.sending = False
+        self._counter = 0
+        self._last_data = time.perf_counter()
+        self._silent_since: float | None = time.perf_counter()
+        self._delay = deque()
+        self._commands = deque()
+        self.apply_settings()
+
+    # ---------------------------------------------------------------- control
+    def apply_settings(self):
+        d, s = self.director, self.s
+        d.mode = s["mode"]
+        d.lock_genre = s["lock_genre"]
+        d.lock_effect = s["lock_effect"]
+        d.lock_palette = s["lock_palette"] or None
+        d.strobe_ok = s["strobe"]
+        if self.analyzer:
+            self.analyzer.sensitivity = s["sensitivity"]
+        self.genre.use_ai = s["use_ai"]
+
+    def start_audio(self, device: AudioDevice):
+        if self.capture is None:
+            self.capture = AudioCapture()
+        self.capture.start(device)
+        self.analyzer = Analyzer(self.capture.rate)
+        self.analyzer.sensitivity = self.s["sensitivity"]
+        self._counter = self.capture.ring.written
+        self.genre.tracker.song_changed()
+        self.status = f"Listening to {device.name.replace(' [Loopback]', '')}"
+
+    def set_hosts(self, hosts: str, cb=None):
+        self.targets = [WLEDTarget(h) for h in hosts.split(",") if h.strip()]
+        pos = self.s.get("positions", {})
+        for i, t in enumerate(self.targets):
+            t.position = pos.get(t.host, "bottom" if i == 0 else "mirror")
+
+        def done(t):
+            if self.targets and t is self.targets[0] and t.n:
+                self._pending_n = t.n        # applied on the engine thread
+            if cb:
+                cb(t)
+        for t in self.targets:
+            t.fetch_async(done)
+
+    def do(self, fn):
+        """Run fn on the engine thread (UI buttons), avoiding races with rendering."""
+        self._commands.append(fn)
+
+    def _on_song(self, np_: NowPlaying):
+        # called from the now-playing thread: hand over to the engine thread
+        self._song_event = (np_.text.lower().strip(), np_.text, np_.artist, np_.title)
+
+    def _start_song(self, key: str, title: str, artist: str = "", song_title: str = ""):
+        a = self.analyzer
+        tr = self.genre.tracker
+        if a:
+            self.learner.finish_song(a, tr.song_results, a.bass_idx, a.treble_idx, tr.online)
+            a.new_song()
+        self._song_key = key
+        self.genre.tracker.song_changed()
+        self.director.new_song(key, title)
+        if a:
+            np_ = self.nowplaying
+            pos = np_.position()
+            if pos is not None and time.time() - np_._pos_wall > 1.5:
+                pos = None                      # stale report from the previous track
+            self.learner.start_song(key, title, pos, a, self.s.get("learn_songs", True), np_.duration)
+            sg = self.learner.song
+            if sg is not None and sg.groups:
+                self.director.set_song_groups(sg.groups)
+            if sg is not None and sg.genre and self.director.mode != "genre":
+                m = sg.meta
+                self.genre.tracker.preset(sg.genre, m.get("genre_scores", {}), m.get("energy", 0.0),
+                                          m.get("valence", 0.0))
+                self.director.apply_learned(sg.genre, m.get("energy", 0.0), m.get("valence", 0.0))
+        # pre-listen: analyse the official 30 s preview of a song we have not learned yet
+        if a and key and artist and self.learner.song is None and self.s.get("prelisten", True):
+            from .preview import PreviewWorker
+            PreviewWorker(key, artist, song_title or title, self.genre.classifier,
+                          lambda k, res: setattr(self, "_preview_event", (k, res))).start()
+        # what the music world says this artist is (cached after the first lookup)
+        if key and artist and self.s.get("online_genres", True):
+            self.online.lookup(artist, song_title or title, lambda info, k=key: self._on_online(k, info))
+        if self._online_event:            # cached answers arrive synchronously
+            self._apply_online()
+
+    def _apply_preview(self):
+        key, res = self._preview_event
+        self._preview_event = None
+        if not res or key != self._song_key or self.learner.song is not None:
+            return
+        tr = self.genre.tracker
+        if res.get("genre") is not None and self.director.mode != "genre":
+            tr.update(res["genre"])                  # clean full-quality audio: strong early evidence
+        if self.analyzer is not None:
+            self.analyzer.seed_tempo(res.get("bpm", 0))
+        self.learner.set_preview(res["song"])
+
+    def _on_online(self, key, info):
+        if info:
+            self._online_event = (key, info)
+
+    def _apply_online(self):
+        key, info = self._online_event
+        self._online_event = None
+        if key != self._song_key or self.director.mode == "genre":
+            return
+        tr = self.genre.tracker
+        tr.set_online(info)
+        r = tr.result
+        self.director.apply_learned(r.genre, r.energy, r.valence)
+
+    def compute_lead(self) -> float:
+        """How far ahead the learned show (and predicted beats) should run.
+        analysis lag + light path (engine tick, network, WLED frame) - audio output lag,
+        minus the user's timing offset."""
+        t = self.targets[0] if self.targets and self.targets[0].online else None
+        wled_fps = t.fps if t else 40.0
+        analysis = 0.030                         # FFT window centre + onset detection
+        light = 0.5 / self.FPS + 0.004 + 0.5 / max(10.0, wled_fps)
+        audio = 0.030                            # Windows audio buffer + speaker/headset
+        self.auto_lead = analysis + light - audio
+        self.lead = self.auto_lead - self.s.get("sync_ms", 0) / 1000.0
+        return self.lead
+
+    # ---------------------------------------------------------------- loop
+    def run(self):
+        self.genre.start()
+        self.nowplaying.start()
+        self.screen.start()
+        period = 1.0 / self.FPS
+        last = time.perf_counter()
+        next_t = last
+        frames, fps_t = 0, last
+        while self.running:
+            now = time.perf_counter()
+            dt = min(0.1, now - last)
+            last = now
+            try:
+                self._tick(now, dt)
+            except Exception as e:
+                self.status = f"Error: {e}"
+            frames += 1
+            if now - fps_t >= 1.0:
+                self.fps = frames / (now - fps_t)
+                frames, fps_t = 0, now
+            next_t += period
+            sleep = next_t - time.perf_counter()
+            if sleep > 0:
+                time.sleep(sleep)
+            else:
+                next_t = time.perf_counter()
+
+    def _tick(self, now: float, dt: float):
+        pn = getattr(self, "_pending_n", None)
+        if pn:
+            self._pending_n = None
+            self.n = pn
+            self.director.set_n(pn)
+        a = self.analyzer
+        if a is None or self.capture is None:
+            return
+        x, self._counter = self.capture.ring.read_since(self._counter)
+        if len(x):
+            self._last_data = now
+        elif now - self._last_data > 0.15:
+            # loopback delivers nothing while Windows plays nothing: feed silence
+            x = np.zeros(int(self.capture.rate * dt), np.float32)
+        while self._commands:
+            self._commands.popleft()()
+        ev = getattr(self, "_song_event", None)
+        if ev:
+            self._song_event = None
+            self._start_song(*ev)
+        if self._online_event:
+            self._apply_online()
+        if self._preview_event:
+            self._apply_preview()
+        # concert scene from the detailed style (Discogs styles + online tags)
+        tr = self.genre.tracker
+        if tr.result.updated != self._scene_upd:
+            self._scene_upd = tr.result.updated
+            tags = (tr.online_info or {}).get("tags", [])
+            sc = pick_scene(tr.last_styles, tags, tr.result.genre)
+            if sc:
+                self.director.set_scene(sc)
+        a.feed(x)
+        f = a.snapshot()
+
+        # song learning: record / sync / play the learned map slightly ahead of time
+        np_ = self.nowplaying
+        same = bool(np_.text) and np_.text.lower().strip() == self.learner.key
+        media_pos = np_.position() if same else None
+        playing = np_.playing if same else not f.silent
+        self.learner.check_recording(media_pos, playing)
+        self.learner.tick(now, a.oenv, media_pos, playing, a.raw_ring)
+        lead = self.compute_lead()
+        a.lead_s = max(0.0, lead)
+        if self.s.get("source", "music") != "screen":
+            f = self.learner.features(f, now, dt, lead, (a.bass_idx, a.mid_idx, a.treble_idx))
+
+        # silence bookkeeping and song-change detection by gaps
+        if f.silent:
+            if self._silent_since is None:
+                self._silent_since = now
+        else:
+            # without now-playing info, a gap of silence is the best song boundary we have
+            if self._silent_since is not None and now - self._silent_since > 2.0 and not self.nowplaying.text:
+                self._start_song("", "")
+            self._silent_since = None
+        silent_for = (now - self._silent_since) if self._silent_since else 0.0
+        mode = self.s["silence"]
+        idle_look = silent_for > 1.0
+
+        g: GenreResult = self.genre.tracker.result
+        self.director.update(f, dt, g, silent_look=idle_look)
+        ctx = dict(speed=self.s["speed"])
+        self.director.has_top = any(t.position == "top" for t in self.targets)
+        img = self.director.render(f, dt, ctx)
+        top = self.director.top_frame                 # truss layer (None without a top strip)
+
+        # screen capture as the light source (ambient light), optionally driven by the music
+        source = self.s.get("source", "music")
+        scr = scr_top = None
+        if source in ("screen", "both"):
+            with self.screen.lock:
+                scr, scr_top = self.screen.frame, self.screen.frame_top
+            if scr is not None and len(scr) != len(img):
+                scr = resample(scr, len(img))
+            if scr_top is not None and len(scr_top) != len(img):
+                scr_top = resample(scr_top, len(img))
+        if scr is not None:
+            if scr_top is None:
+                scr_top = scr
+            if source == "both":
+                if f.kick:
+                    self._pulse = 1.0
+                self._pulse *= float(np.exp(-dt / 0.18))
+                dyn = 0.4 + 0.6 * min(1.0, f.volume * 1.2) if not f.silent else 0.55
+                img = np.clip(scr * dyn * (1.0 + 0.4 * self._pulse), 0, 1)
+                top = np.clip(scr_top * dyn * (1.0 + 0.25 * self._pulse), 0, 1)
+            else:
+                img, top = scr, scr_top
+            idle_look = False                 # the screen decides; no silence handling
+        if top is None:
+            top = img
+
+        def post(x):
+            sat = self.s["saturation"] if scr is None else 1.0
+            if abs(sat - 1.0) > 0.01:
+                grey = x.mean(axis=1, keepdims=True)
+                x = np.clip(grey + (x - grey) * sat, 0, 1)
+            x = x * self.s["brightness"]
+            if idle_look and mode == "off":
+                x = x * max(0.0, 1.0 - (silent_for - 1.0))
+            return x
+
+        img, top = post(img), post(top)
+        out = ((np.power(img, 2.2) * 255.0 + 0.5).astype(np.uint8),
+               (np.power(top, 2.2) * 255.0 + 0.5).astype(np.uint8))
+
+        # optional delay so the light lines up with laggy (wireless) speakers
+        # the learned show is already shifted; live mode can only delay (never predict) except beats
+        delay = 0.0 if (source == "screen" or f.learned) else max(0.0, -lead)
+        if delay <= 0:
+            frame = out
+            self._delay.clear()
+        else:
+            self._delay.append((now, out))
+            frame = None
+            while self._delay and now - self._delay[0][0] >= delay:
+                frame = self._delay.popleft()[1]
+            if frame is None:
+                frame = getattr(self, "_last_frame", out)
+        self._last_frame = frame
+
+        handback = idle_look and mode == "handback" and silent_for > 3.0
+        self.sending = bool(self.s["streaming"]) and not handback
+        if self.sending:
+            for t in self.targets:
+                fr = frame[1] if t.position == "top" else frame[0]
+                t.send(fr if t.n in (None, len(fr)) else resample(fr.astype(np.float32), t.n).astype(np.uint8))
+        with self.lock:
+            self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma
+            self.frame_top = (top * 255).astype(np.uint8) if self.director.has_top else None
+            self.features = f
+
+    def stop(self):
+        self.running = False
+        self.genre.running = False
+        self.nowplaying.running = False
+        self.screen.stop()
+        a = self.analyzer
+        if a is not None and self.learner.rec is not None:   # keep what was learned so far
+            rec = self.learner.rec
+            self.learner.rec = None
+            a.recorder = None
+            if rec.seconds >= 40 and not rec.aborted:
+                try:
+                    from .learn import analyze, save_song
+                    old = self.learner.load(rec.key)
+                    if old is None or old.meta["seconds"] < rec.seconds:
+                        save_song(analyze(rec, a.bass_idx, a.treble_idx, list(self.genre.tracker.song_results),
+                                          self.genre.tracker.online))
+                except Exception:
+                    pass
+        if self.capture:
+            self.capture.close()

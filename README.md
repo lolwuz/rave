@@ -1,0 +1,52 @@
+<p align="center">
+  <img src="docs/banner.png" alt="RAVE: RAVE Ain't a Visualizer, Exactly" width="100%">
+</p>
+
+<p align="center">
+  <b>A concert light show for your WLED strips, run from your Windows PC.</b><br>
+  It listens to your music (or watches your screen) and lights the room like a stage.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
+  <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white">
+  <img src="https://img.shields.io/badge/WLED-realtime%20UDP-ff6a00">
+  <img src="https://img.shields.io/badge/53-effects-c84bff">
+</p>
+
+<p align="center">
+  <img src="docs/home.png" alt="RAVE home page with the LED strip, song map and style detection" width="88%">
+</p>
+
+## What it does
+
+- 🎸 **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
+- 🎬 **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
+- 🧠 **Learns songs.** After one listen it knows the beat grid, structure and colour movements, and plays them **ahead of time**, so drops land on the beat.
+- 🎧 **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
+- 🖥️ **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
+- ✨ **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen.
+
+<p align="center">
+  <img src="docs/visualizer.png" alt="GPU visualizer, stage haze look" width="49%">
+  <img src="docs/screen.png" alt="Screen / ambient light settings" width="49%">
+</p>
+
+## Quick start
+
+```powershell
+pip install -r requirements.txt
+python RAVE.pyw
+```
+
+1. **Devices:** pick your audio output and press **Find WLEDs**.
+2. Choose **Screen**, **Music** or **Off** in the title bar.
+3. The genre model downloads from **Settings → Genre model** (18 MB) if it isn't there yet.
+
+Needs Windows 10/11, Python 3.13 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).
+
+## More
+
+The full story (the analysis, learning, sync, scenes and every setting) is in **[docs/DETAILS.md](docs/DETAILS.md)**.
+
+<sub>Genre models: Discogs-EffNet and MAEST by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Genre tags from MusicBrainz, previews from the Deezer API. Not affiliated with WLED, Spotify or Deezer.</sub>

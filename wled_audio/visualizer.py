@@ -1,0 +1,837 @@
+"""GPU visualizer: the LED strip's light, big. Rendered with Qt's QRhi on Direct3D 11.
+
+Every colour comes from what the strip shows (the current LED frame, a few seconds of
+LED history) and the show's palette; the audio features only drive motion and punch.
+
+* VisState    – filled by the UI tick (main thread) from the engine; shared by all windows.
+* VisWindow   – a native QWindow with its own D3D11 swapchain. HDR displays get an scRGB
+                (FP16) swapchain so lamps and flashes shine above SDR white; SDR displays get
+                tone-mapped, dithered 8-bit. It renders at the display's refresh rate (vsync)
+                and only while it is exposed.
+* VisualizerPage – the Fluent page: looks, display picker, HDR switch, fullscreen.
+
+Two passes per frame: a soft light buffer at reduced resolution (with feedback for haze,
+trails and the liquid warp), then a full-resolution composite with bloom and the crisp
+parts of each look. A native window is used instead of QOpenGLWidget because GL widgets
+make the whole Mica window black, and the widget backing store can't show HDR anyway.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import time
+from ctypes import wintypes
+
+import numpy as np
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QRhi, QRhiBuffer, QRhiColorAttachment,
+                           QRhiD3D11InitParams, QRhiDepthStencilClearValue, QRhiSampler,
+                           QRhiShaderResourceBinding, QRhiShaderStage,
+                           QRhiSwapChain, QRhiTexture, QRhiTextureRenderTargetDescription,
+                           QRhiTextureSubresourceUploadDescription, QRhiTextureUploadDescription,
+                           QRhiTextureUploadEntry, QRhiVertexInputLayout, QRhiViewport, QShader, QSurface, QWindow)
+from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget
+from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, PrimaryPushButton, SegmentedWidget,
+                            SimpleCardWidget, SubtitleLabel, SwitchButton, TitleLabel)
+
+SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
+LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), ("liquid", "Liquid"))
+LOOK_KEYS = [k for k, _ in LOOKS]
+LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
+UBUF_SIZE = 14 * 16       # 8 vec4 + bands[6]
+
+
+# =============================================================================== displays
+class _MONITORINFOEX(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD), ("szDevice", wintypes.WCHAR * 32)]
+
+
+_outputs_cache: tuple[float, list[dict]] = (0.0, [])
+
+
+def dxgi_outputs(max_age: float = 5.0) -> list[dict]:
+    """[{name, left, top, width, height, hdr, peak}] for every display (cached a few seconds)."""
+    global _outputs_cache
+    now = time.monotonic()
+    if now - _outputs_cache[0] < max_age:
+        return _outputs_cache[1]
+    out = []
+    try:
+        from .screen import AVAILABLE, COLORSPACE_HDR10, DXGI_OUTPUT_DESC1
+        if AVAILABLE:
+            from dxcam.core.device import Device
+            from dxcam.util.io import enum_dxgi_adapters
+            from .screen import IDXGIOutput6
+            for adapter in enum_dxgi_adapters():
+                for o in Device(adapter).enum_outputs():
+                    d = DXGI_OUTPUT_DESC1()
+                    try:
+                        o.QueryInterface(IDXGIOutput6).GetDesc1(ctypes.byref(d))
+                    except Exception:
+                        continue
+                    r = d.DesktopCoordinates
+                    out.append(dict(name=d.DeviceName, left=r.left, top=r.top, width=r.right - r.left,
+                                    height=r.bottom - r.top, hdr=d.ColorSpace == COLORSPACE_HDR10,
+                                    peak=float(d.MaxLuminance or 0.0)))
+    except Exception:
+        pass
+    _outputs_cache = (now, out)
+    return out
+
+
+def output_for_screen(screen) -> dict | None:
+    """Match a QScreen to its DXGI output (Qt keeps the physical top-left in screen geometry)."""
+    if screen is None:
+        return None
+    g = screen.geometry()
+    outs = dxgi_outputs()
+    for o in outs:
+        if o["left"] == g.x() and o["top"] == g.y():
+            return o
+    dpr = screen.devicePixelRatio()
+    for o in outs:
+        if abs(o["width"] - g.width() * dpr) < 2 and abs(o["height"] - g.height() * dpr) < 2:
+            return o
+    return None
+
+
+def output_for_window(hwnd: int) -> dict | None:
+    try:
+        u = ctypes.windll.user32
+        u.MonitorFromWindow.restype = wintypes.HMONITOR
+        hmon = u.MonitorFromWindow(wintypes.HWND(hwnd), 2)
+        mi = _MONITORINFOEX()
+        mi.cbSize = ctypes.sizeof(_MONITORINFOEX)
+        if not u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        for o in dxgi_outputs():
+            if o["name"] == mi.szDevice:
+                return o
+    except Exception:
+        pass
+    return None
+
+
+def sdr_white(name: str) -> float:
+    try:
+        from .screen import sdr_white_nits
+        return sdr_white_nits(name) or 200.0
+    except Exception:
+        return 200.0
+
+
+def screen_label(screen) -> str:
+    o = output_for_screen(screen)
+    g = screen.geometry()
+    dpr = screen.devicePixelRatio()
+    w, h = (o["width"], o["height"]) if o else (round(g.width() * dpr), round(g.height() * dpr))
+    name = screen.model() or screen.name()
+    hz = screen.refreshRate()
+    return f"{name}  ·  {w}×{h}  ·  {hz:.0f} Hz" + ("  ·  HDR" if o and o["hdr"] else "")
+
+
+def screen_key(screen) -> str:
+    g = screen.geometry()
+    return f"{screen.model() or screen.name()}@{g.x()},{g.y()}"
+
+
+# =============================================================================== shared state
+class VisState:
+    """What the visualizer shows, filled from the engine by the UI tick."""
+    W = 256                   # texels per LED row (longer strips are resampled)
+    H = 256                   # rows of LED history: 60 per second, about 4 seconds
+    RATE = 60.0
+
+    def __init__(self):
+        self.data = np.zeros((4, self.W, 4), np.uint8)
+        self.data[..., 3] = 255
+        self.hist = np.zeros((self.H, self.W, 4), np.uint8)
+        self.hist[..., 3] = 255
+        self.rows = 0                         # history rows written so far
+        self.version = 0
+        self.n = 60
+        self.has_top = False
+        self.t0 = time.perf_counter()
+        self._hist_t: float | None = None
+        self.kick_t = self.beat_t = self.drop_t = self.onset_t = -1e9
+        self._beat_count = None
+        self.bpm = 120.0
+        self.phase = 0.0
+        self.phase_t = self.t0
+        self.audio = np.zeros(4, np.float32)
+        self.bands = np.zeros(24, np.float32)
+        self.avg = np.zeros(4, np.float32)
+        self.hit = 0.0
+        self.intensity = 0.5
+        self.fed = 0.0
+
+    @staticmethod
+    def _fit(frame: np.ndarray, w: int) -> np.ndarray:
+        n = len(frame)
+        if n <= w:
+            return frame
+        x = np.linspace(0, n - 1, w)
+        return np.stack([np.interp(x, np.arange(n), frame[:, c]) for c in range(3)], axis=1)
+
+    def feed(self, frame, top, f, lut, hit: float, brightness: float):
+        now = time.perf_counter()
+        gain = 1.0 / max(0.08, float(brightness))         # show the show, not the brightness slider
+        fr = np.clip(self._fit(frame.astype(np.float32), self.W) * gain, 0, 255).astype(np.uint8)
+        n = len(fr)
+        self.n = max(1, n)
+        self.data[0, :n, :3] = fr
+        if top is not None and len(top):
+            tp = np.clip(self._fit(top.astype(np.float32), self.W) * gain, 0, 255).astype(np.uint8)
+            self.data[1, :len(tp), :3] = tp
+            self.has_top = True
+        else:
+            self.data[1, :n, :3] = fr
+            self.has_top = False
+        if lut is not None and len(lut) == 256:
+            self.data[2, :, :3] = np.clip(np.asarray(lut) * 255.0, 0, 255).astype(np.uint8)
+        # history at a steady 60 rows per second, whatever the UI tick does
+        if self._hist_t is None or now - self._hist_t > 0.5:
+            self._hist_t = now - 1.0 / self.RATE
+        due = int((now - self._hist_t) * self.RATE)
+        for _ in range(min(due, 8)):
+            self.hist[self.rows % self.H, :, :3] = self.data[0, :, :3]
+            self.rows += 1
+        self._hist_t += due / self.RATE
+        self.version += 1
+        # events become timestamps, so envelopes stay smooth at any frame rate
+        if f.kick:
+            self.kick_t = now
+        if f.onset:
+            self.onset_t = now
+        if f.drop:
+            self.drop_t = now
+        if self._beat_count is not None and f.beat_count != self._beat_count:
+            self.beat_t = now
+        self._beat_count = f.beat_count
+        self.bpm = float(f.bpm) if f.bpm > 0 else 120.0
+        self.phase, self.phase_t = float(f.beat_phase), now
+        self.audio[:] = (f.bass, f.mid, f.treble, f.volume)
+        b = np.asarray(f.bands, np.float32)
+        self.bands[:min(24, len(b))] = b[:24]
+        self.intensity = float(f.intensity)
+        self.hit = float(hit)
+        lin = (fr[:, :3].astype(np.float32) / 255.0) ** 2.2
+        self.avg[:3] = lin.mean(axis=0)
+        self.avg[3] = float(lin.max()) if n else 0.0
+        self.fed = now
+
+    def head(self, now: float) -> float:
+        """Newest history row as a float that moves smoothly between rows (one row behind)."""
+        frac = 0.0 if self._hist_t is None else min(1.0, max(0.0, (now - self._hist_t) * self.RATE))
+        return ((self.rows - 2 + frac) % self.H) if self.rows >= 2 else 0.0
+
+    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up) -> bytes:
+        u = np.zeros(UBUF_SIZE // 4, np.float32)
+        ph = (self.phase + (now - self.phase_t) * self.bpm / 60.0) % 1.0
+        u[0:4] = (size[0], size[1], light[0], light[1])
+        u[4:8] = (now - self.t0, dt, ph, self.bpm)
+        u[8:12] = (min(now - self.kick_t, 99), min(now - self.beat_t, 99), min(now - self.drop_t, 99),
+                   min(now - self.onset_t, 99))
+        quiet = now - self.fed > 0.5                     # no data (page just opened, engine stalled)
+        u[12:16] = self.audio * (0.0 if quiet else 1.0)
+        u[16:20] = (self.hit, self.intensity, self.n, 1.0 if self.has_top else 0.0)
+        u[20:24] = (look, 1.0 if hdr else 0.0, white, peak)
+        u[24:28] = (self.head(now), self.H, self.RATE, 1.0 if fb_up else 0.0)
+        u[28:32] = self.avg
+        u[32:56] = self.bands
+        return u.tobytes()
+
+
+# =============================================================================== render window
+def _load_shader(name: str) -> QShader:
+    with open(os.path.join(SHADER_DIR, name + ".qsb"), "rb") as fh:
+        s = QShader.fromSerialized(fh.read())
+    if not s.isValid():
+        raise RuntimeError(f"bad shader {name}")
+    return s
+
+
+class VisWindow(QWindow):
+    """Native window that renders the visualizer with Direct3D 11 through QRhi."""
+    toggle_fullscreen = Signal()
+    leave_fullscreen = Signal()
+    step_look = Signal(int)
+    failed = Signal(str)
+
+    def __init__(self, page: "VisualizerPage", fullscreen: bool = False, vsync: bool = True):
+        super().__init__()
+        self.page = page
+        self.state = page.state
+        self.fullscreen = fullscreen
+        self.vsync = vsync
+        self.setSurfaceType(QSurface.SurfaceType.Direct3DSurface)
+        self.setFlag(Qt.WindowType.FramelessWindowHint, fullscreen)
+        self.rhi = None
+        self.sc = None
+        self.error = ""
+        self.active = True
+        self.hdr = False
+        self.white = 1.0                  # scRGB value of SDR white
+        self.peak = 4.0                   # highlight peak in SDR-white units
+        self.white_nits = 80.0
+        self.peak_nits = 0.0
+        self._sc_dirty = False
+        self._light_size = QSize()
+        self._cur = 0
+        self._ver = [-1]
+        self._hist_rows = 0
+        self._last = 0.0
+        self._fps_n, self._fps_t = 0, time.perf_counter()
+        self.fps = 0.0
+        self.cpu_ms = 0.0
+        self.profile = None              # list -> per-frame timings (tests)
+        self.screenChanged.connect(lambda *_: self._mark_sc_dirty())
+        if fullscreen:
+            self._cursor_timer = QTimer(self)
+            self._cursor_timer.setSingleShot(True)
+            self._cursor_timer.timeout.connect(lambda: self.setCursor(QCursor(Qt.CursorShape.BlankCursor)))
+            self._cursor_timer.start(1500)
+
+    # ------------------------------------------------------------------ setup
+    def _mark_sc_dirty(self):
+        self._sc_dirty = True
+        self.requestUpdate()
+
+    def _init(self) -> bool:
+        try:
+            self.rhi = QRhi.create(QRhi.Implementation.D3D11, QRhiD3D11InitParams())
+        except Exception:
+            self.rhi = None
+        if self.rhi is None:
+            self._fail("Direct3D 11 isn't available on this PC")
+            return False
+        try:
+            r = self.rhi
+            self.vs = _load_shader("fullscreen.vert")
+            self.fs1 = _load_shader("light.frag")
+            self.fs2 = _load_shader("composite.frag")
+            self.ubuf = r.newBuffer(QRhiBuffer.Type.Dynamic, QRhiBuffer.UsageFlag.UniformBuffer, UBUF_SIZE)
+            self.ubuf.create()
+            self.data_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, 4))
+            self.data_tex.create()
+            self.hist_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, VisState.H))
+            self.hist_tex.create()
+            clamp = QRhiSampler.AddressMode.ClampToEdge
+            lin_f, none_f = QRhiSampler.Filter.Linear, QRhiSampler.Filter.None_
+            self.smp = r.newSampler(lin_f, lin_f, none_f, clamp, clamp)
+            self.smp.create()
+            self.hist_smp = r.newSampler(lin_f, lin_f, none_f, clamp, QRhiSampler.AddressMode.Repeat)
+            self.hist_smp.create()
+            fmt = QRhiTexture.Format.RGBA16F
+            if not r.isTextureFormatSupported(fmt):
+                fmt = QRhiTexture.Format.RGBA8
+            self.light_fmt = fmt
+            self.light = [r.newTexture(fmt, QSize(16, 16), 1, QRhiTexture.Flag.RenderTarget) for _ in range(2)]
+            for t in self.light:
+                t.create()
+            self.rt = [r.newTextureRenderTarget(QRhiTextureRenderTargetDescription(QRhiColorAttachment(t)))
+                       for t in self.light]
+            self.rp1 = self.rt[0].newCompatibleRenderPassDescriptor()
+            for rt in self.rt:
+                rt.setRenderPassDescriptor(self.rp1)
+                rt.create()
+            self.srb1 = [self._srb(self.light[1 - i]) for i in range(2)]
+            self.srb2 = [self._srb(self.light[i]) for i in range(2)]
+            self.p1 = self._pipeline(self.rp1, self.fs1)
+            self._make_swapchain()
+            self._ver = [-1]
+            self._hist_rows = 0
+            return True
+        except Exception as e:                       # pragma: no cover - driver trouble
+            self._fail(f"Couldn't start the GPU renderer: {e}")
+            self.release()
+            return False
+
+    def _fail(self, msg: str):
+        self.error = msg
+        self.failed.emit(msg)
+
+    def _srb(self, prev_tex):
+        st = QRhiShaderResourceBinding.StageFlag.FragmentStage
+        srb = self.rhi.newShaderResourceBindings()
+        srb.setBindings([QRhiShaderResourceBinding.uniformBuffer(0, st, self.ubuf),
+                         QRhiShaderResourceBinding.sampledTexture(1, st, self.data_tex, self.smp),
+                         QRhiShaderResourceBinding.sampledTexture(2, st, self.hist_tex, self.hist_smp),
+                         QRhiShaderResourceBinding.sampledTexture(3, st, prev_tex, self.smp)])
+        srb.create()
+        return srb
+
+    def _pipeline(self, rp, frag):
+        p = self.rhi.newGraphicsPipeline()
+        p.setShaderStages([QRhiShaderStage(QRhiShaderStage.Type.Vertex, self.vs),
+                           QRhiShaderStage(QRhiShaderStage.Type.Fragment, frag)])
+        p.setVertexInputLayout(QRhiVertexInputLayout())
+        p.setShaderResourceBindings(self.srb1[0])
+        p.setRenderPassDescriptor(rp)
+        if not p.create():
+            raise RuntimeError("pipeline")
+        return p
+
+    def _display(self):
+        o = output_for_window(int(self.winId())) or output_for_screen(self.screen())
+        if o and o["hdr"]:
+            self.white_nits = sdr_white(o["name"])
+            self.peak_nits = o["peak"] if o["peak"] > 100 else 1000.0
+            self.peak_nits = min(self.peak_nits, 1600.0)
+        else:
+            self.white_nits, self.peak_nits = 80.0, 0.0
+        return o
+
+    def _make_swapchain(self):
+        r = self.rhi
+        o = self._display()
+        sc = r.newSwapChain()
+        sc.setWindow(self)
+        if not self.vsync:
+            sc.setFlags(QRhiSwapChain.Flag.NoVSync)
+        want_hdr = self.page.hdr_wanted() and bool(o and o["hdr"])
+        hdr_ok = want_hdr and sc.isFormatSupported(QRhiSwapChain.Format.HDRExtendedSrgbLinear)
+        sc.setFormat(QRhiSwapChain.Format.HDRExtendedSrgbLinear if hdr_ok else QRhiSwapChain.Format.SDR)
+        self.rp2 = sc.newCompatibleRenderPassDescriptor()
+        sc.setRenderPassDescriptor(self.rp2)
+        self.sc = sc
+        self.hdr = hdr_ok
+        self.white = self.white_nits / 80.0 if hdr_ok else 1.0
+        self.peak = max(1.25, self.peak_nits / max(self.white_nits, 1.0)) if hdr_ok else 1.0
+        self._sc_ok = sc.createOrResize()
+        self.p2 = self._pipeline(self.rp2, self.fs2)
+        self._sc_dirty = False
+
+    def _drop_swapchain(self):
+        for name in ("p2", "sc", "rp2"):
+            obj = getattr(self, name, None)
+            if obj is not None:
+                obj.destroy()
+                setattr(self, name, None)
+
+    def rebuild(self):
+        """Display or HDR setting changed: new swapchain on the next frame."""
+        self._mark_sc_dirty()
+
+    def _ensure_light(self, size: QSize):
+        w, h = size.width(), size.height()
+        s = min(1.0, LIGHT_MAX / max(w, h, 1))
+        lw, lh = max(16, int(w * s + 0.5)), max(16, int(h * s + 0.5))
+        # resize in steps of 16 px: smooth window resizing doesn't rebuild every frame
+        lw, lh = (lw + 15) // 16 * 16, (lh + 15) // 16 * 16
+        if self._light_size == QSize(lw, lh):
+            return
+        self._light_size = QSize(lw, lh)
+        for t in self.light:
+            t.setPixelSize(QSize(lw, lh))
+            t.create()
+        for rt in self.rt:
+            rt.create()
+        for srb in self.srb1 + self.srb2:
+            srb.create()
+        self._clear_light = True
+
+    def release(self):
+        for name in ("p1", "p2", "srb1", "srb2", "rt", "rp1", "rp2", "light", "sc", "ubuf", "data_tex",
+                     "hist_tex", "smp", "hist_smp"):
+            obj = getattr(self, name, None)
+            if obj is None:
+                continue
+            for o in (obj if isinstance(obj, list) else [obj]):
+                try:
+                    o.destroy()
+                except Exception:
+                    pass
+            setattr(self, name, None)
+        self.rhi = None
+        self._light_size = QSize()
+
+    # ------------------------------------------------------------------ frames
+    def _upload(self, u):
+        st = self.state
+        if self._ver[0] != st.version:
+            self._ver[0] = st.version
+            d = QRhiTextureSubresourceUploadDescription(st.data.tobytes())
+            u.uploadTexture(self.data_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+        new = st.rows - self._hist_rows
+        if new <= 0:
+            return
+        if new >= 24 or self._hist_rows == 0:
+            d = QRhiTextureSubresourceUploadDescription(st.hist.tobytes())
+            u.uploadTexture(self.hist_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+        else:
+            entries = []
+            for k in range(self._hist_rows, st.rows):
+                row = k % VisState.H
+                d = QRhiTextureSubresourceUploadDescription(st.hist[row].tobytes())
+                d.setSourceSize(QSize(VisState.W, 1))
+                d.setDestinationTopLeft(QPoint(0, row))
+                entries.append(QRhiTextureUploadEntry(0, 0, d))
+            desc = QRhiTextureUploadDescription()
+            desc.setEntries(entries)
+            u.uploadTexture(self.hist_tex, desc)
+        self._hist_rows = st.rows
+
+    def render(self):
+        if self.rhi is None or not self.active or not self.isExposed():
+            return
+        t_cpu = time.perf_counter()
+        if self._sc_dirty or self.sc is None:
+            self._drop_swapchain()
+            self._make_swapchain()
+        sc = self.sc
+        t_a = time.perf_counter()
+        if sc.currentPixelSize() != sc.surfacePixelSize() or not self._sc_ok:
+            self._sc_ok = sc.createOrResize()
+            if not self._sc_ok:
+                self.requestUpdate()
+                return
+        size = sc.currentPixelSize()
+        if size.isEmpty():
+            return
+        t_b = time.perf_counter()
+        self._ensure_light(size)
+        r = self.rhi
+        t_c = time.perf_counter()
+        res = r.beginFrame(sc)
+        t_d = time.perf_counter()
+        if res == QRhi.FrameOpResult.FrameOpSwapChainOutOfDate:
+            self._sc_ok = sc.createOrResize()
+            if not self._sc_ok:
+                return
+            res = r.beginFrame(sc)
+        if res == QRhi.FrameOpResult.FrameOpDeviceLost:
+            self.release()
+            self._init()
+            self.requestUpdate()
+            return
+        if res != QRhi.FrameOpResult.FrameOpSuccess:
+            self.requestUpdate()
+            return
+        now = time.perf_counter()
+        if now - self._last > 0.5:                       # resumed after a pause: fresh fps count
+            self._fps_n, self._fps_t, self._cpu_acc = 0, now, 0.0
+        dt = min(0.1, max(1e-4, now - self._last)) if self._last else 1.0 / 60
+        self._last = now
+        cb = sc.currentFrameCommandBuffer()
+        u = r.nextResourceUpdateBatch()
+        self._upload(u)
+        ls = self._light_size
+        u.updateDynamicBuffer(self.ubuf, 0, self.state.uniforms(
+            now, dt, (size.width(), size.height()), (ls.width(), ls.height()), self.page.look_index(),
+            self.hdr, self.white, self.peak, r.isYUpInFramebuffer()))
+        cur = self._cur
+        self._cur ^= 1
+        black = QColor(0, 0, 0, 255)
+        ds = QRhiDepthStencilClearValue(1.0, 0)
+        if getattr(self, "_clear_light", False):        # fresh buffers: start from black, not garbage
+            self._clear_light = False
+            cb.beginPass(self.rt[1 - cur], black, ds, u)
+            cb.endPass()
+            u = None
+        cb.beginPass(self.rt[cur], black, ds, u)
+        cb.setGraphicsPipeline(self.p1)
+        cb.setViewport(QRhiViewport(0, 0, ls.width(), ls.height()))
+        cb.setShaderResources(self.srb1[cur])
+        cb.draw(3)
+        cb.endPass()
+        cb.beginPass(sc.currentFrameRenderTarget(), black, ds)
+        cb.setGraphicsPipeline(self.p2)
+        cb.setViewport(QRhiViewport(0, 0, size.width(), size.height()))
+        cb.setShaderResources(self.srb2[cur])
+        cb.draw(3)
+        cb.endPass()
+        self._cpu_acc = getattr(self, "_cpu_acc", 0.0) + (time.perf_counter() - t_cpu)
+        t_e = time.perf_counter()
+        r.endFrame(sc)
+        if self.profile is not None:
+            self.profile.append((t_a, (t_b - t_a) * 1e3, (t_c - t_b) * 1e3, (t_d - t_c) * 1e3,
+                                 (time.perf_counter() - t_e) * 1e3, (t_e - t_cpu) * 1e3))
+        self._fps_n += 1
+        if now - self._fps_t >= 1.0:
+            self.fps = self._fps_n / (now - self._fps_t)
+            self.cpu_ms = self._cpu_acc / self._fps_n * 1000.0
+            self._fps_n, self._fps_t, self._cpu_acc = 0, now, 0.0
+        self.requestUpdate()
+
+    # ------------------------------------------------------------------ events
+    def event(self, e):
+        if e.type() == QEvent.Type.UpdateRequest:
+            self.render()
+            return True
+        return super().event(e)
+
+    def exposeEvent(self, e):
+        if self.isExposed():
+            if self.rhi is None and not self.error:
+                if not self._init():
+                    return
+            self.render()
+
+    def resizeEvent(self, e):
+        if self.rhi is not None and self.isExposed():
+            self.requestUpdate()
+
+    def mouseDoubleClickEvent(self, e):
+        self.toggle_fullscreen.emit()
+
+    def mouseMoveEvent(self, e):
+        if self.fullscreen:
+            self.unsetCursor()
+            self._cursor_timer.start(1500)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k == Qt.Key.Key_Escape:
+            self.leave_fullscreen.emit()
+        elif k in (Qt.Key.Key_F11, Qt.Key.Key_F, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.toggle_fullscreen.emit()
+        elif k in (Qt.Key.Key_Right, Qt.Key.Key_Space, Qt.Key.Key_Down):
+            self.step_look.emit(1)
+        elif k in (Qt.Key.Key_Left, Qt.Key.Key_Up):
+            self.step_look.emit(-1)
+        elif Qt.Key.Key_1 <= k <= Qt.Key.Key_4:
+            self.step_look.emit(100 + k - Qt.Key.Key_1)
+        else:
+            super().keyPressEvent(e)
+
+    def closeEvent(self, e):
+        if self.fullscreen:
+            self.leave_fullscreen.emit()
+        super().closeEvent(e)
+
+
+# =============================================================================== page
+class VisualizerPage(QWidget):
+    """Fluent page with the embedded visualizer, look picker, display picker, HDR and fullscreen."""
+
+    def __init__(self, settings: dict, parent=None):
+        super().__init__(parent)
+        self.setObjectName("visualizer")
+        self.settings = settings
+        self.state = VisState()
+        self.fs: list[VisWindow] = []
+        if self.settings.get("vis_look") not in LOOK_KEYS:
+            self.settings["vis_look"] = LOOK_KEYS[0]
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(36, 24, 36, 28)
+        lay.setSpacing(10)
+        top = QHBoxLayout()
+        top.addWidget(TitleLabel("Visualizer", self))
+        top.addStretch(1)
+        self.looks = SegmentedWidget(self)
+        for key, text in LOOKS:
+            self.looks.addItem(key, text, onClick=lambda *_, k=key: self.set_look(k))
+        self.looks.setCurrentItem(self.settings["vis_look"])
+        top.addWidget(self.looks)
+        lay.addLayout(top)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.info = CaptionLabel("Starting the GPU renderer…", self)
+        self.info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.info, 1)
+        self.display_combo = ComboBox(self)
+        self.display_combo.setMinimumWidth(300)
+        self.display_combo.setToolTip("Where fullscreen opens")
+        row.addWidget(self.display_combo)
+        row.addSpacing(6)
+        row.addWidget(BodyLabel("HDR", self))
+        self.hdr_sw = SwitchButton(self)
+        self.hdr_sw.setOnText("")
+        self.hdr_sw.setOffText("")
+        self.hdr_sw.setChecked(bool(self.settings.get("vis_hdr", True)))
+        self.hdr_sw.setToolTip("Brighter-than-white lamps and flashes on displays with HDR turned on")
+        self.hdr_sw.checkedChanged.connect(self._set_hdr)
+        row.addWidget(self.hdr_sw)
+        row.addSpacing(6)
+        self.fs_btn = PrimaryPushButton(FluentIcon.FULL_SCREEN, "Fullscreen", self)
+        self.fs_btn.clicked.connect(self.toggle_fullscreen)
+        row.addWidget(self.fs_btn)
+        lay.addLayout(row)
+
+        self.card = SimpleCardWidget(self)
+        cl = QStackedLayout(self.card)
+        cl.setContentsMargins(6, 6, 6, 6)
+        self.win = VisWindow(self)
+        self.win.toggle_fullscreen.connect(self.toggle_fullscreen)
+        self.win.step_look.connect(self.step_look)
+        self.win.failed.connect(self._failed)
+        self.container = QWidget.createWindowContainer(self.win, self.card)
+        self.container.setMinimumSize(320, 180)
+        self.container.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        cl.addWidget(self.container)
+        self.fallback = QWidget(self.card)
+        fl = QVBoxLayout(self.fallback)
+        fl.addStretch(1)
+        self.fb_title = SubtitleLabel("The visualizer can't run here", self.fallback)
+        self.fb_text = BodyLabel("", self.fallback)
+        self.fb_text.setWordWrap(True)
+        for w in (self.fb_title, self.fb_text):
+            w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fl.addWidget(w)
+        fl.addStretch(1)
+        cl.addWidget(self.fallback)
+        self.stack = cl
+        lay.addWidget(self.card, 1)
+        self.hint = CaptionLabel("Double-click the picture or press F11 for fullscreen  ·  Esc leaves fullscreen  ·  "
+                                 "← → or 1–4 switch looks", self)
+        lay.addWidget(self.hint)
+
+        self._fill_displays()
+        self.display_combo.currentIndexChanged.connect(self._pick_display)
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(lambda *_: self._fill_displays())
+        app.screenRemoved.connect(lambda *_: self._fill_displays())
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self._refresh_info)
+
+    # ------------------------------------------------------------------ settings
+    def look_index(self) -> int:
+        return LOOK_KEYS.index(self.settings.get("vis_look", LOOK_KEYS[0]))
+
+    def set_look(self, key: str):
+        if key not in LOOK_KEYS:
+            return
+        self.settings["vis_look"] = key
+        if self.looks.currentRouteKey() != key:
+            self.looks.setCurrentItem(key)
+
+    def step_look(self, d: int):
+        i = d - 100 if d >= 100 else (self.look_index() + d) % len(LOOKS)
+        if 0 <= i < len(LOOKS):
+            self.set_look(LOOK_KEYS[i])
+
+    def hdr_wanted(self) -> bool:
+        return bool(self.settings.get("vis_hdr", True))
+
+    def _set_hdr(self, on):
+        self.settings["vis_hdr"] = bool(on)
+        for w in [self.win] + self.fs:
+            w.rebuild()
+
+    def _fill_displays(self):
+        self._screens = list(QGuiApplication.screens())
+        cur = self.settings.get("vis_display", "")
+        self.display_combo.blockSignals(True)
+        self.display_combo.clear()
+        items = ["Fullscreen on: this display"] + [f"Fullscreen on: {screen_label(s)}" for s in self._screens]
+        if len(self._screens) > 1:
+            items.append("Fullscreen on: all displays")
+        self.display_combo.addItems(items)
+        idx = 0
+        if cur == "all" and len(self._screens) > 1:
+            idx = len(items) - 1
+        else:
+            for i, s in enumerate(self._screens):
+                if screen_key(s) == cur:
+                    idx = i + 1
+        self.display_combo.setCurrentIndex(idx)
+        self.display_combo.blockSignals(False)
+
+    def _pick_display(self, idx):
+        if idx <= 0:
+            self.settings["vis_display"] = ""
+        elif idx <= len(self._screens):
+            self.settings["vis_display"] = screen_key(self._screens[idx - 1])
+        else:
+            self.settings["vis_display"] = "all"
+
+    def _target_screens(self):
+        cur = self.settings.get("vis_display", "")
+        screens = list(QGuiApplication.screens())
+        if cur == "all":
+            return screens
+        for s in screens:
+            if screen_key(s) == cur:
+                return [s]
+        return [self.window().screen() or QGuiApplication.primaryScreen()]
+
+    # ------------------------------------------------------------------ fullscreen
+    def toggle_fullscreen(self):
+        if self.fs:
+            self.leave_fullscreen()
+        else:
+            self.enter_fullscreen()
+
+    def enter_fullscreen(self):
+        if self.fs or self.win.error:
+            return
+        here = self.window().screen()
+        targets = sorted(self._target_screens(), key=lambda s: s is not here)   # vsync on the app's display
+        for i, s in enumerate(targets):
+            w = VisWindow(self, fullscreen=True, vsync=(i == 0))
+            w.setScreen(s)
+            w.setGeometry(s.geometry())
+            w.leave_fullscreen.connect(self.leave_fullscreen)
+            w.toggle_fullscreen.connect(self.leave_fullscreen)
+            w.step_look.connect(self.step_look)
+            w.failed.connect(lambda msg: self.leave_fullscreen())
+            self.fs.append(w)
+            w.showFullScreen()
+        if self.fs:
+            self.fs[0].requestActivate()
+        self.win.active = False                       # the small one rests meanwhile
+        self.fs_btn.setText("Exit fullscreen")
+        self.status_timer.start(500)
+
+    def leave_fullscreen(self):
+        ws, self.fs = self.fs, []
+        if not ws:
+            return
+        for w in ws:
+            w.active = False
+            w.hide()
+            w.release()
+            w.deleteLater()
+        self.fs_btn.setText("Fullscreen")
+        self.win.active = True
+        self.win.requestUpdate()
+        self.window().activateWindow()
+        if not self.isVisible():
+            self.status_timer.stop()
+
+    # ------------------------------------------------------------------ data + status
+    def wants_data(self) -> bool:
+        return bool(self.fs) or (self.isVisible() and self.win.isExposed())
+
+    def feed(self, frame, top, f, lut, hit, brightness):
+        self.state.feed(frame, top, f, lut, hit, brightness)
+
+    def _failed(self, msg: str):
+        self.fb_text.setText(msg + ".\nThe LED strip and the rest of RAVE keep working.")
+        self.stack.setCurrentWidget(self.fallback)
+        self.fs_btn.setEnabled(False)
+        self.info.setText("GPU renderer unavailable")
+
+    def _refresh_info(self):
+        w = self.fs[0] if self.fs else self.win
+        if w.error or w.rhi is None:
+            return
+        if w.hdr:
+            out = f"HDR  ·  SDR white {w.white_nits:.0f} nits  ·  peak {w.peak_nits:.0f} nits"
+        elif self.hdr_wanted() and w.peak_nits:
+            out = "SDR (the display didn't accept HDR)"
+        else:
+            out = "SDR" + ("  ·  HDR off" if not self.hdr_wanted() else "")
+        where = f"fullscreen on {len(self.fs)} display{'s' if len(self.fs) > 1 else ''}  ·  " if self.fs else ""
+        txt = f"Direct3D 11  ·  {out}  ·  {where}{w.fps:.0f} fps  ·  {w.cpu_ms:.2f} ms CPU per frame"
+        if self.info.text() != txt:
+            self.info.setText(txt)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.status_timer.start(500)
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if not self.fs:
+            self.status_timer.stop()
+
+    def shutdown(self):
+        self.leave_fullscreen()
+        self.status_timer.stop()
+        self.win.active = False
+        self.win.release()
