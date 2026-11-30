@@ -12,8 +12,12 @@ their own lighting mode back, like WLED does.
 
 RAVE can start OpenRGB itself (hidden, server mode) when it isn't running. OpenRGB sees the
 graphics card and motherboard as a normal user; RGB RAM needs OpenRGB running as administrator
-with the PawnIO driver (see OpenRGB's docs). Fans on the motherboard's ARGB headers appear
-once their LED count is set in OpenRGB (Zones -> Resize).
+with the PawnIO driver (see OpenRGB's docs). For that, a scheduled task named "OpenRGB (admin)"
+(run with highest privileges, at logon) starts it elevated without a UAC prompt; when the task
+exists RAVE runs it instead of starting a normal OpenRGB. RAVE never starts a second OpenRGB
+while one is open: a later copy only connects to the first as a client and detects nothing.
+Fans on the motherboard's ARGB headers appear once their LED count is set in OpenRGB
+(Zones -> Resize).
 """
 from __future__ import annotations
 
@@ -40,6 +44,26 @@ def _port_open(host="127.0.0.1", port=PORT, timeout=0.3) -> bool:
 
 def find_exe() -> str | None:
     return next((p for p in EXE_CANDIDATES if os.path.exists(p)), None)
+
+
+ADMIN_TASK = "OpenRGB (admin)"     # scheduled task that starts OpenRGB elevated (see docstring)
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _schtasks(*args) -> bool:
+    try:
+        return subprocess.run(["schtasks", *args], capture_output=True, timeout=10,
+                              creationflags=_NO_WINDOW).returncode == 0
+    except Exception:
+        return False
+
+
+def admin_task_exists() -> bool:
+    return _schtasks("/query", "/tn", ADMIN_TASK)
+
+
+def run_admin_task() -> bool:
+    return _schtasks("/run", "/tn", ADMIN_TASK)
 
 
 def openrgb_pids() -> list[int]:
@@ -124,6 +148,7 @@ class PCLights(threading.Thread):
         self._last_cols = {}
         self._next_try = 0.0
         self.hint = ""                    # what's missing (admin for RAM, fan header sizes)
+        self._task_run = 0.0              # when RAVE ran the "OpenRGB (admin)" task (0 = never)
         self._peak = 0.3                  # recent peak of the show (auto level for the PC lights)
         self._t = time.time()
 
@@ -199,15 +224,24 @@ class PCLights(threading.Thread):
             if not exe:
                 self.status = "PC lighting: OpenRGB is not installed (openrgb.org)"
                 return False
-            if openrgb_pids() and self.started_server is None:
-                # your own OpenRGB is open (maybe as administrator): don't start a second one that
-                # would take its port; it needs its SDK server on
-                self.status = "PC lighting: OpenRGB is open; turn on its SDK server (SDK Server tab → Start Server)"
+            ours = self.started_server is not None and self.started_server.poll() is None
+            if openrgb_pids() and not ours:
+                # an OpenRGB is open (the admin task's, or your own): never start a second one, it
+                # would only connect to the first as a client and detect nothing. Wait for its server.
+                self.status = ("PC lighting: starting OpenRGB (admin)…" if time.time() - self._task_run < 60 else
+                               "PC lighting: waiting for OpenRGB's SDK server (SDK Server tab → Start Server)")
                 return False
             if not self.s.get("pc_lights_autostart", True):
                 self.status = "PC lighting: start OpenRGB with its SDK server on"
                 return False
-            if self.started_server is None or self.started_server.poll() is not None:
+            if not ours and time.time() - self._task_run < 20:
+                self.status = "PC lighting: starting OpenRGB (admin)…"   # task ran, process not up yet
+                return False
+            if not ours and time.time() - self._task_run > 60 and admin_task_exists() and run_admin_task():
+                self._task_run = time.time()                  # elevated, so RGB RAM works too
+                self.status = "PC lighting: starting OpenRGB (admin)…"
+                return False
+            if not ours:
                 self.status = "PC lighting: starting OpenRGB…"
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
                 self.started_server = subprocess.Popen(
@@ -241,7 +275,8 @@ class PCLights(threading.Thread):
         hints = []
         pids = openrgb_pids()
         if pids and not any(is_elevated(p) for p in pids):
-            hints.append("RGB RAM needs OpenRGB running as administrator")
+            hints.append("RGB RAM needs OpenRGB running as administrator"
+                         + ("" if admin_task_exists() else f" (add the '{ADMIN_TASK}' task, see docs)"))
         for d in self.client.devices:                     # a board whose ARGB headers are all unsized
             argb = [z for z in d.zones if "addressable" in z.name.lower()]
             if argb and all(len(z.leds) == 0 for z in argb):
