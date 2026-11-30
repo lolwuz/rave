@@ -4,7 +4,7 @@ When a song starts that RAVE has not learned (or only partly), the album version
 looked up on YouTube Music with yt-dlp, the audio is downloaded to a temporary
 folder, decoded and run through exactly the same offline analysis as a song that
 was heard in full. The audio is deleted right away; only the learned show is kept
-(like any learned song). It is usually ready 15-25 s after the song starts, from
+(like any learned song). It is usually ready ~10 s after the song starts, from
 then on the song plays predictively, from the first play.
 
 The right recording is made sure of in three ways:
@@ -153,33 +153,70 @@ def _artist_ok(artist: str, info: dict) -> bool:
     return any(a in _norm(f or "") or (_norm(f or "") and _norm(f) in a) for f in fields)
 
 
-def _candidates(artist: str, title: str) -> list[tuple[str, bool]]:
-    """[(video id, from the YouTube Music song results)], best first."""
+def _search(url: str, **kw) -> list[dict]:
     import yt_dlp
-    out, seen, errors = [], set(), []
+    with yt_dlp.YoutubeDL(_ydl_opts(extract_flat="in_playlist", skip_download=True, **kw)) as y:
+        return list(y.extract_info(url, download=False).get("entries") or [])
+
+
+def _candidates(artist: str, title: str) -> list[tuple[str, bool, float]]:
+    """[(video id, from the YouTube Music song results, length or 0 when the search doesn't
+    say)], best first. Both searches run at the same time."""
+    from concurrent.futures import ThreadPoolExecutor
     q = urllib.parse.quote(f"{artist} {title}")
-    try:
-        with yt_dlp.YoutubeDL(_ydl_opts(extract_flat="in_playlist", skip_download=True, playlistend=6)) as y:
-            r = y.extract_info(f"https://music.youtube.com/search?q={q}#songs", download=False)
-        for e in list(r.get("entries") or [])[:6]:
-            if e.get("id") and _title_ok(title, e.get("title", "")) and _version_ok(title, e.get("title", "")):
-                out.append((e["id"], True))
-                seen.add(e["id"])
-    except Exception as e:
-        errors.append(e)
-    try:                                            # plain YouTube: official audio uploads and the like
-        with yt_dlp.YoutubeDL(_ydl_opts(extract_flat="in_playlist", skip_download=True)) as y:
-            r = y.extract_info(f"ytsearch6:{artist} - {title} audio", download=False)
-        for e in list(r.get("entries") or []):
+    with ThreadPoolExecutor(2) as ex:
+        jobs = [ex.submit(_search, f"https://music.youtube.com/search?q={q}#songs", playlistend=6),
+                # plain YouTube: official audio uploads and the like
+                ex.submit(_search, f"ytsearch6:{artist} - {title} audio")]
+    out, seen, errors = [], set(), []
+    for music, job in zip((True, False), jobs):
+        try:
+            entries = job.result()[:6]
+        except Exception as e:
+            errors.append(e)
+            continue
+        for e in entries:
             t = e.get("title", "")
             if e.get("id") and e["id"] not in seen and _title_ok(title, t) and _version_ok(title, t):
-                out.append((e["id"], False))
+                out.append((e["id"], music, float(e.get("duration") or 0)))
                 seen.add(e["id"])
-    except Exception as e:
-        errors.append(e)
     if len(errors) == 2:                            # offline / YouTube changed: try again next time
         raise RuntimeError(f"YouTube search failed: {str(errors[-1])[:80]}")
     return out[:5]
+
+
+# YouTube clients to fetch a video with, in order. The default ones (TV first) make yt-dlp wait
+# out a pre-roll ad (~7 s) before the audio may be downloaded; the visionOS client has none. When
+# it can't give the audio (some videos answer 403), the default clients still can.
+_CLIENTS = (["visionos"], None)
+
+
+def _download(vid: str, folder: str, check) -> tuple[dict | None, str]:
+    """Download the audio of one video into folder: (info, "") when check(info) accepted it,
+    (None, "") when it didn't, raises when no client could download it."""
+    import yt_dlp
+    err = None
+    for clients in _CLIENTS:
+        ea = {"youtube": {"player_client": clients}} if clients else {}
+        o = _ydl_opts(format="bestaudio[ext=m4a]/bestaudio", outtmpl=os.path.join(folder, "a.%(ext)s"),
+                      extractor_args=ea)
+        try:
+            with yt_dlp.YoutubeDL(o) as y:               # one session: check first, then download
+                info = y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+                if not check(info):
+                    return None, ""
+                y.process_ie_result(info, download=True)
+            if any(not f.endswith(".part") for f in os.listdir(folder)):
+                return info, ""
+            err = RuntimeError("no file")
+        except Exception as e:
+            err = e
+        for f in os.listdir(folder):                    # a broken attempt: start clean
+            try:
+                os.remove(os.path.join(folder, f))
+            except OSError:
+                pass
+    raise RuntimeError(str(err)[:80])
 
 
 def _decode(path: str) -> np.ndarray:
@@ -196,32 +233,32 @@ def _decode(path: str) -> np.ndarray:
     return np.clip(x, -1.0, 1.0).astype(np.float32)
 
 
-def fetch_full(artist: str, title: str, duration: float, official: bool | None = None):
+def fetch_full(artist: str, title: str, duration: float, official: bool | None = None, cands=None):
     """(mono float32 48 kHz audio, info) of the song's full recording, or (None, reason).
     official: True = only accept a YouTube Music album upload (no preview to check against).
+    cands: the _candidates() answer when it was already looked up.
     Raises when it failed for a passing reason (network, YouTube), so it is tried again."""
-    import yt_dlp
-    cands = _candidates(artist, title)
+    if cands is None:
+        cands = _candidates(artist, title)
     if not cands:
         return None, "not found on YouTube"
+
+    def check(info):
+        d = float(info.get("duration") or 0)
+        return not (d <= 0 or d > MAX_SECONDS or (duration > 0 and abs(d - duration) > DUR_TOL)
+                    or not (_artist_ok(artist, info) and _version_ok(title, info.get("title", ""))))
     why, transient = "no upload with the right length", False
-    for vid, music in cands:
+    for vid, music, dur in cands:
         if official and not music:
             continue
+        if dur > 0 and duration > 0 and abs(dur - duration) > DUR_TOL + 1:
+            continue                                  # the search already tells the length
         tmp = tempfile.mkdtemp(prefix="rave_full_")
         try:
-            o = _ydl_opts(format="bestaudio[ext=m4a]/bestaudio", outtmpl=os.path.join(tmp, "a.%(ext)s"))
-            with yt_dlp.YoutubeDL(o) as y:               # one session: check first, then download
-                info = y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-                d = float(info.get("duration") or 0)
-                if (d <= 0 or d > MAX_SECONDS or (duration > 0 and abs(d - duration) > DUR_TOL)
-                        or not (_artist_ok(artist, info) and _version_ok(title, info.get("title", "")))):
-                    continue
-                y.process_ie_result(info, download=True)
-            files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
-            if not files:
-                why, transient = "download failed", True
+            info, _ = _download(vid, tmp, check)
+            if info is None:
                 continue
+            files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
             audio = _decode(os.path.join(tmp, files[0]))
         except Exception as e:
             why, transient = f"download failed: {str(e)[:80]}", True
@@ -230,7 +267,8 @@ def fetch_full(artist: str, title: str, duration: float, official: bool | None =
             shutil.rmtree(tmp, ignore_errors=True)    # the audio itself is never kept
         if len(audio) < SR * 20:
             continue
-        return audio, dict(video_id=vid, music=music, yt_title=info.get("title"), yt_duration=d)
+        return audio, dict(video_id=vid, music=music, yt_title=info.get("title"),
+                           yt_duration=float(info.get("duration") or 0))
     if transient:
         raise RuntimeError(why)
     return None, why
@@ -255,11 +293,19 @@ def _env(rec) -> np.ndarray:
     return (0.5 * rec.flux[:n].astype(np.float32) + 0.5 * rec.fkick[:n].astype(np.float32)).astype(np.float64)
 
 
-def preview_match(full_env: np.ndarray, preview48: np.ndarray) -> tuple[float, float]:
-    """(correlation, seconds into the full song) of the Deezer preview inside the full recording."""
-    from .learn import _match
+def preview_env(preview48: np.ndarray) -> np.ndarray:
+    """The Deezer preview's onset curve, to look for inside the full recording."""
     _, prec = _run_analyzer(preview48, "pv", "pv", 0.0)
-    pe = _env(prec)[2 * HOP_RATE:]                    # skip the analyzer's warm-up
+    return _env(prec)[2 * HOP_RATE:]                  # skip the analyzer's warm-up
+
+
+def preview_match(full_env: np.ndarray, preview48: np.ndarray | None = None,
+                  pe: np.ndarray | None = None) -> tuple[float, float]:
+    """(correlation, seconds into the full song) of the Deezer preview inside the full recording.
+    pe: preview_env() of the preview, when it was worked out already."""
+    from .learn import _match
+    if pe is None:
+        pe = preview_env(preview48)
     if len(pe) < 10 * HOP_RATE or len(full_env) < len(pe):
         return 0.0, 0.0
     off, r = _match(full_env, pe)
@@ -284,16 +330,23 @@ def _genre_checks(audio48: np.ndarray, classifier) -> list:
 
 
 def learn_full(key: str, title: str, audio48: np.ndarray, duration: float, classifier=None,
-               online: dict | None = None, preview48: np.ndarray | None = None):
+               online: dict | None = None, preview48: np.ndarray | None = None,
+               preview_pe: np.ndarray | None = None):
     """Analyse the full recording like a heard song. Returns (result, reason): result is the
-    analyze() dict (ready for save_song) or None when the recording is not the right one."""
+    analyze() dict (ready for save_song) or None when the recording is not the right one.
+    preview_pe: preview_env() of the preview, when it was worked out already.
+    The AI style checks (the model runs outside the GIL) go along with the analyzer replay."""
+    from concurrent.futures import ThreadPoolExecutor
     from .learn import analyze
-    an, rec = _run_analyzer(audio48, key, title, duration or len(audio48) / SR)
-    if preview48 is not None and len(preview48) > SR * 12:
-        r, at = preview_match(_env(rec), preview48)
-        if r < MATCH_R:
-            return None, f"the YouTube recording doesn't contain the official preview (match {r:.2f})"
-    res = analyze(rec, an.bass_idx, an.treble_idx, _genre_checks(audio48, classifier), online)
+    with ThreadPoolExecutor(1) as ex:
+        checks = ex.submit(_genre_checks, audio48, classifier)
+        an, rec = _run_analyzer(audio48, key, title, duration or len(audio48) / SR)
+        if preview_pe is not None or (preview48 is not None and len(preview48) > SR * 12):
+            r, at = preview_match(_env(rec), preview48, preview_pe)
+            if r < MATCH_R:
+                return None, f"the YouTube recording doesn't contain the official preview (match {r:.2f})"
+        genre_results = checks.result()
+    res = analyze(rec, an.bass_idx, an.treble_idx, genre_results, online)
     res["meta"]["source"] = "prelearn"
     return res, ""
 
@@ -323,23 +376,36 @@ def _remember_miss(key: str, why: str):
 def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn):
     """Find, download, check and learn the full song; save it like a heard song.
     Returns (ok, message). Runs in the worker process (see FullSongWorker)."""
+    from concurrent.futures import ThreadPoolExecutor
     from .learn import save_song, song_file
     from .preview import fetch_preview
     status("fetching the whole song")
-    preview, pinfo = None, {}
+    # what doesn't wait for anything starts at once and overlaps the network: the YouTube
+    # searches, the style model (loading it takes most of a second) and, once the Deezer
+    # preview is in, its onset curve (the analyzer replay over 30 s)
+    ex = ThreadPoolExecutor(3)
     try:
-        got = fetch_preview(artist, title)
-        if got:
-            preview, pinfo = got
-    except Exception:
-        pass
-    dur = float(duration or 0) or float((pinfo or {}).get("duration") or 0)
-    audio, info = fetch_full(artist, title, dur, official=preview is None)
-    if audio is None:
-        _remember_miss(key, info)
-        return False, f"no full song: {info}"
-    status("learning the whole song")
-    res, why = learn_full(key, display, audio, dur, classifier_fn(), online_fn(), preview)
+        cands = ex.submit(_candidates, artist, title)
+        clf = ex.submit(classifier_fn)
+        preview, pinfo, pe = None, {}, None
+        try:
+            got = fetch_preview(artist, title)
+            if got:
+                preview, pinfo = got
+        except Exception:
+            pass
+        if preview is not None and len(preview) > SR * 12:
+            pe = ex.submit(preview_env, preview)
+        dur = float(duration or 0) or float((pinfo or {}).get("duration") or 0)
+        audio, info = fetch_full(artist, title, dur, official=preview is None, cands=cands.result())
+        if audio is None:
+            _remember_miss(key, info)
+            return False, f"no full song: {info}"
+        status("learning the whole song")
+        res, why = learn_full(key, display, audio, dur, clf.result(), online_fn(), preview,
+                              pe.result() if pe is not None else None)
+    finally:
+        ex.shutdown(wait=False)
     if res is None:
         _remember_miss(key, why)
         return False, f"no full song: {why}"
@@ -359,7 +425,8 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
 # ----------------------------------------------------------------------------- worker process
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CHILD = "import sys; sys.path.insert(0, sys.argv[1]); from wled_audio.fullsong import _child; _child()"
-_procs: set = set()
+_procs: dict = {}                    # running worker process -> song key
+_latest = [""]                      # the newest song asked for: older jobs give way to it
 
 
 def _child():
@@ -453,12 +520,25 @@ class FullSongWorker(threading.Thread):
         if recently_missed(self.key):
             self.done_cb(self.key, False, "")
             return
+        # the song changed while an older one was still being fetched / learned (skipping
+        # through a playlist): that job stops, so this one doesn't wait behind it. The skipped
+        # song is simply tried again the next time it plays.
+        _latest[0] = self.key
+        for p, k in list(_procs.items()):
+            if k != self.key:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
         self.status_cb(self.key, "fetching the whole song")
         with _one:
-            try:
-                ok, msg = self._run_process()
-            except Exception as e:
-                ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
+            if _latest[0] != self.key:                # skipped while it waited
+                ok, msg = False, ""
+            else:
+                try:
+                    ok, msg = self._run_process()
+                except Exception as e:
+                    ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
         self.done_cb(self.key, ok, msg)
 
     def _run_process(self):
@@ -469,7 +549,7 @@ class FullSongWorker(threading.Thread):
         p = subprocess.Popen([sys.executable, "-c", _CHILD, _ROOT], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=err, creationflags=flags,
                              cwd=_ROOT, text=True, encoding="utf-8")
-        _procs.add(p)
+        _procs[p] = self.key
         try:
             job = dict(key=self.key, artist=self.artist, title=self.title, display=self.display,
                        duration=self.duration, genre_model=self.genre_model)
@@ -495,7 +575,7 @@ class FullSongWorker(threading.Thread):
             tail = err.read().decode("utf-8", "replace").strip().splitlines()[-1:] or [f"exit code {p.returncode}"]
             return False, f"pre-learn failed: {tail[0][:100]}"
         finally:
-            _procs.discard(p)
+            _procs.pop(p, None)
             try:
                 p.stdin.close()                       # the worker ends itself on EOF
                 p.wait(5)

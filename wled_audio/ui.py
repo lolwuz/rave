@@ -894,7 +894,7 @@ class MainWindow(FluentWindow):
         self.full_sw.checkedChanged.connect(lambda c: self._set_value("prelearn_full", bool(c)))
         g.addSettingCard(card_with("DOWNLOAD", "Pre-learn whole songs (YouTube)",
                                    "New songs: RAVE fetches the album version from YouTube Music, learns all of it "
-                                   "in ~20 s and deletes the audio, so the first play is already in sync. "
+                                   "in ~10 s and deletes the audio, so the first play is already in sync. "
                                    "Checked against the official preview. Uses yt-dlp; downloading is against "
                                    "YouTube's terms, so it's off by default", self.full_sw))
         g.addSettingCard(card_with("GLOBE", "Look up genres online",

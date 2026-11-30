@@ -136,8 +136,9 @@ class Analyzer:
         self.level_db = -100.0
         self.volume = 0.0
         # onset detection histories
-        self.hist = {k: deque(maxlen=60) for k in ("all", "kick", "snare", "hat")}
-        self.last_onset = {k: -1.0 for k in ("all", "kick", "snare", "hat")}
+        self._oh = np.zeros((4, 60), np.float32)      # last 60 fluxes: all, kick, snare, hat
+        self._oh_n = 0
+        self.last_onset = [-1.0, -1.0, -1.0, -1.0]
         # beat tracking
         self.oenv = np.zeros(600, np.float32)       # 6 s onset envelope
         self.raw_ring = np.full((2, 600), -100.0, np.float32)   # 6 s of raw loudness / bass dB
@@ -201,20 +202,31 @@ class Analyzer:
             self.pending = self.pending[self.hop:]
             if self.recorder is not None:
                 self.recorder.push_audio(chunk, self.rate)
-            self.frame = np.roll(self.frame, -self.hop)
-            self.frame[-self.hop:] = chunk
+            fr = self.frame                      # slide the FFT window in place (np.roll copies)
+            fr[:-self.hop] = fr[self.hop:]
+            fr[-self.hop:] = chunk
             self._hop()
 
-    def _onset(self, key: str, value: float, k: float, min_gap: float, floor: float) -> float:
-        h = self.hist[key]
-        h.append(value)
-        if len(h) < 10:
+    def _onset_stats(self, fluxes):
+        """Add this hop's fluxes (all, kick, snare, hat) to the 60-hop histories; their means
+        and standard deviations in one go (the four rows of one array)."""
+        oh = self._oh
+        oh[:, :-1] = oh[:, 1:]
+        oh[:, -1] = fluxes
+        self._oh_n = min(oh.shape[1], self._oh_n + 1)
+        if self._oh_n < 10:
+            return None
+        arr = oh[:, oh.shape[1] - self._oh_n:]
+        return arr.mean(axis=1), arr.std(axis=1)
+
+    def _onset(self, i: int, stats, value: float, k: float, min_gap: float, floor: float) -> float:
+        if stats is None:
             return 0.0
-        arr = np.fromiter(h, np.float32)
-        thr = arr.mean() + k * arr.std() + floor
-        if value > thr and self.t - self.last_onset[key] >= min_gap and not self.silent:
-            self.last_onset[key] = self.t
-            return float(min(1.0, (value - thr) / (arr.std() + 1e-3) * 0.5 + 0.5))
+        mu, sd = stats[0][i], stats[1][i]
+        thr = mu + k * sd + floor
+        if value > thr and self.t - self.last_onset[i] >= min_gap and not self.silent:
+            self.last_onset[i] = self.t
+            return float(min(1.0, (value - thr) / (sd + 1e-3) * 0.5 + 0.5))
         return 0.0
 
     def _hop(self):
@@ -271,27 +283,28 @@ class Analyzer:
         flux_snare = float(diff[self.snare_idx].mean()) if len(self.snare_idx) else 0.0
         flux_hat = float(diff[self.hat_idx].mean()) if len(self.hat_idx) else 0.0
         ev = self._events
-        s_on = self._onset("all", flux_all, 1.3, 0.09, 0.3)
+        stats = self._onset_stats((flux_all, flux_kick, flux_snare, flux_hat))
+        s_on = self._onset(0, stats, flux_all, 1.3, 0.09, 0.3)
         if s_on:
             ev["onset"] = True
             ev["onset_strength"] = max(ev["onset_strength"], s_on)
             self._onsets_1s.append(self.t)
-        s_kick = self._onset("kick", flux_kick, 1.4, 0.16, 0.8)
+        s_kick = self._onset(1, stats, flux_kick, 1.4, 0.16, 0.8)
         if s_kick:
             ev["kick"] = True
             ev["kick_strength"] = max(ev["kick_strength"], s_kick)
             k = (self.beat_count + (1 if self.out_phase > 0.5 else 0)) % 4   # nearest beat position
             self.bar_acc[k] += s_kick
-        s_sn = self._onset("snare", flux_snare, 1.5, 0.12, 0.6)
+        s_sn = self._onset(2, stats, flux_snare, 1.5, 0.12, 0.6)
         if s_sn:
             ev["snare"] = True
             self.bar_snare[(self.beat_count + (1 if self.out_phase > 0.5 else 0)) % 4] += s_sn
-        s_hh = self._onset("hat", flux_hat, 1.5, 0.07, 0.6)
+        s_hh = self._onset(3, stats, flux_hat, 1.5, 0.07, 0.6)
         if s_hh:
             ev["hihat"] = True
 
         # ---- beat tracking
-        self.oenv = np.roll(self.oenv, -1)
+        self.oenv[:-1] = self.oenv[1:]                  # in place: np.roll would copy every hop
         self.oenv[-1] = 0.5 * flux_all + 0.5 * flux_kick
         if self.hops % 25 == 0 and not self.silent:
             self._estimate_tempo()
@@ -328,7 +341,7 @@ class Analyzer:
             tre_db = 10 * math.log10(float(e[self.treble_idx].sum()) + 1e-10)
             self._update_part(total_db, tre_db)
 
-        self.raw_ring = np.roll(self.raw_ring, -1, axis=1)
+        self.raw_ring[:, :-1] = self.raw_ring[:, 1:]
         self.raw_ring[:, -1] = (total_db, bass_db) if not self.silent else (-100.0, -100.0)
         if self.recorder is not None:      # song learning: keep every hop
             flags = (1 if s_on else 0) | (2 if s_kick else 0) | (4 if s_sn else 0) | (8 if s_hh else 0)
