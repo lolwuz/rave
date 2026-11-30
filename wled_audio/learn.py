@@ -791,6 +791,7 @@ class SongLearner:
         self._learn_ctx = None         # (title, analyzer, duration, started) for a late recording start
         self._last_d = None            # last offset between the player's position and the recording
         self._threads: list[threading.Thread] = []
+        self.full_status = ""          # whole-song pre-learn progress / why it didn't work
 
     # ---- library
     @staticmethod
@@ -820,8 +821,30 @@ class SongLearner:
             return None
 
     # ---- song lifecycle
+    @property
+    def learning(self) -> bool:
+        """This song is (still) to be learned: not known yet, or only partly."""
+        return self._learn_ctx is not None
+
+    def adopt(self, key: str, analyzer) -> bool:
+        """The song was learned in the background (whole-song pre-learn) while it plays:
+        switch to the learned show now and stop recording it live."""
+        if key != self.key:
+            return False
+        sg = self.load(key)
+        if sg is None:
+            return False
+        self.song, self.sync = sg, SongSync(sg)
+        self.preview, self.preview_sync, self._pv_cand = None, None, None
+        self.rec, self._learn_ctx = None, None
+        if analyzer is not None:
+            analyzer.recorder = None
+        self.status = f"learned ahead: {sg.meta.get('title', '')}"
+        return True
+
     def start_song(self, key, title, media_pos, analyzer, learn_enabled: bool, duration: float = 0.0):
         self.key = key
+        self.full_status = ""
         self.preview, self.preview_sync, self._pv_cand = None, None, None
         self._song_t0 = None                      # set on the first tick (same clock as the engine)
         self.song = self.load(key)
@@ -1073,9 +1096,13 @@ class SongLearner:
                 pv = f" · ⚡ previewed part {span}" + (" playing in sync" if live else "")
             else:
                 pv = " · 🎧 pre-listened, waiting for that part"
+        if self.full_status and self.song is None:
+            pv += f" · ⬇ {self.full_status}"
         if self.rec is not None:
             m, s = divmod(int(self.rec.seconds), 60)
             return f"🧠 learning this song · {m}:{s:02d}" + pv
+        if self.song is None and self.full_status:
+            return pv[3:]
         if self.song is not None:
             sy = self.sync
             if sy is not None and sy.locked:

@@ -45,7 +45,8 @@ DEFAULTS = dict(
     learn_songs=True,             # learn each song on first play, predict it on the next
     genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | ast (legacy)
     online_genres=True,
-    prelisten=True,               # analyse the song's 30 s preview (Deezer) when a new song starts           # look up the artist's genre online (MusicBrainz / Deezer)
+    prelisten=True,               # analyse the song's 30 s preview (Deezer) when a new song starts
+    prelearn_full=False,          # opt-in: fetch the whole song (YouTube Music, yt-dlp) and learn it right away
     use_ai=True,
     streaming=True,
     # light source: music (audio show) | screen (ambient light) | both (screen colours, music dynamics)
@@ -107,6 +108,7 @@ class Engine(threading.Thread):
         self._song_key = ""
         self._scene_upd = 0.0
         self._preview_event = None
+        self._full_event = None
         self.auto_lead = 0.0
         self.lead = 0.0
         self._pulse = 0.0
@@ -184,24 +186,52 @@ class Engine(threading.Thread):
             if pos is not None and time.time() - np_._pos_wall > 1.5:
                 pos = None                      # stale report from the previous track
             self.learner.start_song(key, title, pos, a, self.s.get("learn_songs", True), np_.duration)
-            sg = self.learner.song
-            if sg is not None and sg.groups:
-                self.director.set_song_groups(sg.groups)
-            if sg is not None and sg.genre and self.director.mode != "genre":
-                m = sg.meta
-                self.genre.tracker.preset(sg.genre, m.get("genre_scores", {}), m.get("energy", 0.0),
-                                          m.get("valence", 0.0))
-                self.director.apply_learned(sg.genre, m.get("energy", 0.0), m.get("valence", 0.0))
+            self._use_learned()
         # pre-listen: analyse the official 30 s preview of a song we have not learned yet
         if a and key and artist and self.learner.song is None and self.s.get("prelisten", True):
             from .preview import PreviewWorker
             PreviewWorker(key, artist, song_title or title, self.genre.classifier,
                           lambda k, res: setattr(self, "_preview_event", (k, res))).start()
+        # pre-learn: fetch the whole song and learn it now, instead of after the first play
+        if a and key and artist and self.learner.learning and self.s.get("prelearn_full", False):
+            from . import fullsong
+            ok, why = fullsong.available()
+            if not ok:
+                self.learner.full_status = f"whole-song pre-learn {why}"
+            elif not fullsong.recently_missed(key):
+                tr = self.genre.tracker
+                self.learner.full_status = "fetching the whole song…"
+                fullsong.FullSongWorker(
+                    key, artist, song_title or title, title, self.nowplaying.duration, self.genre.classifier,
+                    lambda: tr.online,
+                    lambda k, ok, msg: setattr(self, "_full_event", (k, ok, msg)),
+                    lambda k, s: k == self._song_key and setattr(self.learner, "full_status", s + "…")).start()
         # what the music world says this artist is (cached after the first lookup)
         if key and artist and self.s.get("online_genres", True):
             self.online.lookup(artist, song_title or title, lambda info, k=key: self._on_online(k, info))
         if self._online_event:            # cached answers arrive synchronously
             self._apply_online()
+
+    def _use_learned(self):
+        """The current song is learned: its colour groups and genre from second 0."""
+        sg = self.learner.song
+        if sg is not None and sg.groups:
+            self.director.set_song_groups(sg.groups)
+        if sg is not None and sg.genre and self.director.mode != "genre":
+            m = sg.meta
+            self.genre.tracker.preset(sg.genre, m.get("genre_scores", {}), m.get("energy", 0.0),
+                                      m.get("valence", 0.0))
+            self.director.apply_learned(sg.genre, m.get("energy", 0.0), m.get("valence", 0.0))
+
+    def _apply_full(self):
+        """The whole song was pre-learned in the background: switch to the learned show."""
+        key, ok, msg = self._full_event
+        self._full_event = None
+        if key != self._song_key:
+            return
+        self.learner.full_status = "" if ok else msg
+        if ok and self.learner.adopt(key, self.analyzer):
+            self._use_learned()
 
     def _apply_preview(self):
         key, res = self._preview_event
@@ -297,6 +327,8 @@ class Engine(threading.Thread):
             self._apply_online()
         if self._preview_event:
             self._apply_preview()
+        if self._full_event:
+            self._apply_full()
         # concert scene from the detailed style (Discogs styles + online tags)
         tr = self.genre.tracker
         if tr.result.updated != self._scene_upd:

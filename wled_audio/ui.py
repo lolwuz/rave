@@ -888,6 +888,14 @@ class MainWindow(FluentWindow):
                                    "New songs: RAVE analyses the official 30 s preview (Deezer) right away for "
                                    "style, tempo and colours, and plays that part in sync when it comes up",
                                    self.pre_sw))
+        self.full_sw = SwitchButton(pg.view)
+        self.full_sw.setChecked(bool(self.settings.get("prelearn_full", False)))
+        self.full_sw.checkedChanged.connect(lambda c: self._set_value("prelearn_full", bool(c)))
+        g.addSettingCard(card_with("DOWNLOAD", "Pre-learn whole songs (YouTube)",
+                                   "New songs: RAVE fetches the album version from YouTube Music, learns all of it "
+                                   "in ~20 s and deletes the audio, so the first play is already in sync. "
+                                   "Checked against the official preview. Uses yt-dlp; downloading is against "
+                                   "YouTube's terms, so it's off by default", self.full_sw))
         g.addSettingCard(card_with("GLOBE", "Look up genres online",
                                    "Asks MusicBrainz (and Deezer as backup) what the artist plays. Only artist and "
                                    "title are sent, once per artist, then cached", self.online_sw))
