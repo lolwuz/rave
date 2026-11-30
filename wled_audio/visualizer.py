@@ -3,7 +3,8 @@
 Every colour comes from what the strip shows (the current LED frame, a few seconds of
 LED history) and the show's palette; the audio features only drive motion and punch.
 
-* VisState    – filled by the UI tick (main thread) from the engine; shared by all windows.
+* VisState    – the engine's frames, taken in order at each displayed frame, plus the palette
+                and brightness from the UI tick (main thread); shared by all windows.
 * VisWindow   – a native QWindow with its own D3D11 swapchain. HDR displays get an scRGB
                 (FP16) swapchain so lamps and flashes shine above SDR white; SDR displays get
                 tone-mapped, dithered 8-bit. It renders at the display's refresh rate (vsync)
@@ -20,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+from collections import deque
 from ctypes import wintypes
 
 import numpy as np
@@ -139,7 +141,8 @@ def screen_key(screen) -> str:
 
 # =============================================================================== shared state
 class VisState:
-    """What the visualizer shows, filled from the engine by the UI tick."""
+    """What the visualizer shows: the engine's frames (pulled at the display's refresh)
+    plus the palette and brightness (set by the UI tick)."""
     W = 256                   # texels per LED row (longer strips are resampled)
     H = 256                   # rows of LED history: 60 per second, about 4 seconds
     RATE = 60.0
@@ -166,6 +169,8 @@ class VisState:
         self.hit = 0.0
         self.intensity = 0.5
         self.fed = 0.0
+        self.brightness = 1.0
+        self.source = deque()                 # the engine's frame queue (Engine.vis_frames)
 
     @staticmethod
     def _fit(frame: np.ndarray, w: int) -> np.ndarray:
@@ -175,9 +180,28 @@ class VisState:
         x = np.linspace(0, n - 1, w)
         return np.stack([np.interp(x, np.arange(n), frame[:, c]) for c in range(3)], axis=1)
 
-    def feed(self, frame, top, f, lut, hit: float, brightness: float):
-        now = time.perf_counter()
-        gain = 1.0 / max(0.08, float(brightness))         # show the show, not the brightness slider
+    def set_style(self, lut, brightness: float):
+        """Palette and brightness slider (UI tick)."""
+        if lut is not None and len(lut) == 256:
+            self.data[2, :, :3] = np.clip(np.asarray(lut) * 255.0, 0, 255).astype(np.uint8)
+            self.version += 1
+        self.brightness = float(brightness)
+
+    def pull(self):
+        """Take the engine's new frames, in order (called once per displayed frame).
+        Every engine frame becomes exactly one history row and keeps its own kick / beat /
+        drop flags, so nothing is shown twice or dropped the way sampling the newest frame
+        on a separate UI timer (62.5 Hz against the engine's 60 Hz) did."""
+        q = self.source
+        while q:
+            try:
+                item = q.popleft()
+            except IndexError:
+                break
+            self.push(*item)
+
+    def push(self, t: float, frame, top, f, hit: float):
+        gain = 1.0 / max(0.08, self.brightness)          # show the show, not the brightness slider
         fr = np.clip(self._fit(frame.astype(np.float32), self.W) * gain, 0, 255).astype(np.uint8)
         n = len(fr)
         self.n = max(1, n)
@@ -189,29 +213,23 @@ class VisState:
         else:
             self.data[1, :n, :3] = fr
             self.has_top = False
-        if lut is not None and len(lut) == 256:
-            self.data[2, :, :3] = np.clip(np.asarray(lut) * 255.0, 0, 255).astype(np.uint8)
-        # history at a steady 60 rows per second, whatever the UI tick does
-        if self._hist_t is None or now - self._hist_t > 0.5:
-            self._hist_t = now - 1.0 / self.RATE
-        due = int((now - self._hist_t) * self.RATE)
-        for _ in range(min(due, 8)):
-            self.hist[self.rows % self.H, :, :3] = self.data[0, :, :3]
-            self.rows += 1
-        self._hist_t += due / self.RATE
+        # one history row per engine frame (the engine runs at RATE frames per second)
+        self.hist[self.rows % self.H, :, :3] = self.data[0, :, :3]
+        self.rows += 1
+        self._hist_t = t
         self.version += 1
         # events become timestamps, so envelopes stay smooth at any frame rate
         if f.kick:
-            self.kick_t = now
+            self.kick_t = t
         if f.onset:
-            self.onset_t = now
+            self.onset_t = t
         if f.drop:
-            self.drop_t = now
+            self.drop_t = t
         if self._beat_count is not None and f.beat_count != self._beat_count:
-            self.beat_t = now
+            self.beat_t = t
         self._beat_count = f.beat_count
         self.bpm = float(f.bpm) if f.bpm > 0 else 120.0
-        self.phase, self.phase_t = float(f.beat_phase), now
+        self.phase, self.phase_t = float(f.beat_phase), t
         self.audio[:] = (f.bass, f.mid, f.treble, f.volume)
         b = np.asarray(f.bands, np.float32)
         self.bands[:min(24, len(b))] = b[:24]
@@ -220,7 +238,7 @@ class VisState:
         lin = (fr[:, :3].astype(np.float32) / 255.0) ** 2.2
         self.avg[:3] = lin.mean(axis=0)
         self.avg[3] = float(lin.max()) if n else 0.0
-        self.fed = now
+        self.fed = t
 
     def head(self, now: float) -> float:
         """Newest history row as a float that moves smoothly between rows (one row behind)."""
@@ -517,6 +535,7 @@ class VisWindow(QWindow):
         self._last = now
         cb = sc.currentFrameCommandBuffer()
         u = r.nextResourceUpdateBatch()
+        self.state.pull()
         self._upload(u)
         ls = self._light_size
         u.updateDynamicBuffer(self.ubuf, 0, self.state.uniforms(
@@ -798,8 +817,12 @@ class VisualizerPage(QWidget):
     def wants_data(self) -> bool:
         return bool(self.fs) or (self.isVisible() and self.win.isExposed())
 
-    def feed(self, frame, top, f, lut, hit, brightness):
-        self.state.feed(frame, top, f, lut, hit, brightness)
+    def attach(self, frames):
+        """The engine's frame queue (Engine.vis_frames)."""
+        self.state.source = frames
+
+    def set_style(self, lut, brightness):
+        self.state.set_style(lut, brightness)
 
     def _failed(self, msg: str):
         self.fb_text.setText(msg + ".\nThe LED strip and the rest of RAVE keep working.")

@@ -116,6 +116,9 @@ class Engine(threading.Thread):
         self.lock = threading.Lock()
         self.frame = np.zeros((self.n, 3), np.uint8)
         self.frame_top = None
+        # every rendered frame (t, frame, top, features, hit) for the visualizer, which takes them
+        # in order at the display's refresh instead of sampling the latest one on a UI timer
+        self.vis_frames: deque = deque(maxlen=32)
         self.features = Features()
         self.fps = 0.0
         self.status = "starting"
@@ -192,20 +195,16 @@ class Engine(threading.Thread):
             from .preview import PreviewWorker
             PreviewWorker(key, artist, song_title or title, self.genre.classifier,
                           lambda k, res: setattr(self, "_preview_event", (k, res))).start()
-        # pre-learn: fetch the whole song and learn it now, instead of after the first play
+        # pre-learn: fetch the whole song and learn it now, instead of after the first play.
+        # Everything (even the checks: yt-dlp is slow to import) happens off the engine thread.
         if a and key and artist and self.learner.learning and self.s.get("prelearn_full", False):
             from . import fullsong
-            ok, why = fullsong.available()
-            if not ok:
-                self.learner.full_status = f"whole-song pre-learn {why}"
-            elif not fullsong.recently_missed(key):
-                tr = self.genre.tracker
-                self.learner.full_status = "fetching the whole song…"
-                fullsong.FullSongWorker(
-                    key, artist, song_title or title, title, self.nowplaying.duration, self.genre.classifier,
-                    lambda: tr.online,
-                    lambda k, ok, msg: setattr(self, "_full_event", (k, ok, msg)),
-                    lambda k, s: k == self._song_key and setattr(self.learner, "full_status", s + "…")).start()
+            tr = self.genre.tracker
+            fullsong.FullSongWorker(
+                key, artist, song_title or title, title, self.nowplaying.duration, self.genre.classifier,
+                lambda: tr.online,
+                lambda k, ok, msg: setattr(self, "_full_event", (k, ok, msg)),
+                lambda k, s: k == self._song_key and setattr(self.learner, "full_status", s + "…")).start()
         # what the music world says this artist is (cached after the first lookup)
         if key and artist and self.s.get("online_genres", True):
             self.online.lookup(artist, song_title or title, lambda info, k=key: self._on_online(k, info))
@@ -439,6 +438,7 @@ class Engine(threading.Thread):
             self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma
             self.frame_top = (top * 255).astype(np.uint8) if self.director.has_top else None
             self.features = f
+        self.vis_frames.append((now, self.frame, self.frame_top, f, self.director.hit))
 
     def _quantize(self, x: np.ndarray, key: int) -> np.ndarray:
         """Perceptual 0..1 -> 8-bit LED values (gamma 2.2) with temporal dithering: dim
@@ -467,6 +467,8 @@ class Engine(threading.Thread):
         self.nowplaying.running = False
         self.screen.stop()
         self.pclights.stop()
+        from . import fullsong
+        fullsong.stop_all()
         a = self.analyzer
         if a is not None and self.learner.rec is not None:   # keep what was learned so far
             rec = self.learner.rec

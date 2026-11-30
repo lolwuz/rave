@@ -453,6 +453,7 @@ class MainWindow(FluentWindow):
         # Devices page still adds strips by hand
         # if not self.settings.get("strips_checked"):
         #     self._find_wleds(auto=True)
+        self.vis_page.attach(self.engine.vis_frames)
         self.engine.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -1297,8 +1298,8 @@ class MainWindow(FluentWindow):
                                    f.beat, f.kick)
             if self._tick_n % 6 == 0:           # song map at ~10 Hz (only the playhead repaints)
                 self._refresh_map(f)
-        if self.vis_page.wants_data():          # GPU visualizer (page visible or fullscreen)
-            self.vis_page.feed(frame, ftop, f, pal.lut, d.hit, self.settings.get("brightness", 1.0))
+        if self.vis_page.wants_data():          # GPU visualizer: frames come from the engine itself
+            self.vis_page.set_style(pal.lut, self.settings.get("brightness", 1.0))
         if self.stackedWidget.currentWidget() is self.screen_page and self._tick_n % 2 == 0:
             st = self.settings
             self.band_prev.set_data(e.screen.amb.band_img, frame / 255.0, st.get("screen_hstart", 0.0),

@@ -19,13 +19,22 @@ Needs `yt-dlp[default]`, a JavaScript runtime for YouTube (Deno, `pip install de
 or Node.js) and `av` (PyAV) to decode. Opt-in: downloading from YouTube is against
 YouTube's terms, so it is off by default (Settings > Pre-learn whole songs).
 Only artist and title are sent.
+
+The whole job (search, download, decode, analysis, the AI style checks) runs in a separate,
+low-priority Python process. In the app's own process it would share the GIL with the light
+show: yt-dlp's parsing and the seconds of pure-Python analysis made the engine and the
+visualizer miss frames, and loading the ONNX models there froze every thread for most of a
+second. The app only keeps a thread that waits for the worker's messages.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -49,30 +58,45 @@ _VERSION_WORDS = ("live", "remix", "cover", "karaoke", "instrumental", "acoustic
                   "nightcore", "8d", "reverb", "edit", "version", "demo", "mashup", "piano", "reaction")
 
 
+_avail: tuple[float, tuple[bool, str]] | None = None
+
+
 def available() -> tuple[bool, str]:
-    """(usable, reason) - yt-dlp, a decoder and a JS runtime for YouTube."""
-    try:
-        import yt_dlp  # noqa: F401
-    except Exception:
-        return False, "needs yt-dlp (pip install \"yt-dlp[default]\")"
-    try:
-        import av  # noqa: F401
-    except Exception:
-        return False, "needs PyAV (pip install av)"
-    if not (_deno() or shutil.which("node")):
-        return False, "needs Deno (pip install deno) or Node.js for YouTube"
-    return True, ""
+    """(usable, reason) - yt-dlp, a decoder and a JS runtime for YouTube.
+    Cheap: finds the packages without importing them (yt-dlp alone takes ~0.6 s to import),
+    and remembers the answer (a missing piece is looked for again after a minute)."""
+    global _avail
+    now = time.monotonic()
+    if _avail is not None and (_avail[1][0] or now - _avail[0] < 60):
+        return _avail[1]
+    if importlib.util.find_spec("yt_dlp") is None:
+        res = False, "needs yt-dlp (pip install \"yt-dlp[default]\")"
+    elif importlib.util.find_spec("av") is None:
+        res = False, "needs PyAV (pip install av)"
+    elif not (_deno() or shutil.which("node")):
+        res = False, "needs Deno (pip install deno) or Node.js for YouTube"
+    else:
+        res = True, ""
+    _avail = (now, res)
+    return res
+
+
+_deno_path: list = []
 
 
 def _deno() -> str | None:
+    if _deno_path:
+        return _deno_path[0]
     p = shutil.which("deno")
+    if not p:
+        try:                                        # the `deno` pip package ships the binary
+            import deno
+            p = deno.find_deno_bin()
+        except Exception:
+            p = None
     if p:
-        return p
-    try:                                            # the `deno` pip package ships the binary
-        import deno
-        return deno.find_deno_bin()
-    except Exception:
-        return None
+        _deno_path.append(p)
+    return p
 
 
 def _ydl_opts(**kw) -> dict:
@@ -213,7 +237,7 @@ def fetch_full(artist: str, title: str, duration: float, official: bool | None =
 
 
 # ----------------------------------------------------------------------------- analysis
-def _run_analyzer(audio48: np.ndarray, key: str, title: str, duration: float, slow: bool = False):
+def _run_analyzer(audio48: np.ndarray, key: str, title: str, duration: float):
     """Feed the audio through the live analyzer offline: a Recorder exactly like a heard song."""
     from .analysis import Analyzer
     from .learn import Recorder
@@ -221,10 +245,8 @@ def _run_analyzer(audio48: np.ndarray, key: str, title: str, duration: float, sl
     rec = Recorder(key, title, 0.0, duration)
     an.recorder = rec
     step = (SR // HOP_RATE) * 10
-    for k, i in enumerate(range(0, len(audio48) - step, step)):
+    for i in range(0, len(audio48) - step, step):
         an.feed(audio48[i:i + step])
-        if slow and k % 25 == 24:
-            time.sleep(0.002)                         # let the light show's thread breathe
     return an, rec
 
 
@@ -262,11 +284,11 @@ def _genre_checks(audio48: np.ndarray, classifier) -> list:
 
 
 def learn_full(key: str, title: str, audio48: np.ndarray, duration: float, classifier=None,
-               online: dict | None = None, preview48: np.ndarray | None = None, slow: bool = True):
+               online: dict | None = None, preview48: np.ndarray | None = None):
     """Analyse the full recording like a heard song. Returns (result, reason): result is the
     analyze() dict (ready for save_song) or None when the recording is not the right one."""
     from .learn import analyze
-    an, rec = _run_analyzer(audio48, key, title, duration or len(audio48) / SR, slow)
+    an, rec = _run_analyzer(audio48, key, title, duration or len(audio48) / SR)
     if preview48 is not None and len(preview48) > SR * 12:
         r, at = preview_match(_env(rec), preview48)
         if r < MATCH_R:
@@ -297,57 +319,186 @@ def _remember_miss(key: str, why: str):
         json.dump(m, open(MISS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
 
 
-# ----------------------------------------------------------------------------- worker
+# ----------------------------------------------------------------------------- the job
+def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn):
+    """Find, download, check and learn the full song; save it like a heard song.
+    Returns (ok, message). Runs in the worker process (see FullSongWorker)."""
+    from .learn import save_song, song_file
+    from .preview import fetch_preview
+    status("fetching the whole song")
+    preview, pinfo = None, {}
+    try:
+        got = fetch_preview(artist, title)
+        if got:
+            preview, pinfo = got
+    except Exception:
+        pass
+    dur = float(duration or 0) or float((pinfo or {}).get("duration") or 0)
+    audio, info = fetch_full(artist, title, dur, official=preview is None)
+    if audio is None:
+        _remember_miss(key, info)
+        return False, f"no full song: {info}"
+    status("learning the whole song")
+    res, why = learn_full(key, display, audio, dur, classifier_fn(), online_fn(), preview)
+    if res is None:
+        _remember_miss(key, why)
+        return False, f"no full song: {why}"
+    res["meta"]["yt"] = info.get("video_id")
+    if os.path.exists(song_file(key)):              # learned live meanwhile? keep the longer one
+        from .learn import LearnedSong
+        try:
+            old = LearnedSong(song_file(key))
+            if old.pos0 <= 1.0 and old.meta["seconds"] >= res["meta"]["seconds"] - 2:
+                return True, f"already learned: {display}"
+        except Exception:
+            pass
+    save_song(res)
+    return True, f"learned ahead: {display}"
+
+
+# ----------------------------------------------------------------------------- worker process
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CHILD = "import sys; sys.path.insert(0, sys.argv[1]); from wled_audio.fullsong import _child; _child()"
+_procs: set = set()
+
+
+def _child():
+    """Worker process: one job from stdin (JSON lines), messages back on stdout.
+    The parent closing stdin (RAVE quit or crashed) ends the process."""
+    import queue
+    # Move the message pipes off the standard handles (private, non-inheritable copies) and
+    # point stdin/stdout at NUL: stray prints can't corrupt the messages, and the processes
+    # yt-dlp starts (Deno) don't inherit a pipe that a thread here is blocked reading - on
+    # Windows that makes their start hang.
+    inp = os.fdopen(os.dup(0), "r", encoding="utf-8")
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        k32 = ctypes.windll.kernel32
+        k32.SetStdHandle(-10, msvcrt.get_osfhandle(0))
+        k32.SetStdHandle(-11, msvcrt.get_osfhandle(1))
+    sys.stdin, sys.stdout = open(os.devnull), open(os.devnull, "w")
+    lock = threading.Lock()
+
+    def send(**m):
+        with lock:
+            out.write(json.dumps(m) + "\n")
+            out.flush()
+
+    replies: queue.Queue = queue.Queue()
+    job = json.loads(inp.readline())
+
+    def read():
+        for line in inp:
+            replies.put(json.loads(line))
+        os._exit(0)                                        # parent gone: stop right away
+    threading.Thread(target=read, daemon=True).start()
+
+    def online():
+        send(op="online")
+        try:
+            return replies.get(timeout=10).get("online")
+        except Exception:
+            return None
+
+    def classifier():
+        kind = job.get("genre_model")
+        if not kind:
+            return None
+        from .genre import GenreClassifier
+        c = GenreClassifier(kind)
+        return c if c.load(kind) else None
+
+    try:
+        ok, msg = prelearn(job["key"], job["artist"], job["title"], job["display"], job["duration"],
+                           lambda s: send(op="status", text=s), online, classifier)
+    except Exception as e:
+        ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
+    send(op="done", ok=ok, msg=msg)
+    out.close()
+    os._exit(0)                                            # don't wait for library threads
+
+
+def stop_all():
+    """End running workers (RAVE quits)."""
+    for p in list(_procs):
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
 class FullSongWorker(threading.Thread):
-    """Find, download, check and learn the full song in the background.
-    done_cb(key, ok, message) is called from this thread when it's finished."""
+    """Runs the pre-learn of one song in a worker process and relays its messages.
+    done_cb(key, ok, message) is called from this thread when it's finished; status_cb(key, text)
+    while it works. classifier: the app's GenreClassifier, only its model choice is used."""
 
     def __init__(self, key, artist, title, display_title, duration, classifier, online_fn, done_cb,
                  status_cb=None):
         super().__init__(daemon=True)
         self.key, self.artist, self.title, self.display = key, artist, title, display_title
         self.duration = float(duration or 0)
-        self.classifier, self.online_fn = classifier, online_fn
+        self.genre_model = getattr(classifier, "kind", None) if getattr(classifier, "available", False) else None
+        self.online_fn = online_fn
         self.done_cb, self.status_cb = done_cb, status_cb or (lambda k, s: None)
 
     def run(self):
+        ok, why = available()
+        if not ok:
+            self.done_cb(self.key, False, f"whole-song pre-learn {why}")
+            return
+        if recently_missed(self.key):
+            self.done_cb(self.key, False, "")
+            return
+        self.status_cb(self.key, "fetching the whole song")
         with _one:
             try:
-                ok, msg = self._work()
+                ok, msg = self._run_process()
             except Exception as e:
                 ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
         self.done_cb(self.key, ok, msg)
 
-    def _work(self):
-        from .learn import save_song, song_file
-        from .preview import fetch_preview
-        self.status_cb(self.key, "fetching the whole song")
-        preview, pinfo = None, {}
+    def _run_process(self):
+        flags = 0
+        if sys.platform == "win32":                  # no console window; leave the CPU to the show
+            flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        err = tempfile.TemporaryFile()
+        p = subprocess.Popen([sys.executable, "-c", _CHILD, _ROOT], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=err, creationflags=flags,
+                             cwd=_ROOT, text=True, encoding="utf-8")
+        _procs.add(p)
         try:
-            got = fetch_preview(self.artist, self.title)
-            if got:
-                preview, pinfo = got
-        except Exception:
-            pass
-        dur = self.duration or float((pinfo or {}).get("duration") or 0)
-        audio, info = fetch_full(self.artist, self.title, dur, official=preview is None)
-        if audio is None:
-            _remember_miss(self.key, info)
-            return False, f"no full song: {info}"
-        self.status_cb(self.key, "learning the whole song")
-        res, why = learn_full(self.key, self.display, audio, dur, self.classifier,
-                              self.online_fn() if self.online_fn else None, preview)
-        if res is None:
-            _remember_miss(self.key, why)
-            return False, f"no full song: {why}"
-        res["meta"]["yt"] = info.get("video_id")
-        if os.path.exists(song_file(self.key)):      # learned live meanwhile? keep the longer one
-            from .learn import LearnedSong
+            job = dict(key=self.key, artist=self.artist, title=self.title, display=self.display,
+                       duration=self.duration, genre_model=self.genre_model)
+            p.stdin.write(json.dumps(job) + "\n")
+            p.stdin.flush()
+            for line in p.stdout:
+                m = json.loads(line)
+                op = m.get("op")
+                if op == "status":
+                    self.status_cb(self.key, m["text"])
+                elif op == "online":
+                    online = None
+                    try:
+                        online = self.online_fn() if self.online_fn else None
+                    except Exception:
+                        pass
+                    p.stdin.write(json.dumps(dict(online=online)) + "\n")
+                    p.stdin.flush()
+                elif op == "done":
+                    return bool(m["ok"]), m["msg"]
+            p.wait(5)
+            err.seek(0)
+            tail = err.read().decode("utf-8", "replace").strip().splitlines()[-1:] or [f"exit code {p.returncode}"]
+            return False, f"pre-learn failed: {tail[0][:100]}"
+        finally:
+            _procs.discard(p)
             try:
-                old = LearnedSong(song_file(self.key))
-                if old.pos0 <= 1.0 and old.meta["seconds"] >= res["meta"]["seconds"] - 2:
-                    return True, f"already learned: {self.display}"
+                p.stdin.close()                       # the worker ends itself on EOF
+                p.wait(5)
             except Exception:
-                pass
-        save_song(res)
-        return True, f"learned ahead: {self.display}"
+                p.kill()
+            err.close()

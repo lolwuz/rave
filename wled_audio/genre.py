@@ -622,6 +622,14 @@ class GenreWorker(threading.Thread):
 
     def run(self):
         self.classifier.load()
+        # Load the beat model now too, at startup. Building an ONNX session holds the GIL the
+        # whole time (~0.9 s with DirectML), freezing every thread including the visualizer;
+        # loaded lazily, that happened at the first song analysis, in the middle of the show.
+        try:
+            from .beats import TRACKER
+            TRACKER.available
+        except Exception:
+            pass
         while self.running:
             if self._want and self._want != self.classifier.kind and self.classifier.present(self._want):
                 self.classifier.load(self._want)
