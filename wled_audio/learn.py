@@ -1133,29 +1133,35 @@ class SongLearner:
         return f
 
     def describe(self, now: float) -> str:
-        pv = ""
+        return self.pill_status(now)[0]
+
+    def pill_status(self, now: float) -> tuple[str, str]:
+        """(short text, state) for the UI's status pill. state: sync, seeking,
+        learning, analysing, preview or info ("" text = nothing to show)."""
+        pv, pv_state = "", "info"
         if self.song is None and self.preview is not None:
             if self.preview.placed:
                 t = self.preview_sync.time(now) if self.preview_sync else None
                 live = t is not None and self.preview.covers(t)
                 a, b = self.preview.pos0, self.preview.end
                 span = f"{int(a // 60)}:{int(a % 60):02d}–{int(b // 60)}:{int(b % 60):02d}"
-                pv = f" · ⚡ previewed part {span}" + (" playing in sync" if live else "")
+                pv = f"Previewed {span}" + (" · in sync" if live else "")
+                pv_state = "sync" if live else "preview"
             else:
-                pv = " · 🎧 pre-listened, waiting for that part"
+                pv, pv_state = "Pre-listened · waiting for that part", "preview"
         if self.full_status and self.song is None:
-            pv += f" · ⬇ {self.full_status}"
+            pv = " · ".join(x for x in (pv, self.full_status) if x)
         if self.rec is not None:
             m, s = divmod(int(self.rec.seconds), 60)
-            return f"🧠 learning this song · {m}:{s:02d}" + pv
+            return f"Learning {m}:{s:02d}" + (f" · {pv}" if pv else ""), "learning"
         if self.song is None and self.full_status:
-            return pv[3:]
+            return pv, pv_state
         if self.song is not None:
             sy = self.sync
             if sy is not None and sy.locked:
                 err = f" · ±{abs(sy.err_ms):.0f} ms" if sy.err_ms is not None else ""
-                return f"⚡ learned · in sync{err}"
-            return "⚡ learned · finding the position…"
+                return f"Learned · in sync{err}", "sync"
+            return "Learned · finding position…", "seeking"
         if self.analyzing:
-            return "🧠 analysing the last song…"
-        return ""
+            return "Analysing the last song…", "analysing"
+        return "", "info"

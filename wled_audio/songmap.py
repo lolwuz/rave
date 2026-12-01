@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainte
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 from qfluentwidgets import isDarkTheme, themeColor
 
+from .fonts import num_font
 from .palettes import resolve
 from .theme import ROLE_NAMES
 
@@ -49,6 +50,7 @@ class SongMap(QWidget):
         self._key = None
         self._luts: dict = {}
         self._font = QFont("Segoe UI Variable Small", 8)
+        self._font_num = num_font(7.5)          # time axis: fixed-width digits
         self._font_b = QFont("Segoe UI Variable Small", 8)
         self._font_b.setWeight(QFont.DemiBold)
         self._font_t = QFont("Segoe UI Variable Text", 10)
@@ -173,10 +175,10 @@ class SongMap(QWidget):
         dark = isDarkTheme()
         p.setPen(Qt.NoPen)
 
-        # lane backgrounds
-        p.setBrush(self._ink(9 if dark else 12))
-        p.drawRoundedRect(QRectF(0, Y_SEC, w, H_SEC), 5, 5)
-        p.drawRoundedRect(QRectF(0, Y_MOV, w, H_MOV), 6, 6)
+        # lane backgrounds: faint glass lanes
+        p.setBrush(self._ink(6 if dark else 10))
+        p.drawRoundedRect(QRectF(0, Y_SEC, w, H_SEC), H_SEC / 2, H_SEC / 2)
+        p.drawRoundedRect(QRectF(0, Y_MOV, w, H_MOV), 9, 9)
 
         # bar grid: every bar when there is room, else every 4th / 8th / 16th
         db = np.asarray(s.downbeats, np.float64)
@@ -187,7 +189,7 @@ class SongMap(QWidget):
                 step *= 2
             for i, t in enumerate(db[::step]):
                 strong = step == 1 and (i % 4 == 0)
-                p.setBrush(self._ink((22 if strong else 12) if dark else (26 if strong else 14)))
+                p.setBrush(self._ink((16 if strong else 8) if dark else (20 if strong else 10)))
                 xx = x(t)
                 p.drawRect(QRectF(xx - 0.5, Y_SEC, 1, Y_ACC + H_ACC - Y_SEC))
 
@@ -198,25 +200,30 @@ class SongMap(QWidget):
             r = QRectF(x(t0) + 1, Y_SEC, max(1.0, x(t1) - x(t0) - 2), H_SEC)
             c = QColor(ROLE_COLORS.get(role, "#8f9bb3"))
             fill = QColor(c)
-            fill.setAlpha(70 if dark else 55)
-            p.setPen(Qt.NoPen)
+            fill.setAlpha(46 if dark else 40)
+            edge = QColor(c)
+            edge.setAlpha(120 if dark else 110)
+            rad = min(r.height(), r.width()) / 2
+            p.setPen(QPen(edge, 1))
             p.setBrush(fill)
-            p.drawRoundedRect(r, 5, 5)
-            p.setBrush(c)
-            p.drawRoundedRect(QRectF(r.x(), r.y() + 5, 3, r.height() - 10), 1.5, 1.5)
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), rad, rad)
+            p.setPen(Qt.NoPen)
+            if r.width() > 14:                                   # small role-coloured dot
+                p.setBrush(c)
+                p.drawEllipse(QPointF(r.x() + 9, r.center().y()), 2.5, 2.5)
             name = ROLE_NAMES.get(role, role.title())
-            room = r.width() - 12
+            room = r.width() - 20
             if fm.horizontalAdvance(name) > room:
                 name = SHORT_ROLE.get(role, name)
             if fm.horizontalAdvance(name) > room:
                 name = name[0] if room >= fm.horizontalAdvance(name[0]) else ""
             if name:
                 p.setPen(self._ink(225) if dark else QColor(20, 20, 20, 215))
-                p.drawText(r.adjusted(8, 0, -3, 0), Qt.AlignVCenter | Qt.AlignLeft, name)
+                p.drawText(r.adjusted(16, 0, -3, 0), Qt.AlignVCenter | Qt.AlignLeft, name)
 
         # movement colour bands (gradient of the movement's palette)
         band = QPainterPath()
-        band.addRoundedRect(QRectF(0, Y_MOV, w, H_MOV), 6, 6)
+        band.addRoundedRect(QRectF(0, Y_MOV, w, H_MOV), 9, 9)
         p.save()
         p.setClipPath(band)
         p.setPen(Qt.NoPen)
@@ -235,12 +242,19 @@ class SongMap(QWidget):
             p.drawRect(r)
         # soft gloss on top, slight shade at the bottom: reads as light, not as a chart
         gl = QLinearGradient(0, Y_MOV, 0, Y_MOV + H_MOV)
-        gl.setColorAt(0, QColor(255, 255, 255, 46))
-        gl.setColorAt(0.45, QColor(255, 255, 255, 0))
-        gl.setColorAt(1, QColor(0, 0, 0, 40))
+        gl.setColorAt(0, QColor(255, 255, 255, 34))
+        gl.setColorAt(0.4, QColor(255, 255, 255, 0))
+        gl.setColorAt(1, QColor(0, 0, 0, 26))
         p.setBrush(gl)
         p.drawRect(QRectF(0, Y_MOV, w, H_MOV))
         p.restore()
+        rim = QLinearGradient(0, Y_MOV, 0, Y_MOV + H_MOV)      # glass rim, brighter at the top
+        rim.setColorAt(0, QColor(255, 255, 255, 90))
+        rim.setColorAt(1, QColor(255, 255, 255, 20))
+        p.setPen(QPen(rim, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(0.5, Y_MOV + 0.5, w - 1, H_MOV - 1), 8.5, 8.5)
+        p.setPen(Qt.NoPen)
 
         # sudden changes: bright edge at the start of the movement
         for k, (t0, t1, g, sharp) in enumerate(s.movements):
@@ -282,10 +296,10 @@ class SongMap(QWidget):
         # time axis
         a, b = self._span()
         dur = b - a
-        fm = QFontMetricsF(self._font)
+        fm = QFontMetricsF(self._font_num)
         lw = fm.horizontalAdvance("00:00") + 26
         step = next((st for st in (5, 10, 15, 30, 60, 120, 300, 600) if st / dur * w >= lw), 1200)
-        p.setFont(self._font)
+        p.setFont(self._font_num)
         t = (int(a // step) + 1) * step if a > 0.5 else step
         p.setPen(self._ink(130))
         p.drawText(QRectF(0, Y_AXIS, 60, H_AXIS), Qt.AlignLeft | Qt.AlignVCenter, fmt_time(a))
@@ -333,7 +347,7 @@ class SongMap(QWidget):
             lines.append(f"Movement {mv[0]}  ·  {col}")
         px = (self._span()[1] - self._span()[0]) / max(1, self.width())     # seconds per pixel
         if len(s.drops) and np.min(np.abs(np.asarray(s.drops, np.float64) - t)) < 6 * px:
-            lines.append("⚡ Drop")
+            lines.append("Drop")
         QToolTip.showText(e.globalPosition().toPoint(), "\n".join(lines), self)
 
     def leaveEvent(self, e):

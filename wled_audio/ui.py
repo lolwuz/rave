@@ -7,8 +7,9 @@ import sys
 import time
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap)
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+                           QRadialGradient)
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget
 from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, ExpandLayout, FluentIcon, FluentWindow, InfoBar,
@@ -22,14 +23,18 @@ from .audio import AudioCapture
 from .effects import EFFECTS
 from .engine import Engine, load_settings, save_settings
 from .genre import GENRE_NAMES, GENRES, MODEL_SIZE_MB
+from .fonts import heading, load_fonts, numbers
+from .icons import StatusPill, app_icon, icon_pixmap
 from .palettes import PALETTES
 from .songmap import SongMap, fmt_time
 from .theme import ROLE_NAMES
 from .visualizer import VisualizerPage
 
 SECTION_TXT = {"quiet": "Silence", "normal": "Groove", "breakdown": "Breakdown", "build": "Build-up", "drop": "Drop"}
-GENRE_EMOJI = {"edm": "🎛️", "hiphop": "🎤", "pop": "✨", "rock": "🎸", "metal": "🤘", "chill": "🌊",
-               "classical": "🎻", "jazz": "🎷", "acoustic": "🪕", "latin": "🌴", "none": "💤"}
+# small coloured status dots for rich-text labels (online / offline / connecting)
+DOT_ON = '<span style="color:#3fb950">&#9679;</span>&nbsp; '
+DOT_OFF = '<span style="color:#f85149">&#9679;</span>&nbsp; '
+DOT_WAIT = '<span style="color:#8b8b8b">&#9679;</span>&nbsp; '
 SILENCE_OPTS = {"Hand back to WLED": "handback", "Dim idle glow": "idle", "Fade to black": "off"}
 MODE_HINTS = {"auto": "Recognises the song and runs its own show: colours, effects and cues per song part.",
               "genre": "You pick the style; the show still follows each song.",
@@ -56,24 +61,6 @@ def set_text(label, text: str):
         label.setText(text)
 
 
-def app_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    g = QLinearGradient(0, 0, 64, 64)
-    g.setColorAt(0, QColor("#4f8cff"))
-    g.setColorAt(1, QColor("#c84bff"))
-    p.setBrush(g)
-    p.setPen(Qt.NoPen)
-    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    for i, c in enumerate(("#ffffff", "#ffe066", "#7cf5ff")):
-        p.setBrush(QColor(c))
-        p.drawEllipse(QPointF(18 + i * 14, 32 + (i % 2) * -8 + 4), 5, 5)
-    p.end()
-    return QIcon(pm)
-
-
 # =============================================================================== painted views
 class LedStrip(QWidget):
     """The strip is rendered as one RGBA image with numpy (LED cores plus a soft
@@ -88,9 +75,18 @@ class LedStrip(QWidget):
         cw, ch = self.CW, self.CH
         y, x = np.mgrid[0:ch, 0:3 * cw].astype(np.float32)
         d = np.hypot(x - 1.5 * cw + 0.5, y - ch / 2 + 0.5)
-        rc = cw * 0.34
+        rc = cw * 0.3
         self.core = np.clip(rc + 0.8 - d, 0, 1)                  # anti-aliased disc
-        self.glow = np.exp(-0.5 * (d / (cw * 0.62)) ** 2) * 0.55
+        self.hot = np.clip(rc * 0.4 + 0.8 - d, 0, 1) * 0.35      # white-hot centre of a lit LED
+        self.glow = np.exp(-0.5 * (d / (cw * 0.5)) ** 2) * 0.3
+        # light spilling sideways into the frosted channel: a vertical profile and a
+        # horizontal blur kernel, applied to the LED colours in _render
+        yy = np.arange(ch, dtype=np.float32) - ch / 2 + 0.5
+        self.vprof = np.exp(-0.5 * (yy / (ch * 0.26)) ** 2).astype(np.float32) * 0.16
+        kx = np.arange(-3 * cw, 3 * cw + 1, dtype=np.float32)
+        self.kern = np.exp(-0.5 * (kx / (1.1 * cw)) ** 2)
+        self.kern /= self.kern.sum() / cw * 1.0
+        self.kern = self.kern.astype(np.float32)
         self._img = None
 
     def set_frame(self, frame, top=None):
@@ -118,11 +114,19 @@ class LedStrip(QWidget):
         lum = col.max(axis=1)
         off_rgb = 1.0 if isDarkTheme() else 0.0
         off_a = 0.09 if isDarkTheme() else 0.11
+        # diffuse spill: LED colours as pixel columns, blurred along the strip
+        cols = np.zeros((W, 3), np.float32)
+        lit = np.where(lum[:, None] > 0.03, col, 0)
+        cols[cw + cw // 2: cw + cw // 2 + n * cw: cw] = lit
+        spill = np.stack([np.convolve(cols[:, c], self.kern, mode="same") for c in range(3)], axis=1)
+        spill = np.clip(spill, 0, 1) * self.vprof[:, None, None]
+        rgb += spill
+        a += spill.max(axis=2)
         for i in range(n):
             sl = slice(i * cw, i * cw + 3 * cw)
             if lum[i] > 0.03:
                 g = self.glow * lum[i]
-                rgb[:, sl] += (self.core + g)[..., None] * col[i]
+                rgb[:, sl] += (self.core + g)[..., None] * col[i] + (self.hot * lum[i])[..., None]
                 a[:, sl] += self.core + g
             else:
                 rgb[:, sl] += (self.core * off_a * off_rgb)[..., None]
@@ -135,37 +139,67 @@ class LedStrip(QWidget):
         self._buf = np.ascontiguousarray(buf)                    # keep alive for QImage
         return QImage(self._buf.data, W, ch, W * 4, QImage.Format_RGBA8888_Premultiplied)
 
+    CH_PAD = 0.45      # channel end cap beyond the first / last LED's cell, in LED cells
+
+    def _scale(self, n: int, w: float, h: float) -> float:
+        """Fits the whole channel (end caps included) in w x h."""
+        return min((w - 2) / ((n + 2 * self.CH_PAD) * self.CW), h / self.CH * 1.15)
+
+    def _draw_strip(self, p: QPainter, img: QImage, n: int, cx: float, y0: float, scale: float):
+        """One strip inside its frosted diffuser channel, centred on cx. The LED light is
+        clipped to the channel, and the border is drawn last so it stays crisp on top."""
+        dark = isDarkTheme()
+        cell = self.CW * scale
+        tw, th = img.width() * scale, img.height() * scale
+        ch_h = th * 0.78
+        ch_w = (n + 2 * self.CH_PAD) * cell
+        r = QRectF(cx - ch_w / 2, y0 + (th - ch_h) / 2, ch_w, ch_h)
+        x0 = cx - n * cell / 2 - cell                          # the image has one spare cell each side
+        rad = r.height() / 2
+        path = QPainterPath()
+        path.addRoundedRect(r, rad, rad)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillPath(path, QColor(0, 0, 0, 60) if dark else QColor(0, 0, 0, 10))
+        p.save()
+        p.setClipPath(path)
+        p.drawImage(QRectF(x0, y0, tw, th), img)
+        p.restore()
+        edge = QLinearGradient(0, r.top(), 0, r.bottom())
+        edge.setColorAt(0, QColor(0, 0, 0, 40) if dark else QColor(0, 0, 0, 22))
+        edge.setColorAt(1, QColor(255, 255, 255, 24) if dark else QColor(255, 255, 255, 220))
+        p.setPen(QPen(edge, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+
     def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        w, h = self.width(), self.height()
         top = getattr(self, "top", None)
         if top is not None:                    # two strips: the truss row above the floor row
-            p = QPainter(self)
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            w, h = self.width(), self.height()
             rh = (h - 6) / 2
             for row, fr in enumerate((top, self.frame)):
                 img = self._render(fr)
                 n = len(fr)
-                scale = min((w - 8) / (n * self.CW), rh / self.CH * 1.15)
-                tw, th = img.width() * scale, img.height() * scale
-                x0 = (w - n * self.CW * scale) / 2 - self.CW * scale
-                y0 = row * (rh + 6) + (rh - th) / 2
-                p.drawImage(QRectF(x0, y0, tw, th), img)
+                scale = self._scale(n, w, rh)
+                y0 = row * (rh + 6) + (rh - img.height() * scale) / 2
+                self._draw_strip(p, img, n, w / 2, y0, scale)
             return
         img = self._render()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
         n = len(self.frame)
-        w, h = self.width(), self.height()
-        scale = min((w - 8) / (n * self.CW), h / self.CH * 1.15)
-        tw, th = img.width() * scale, img.height() * scale
-        x0 = (w - n * self.CW * scale) / 2 - self.CW * scale     # image has one spare cell each side
-        p.drawImage(QRectF(x0, (h - th) / 2, tw, th), img)
+        scale = self._scale(n, w, h)
+        self._draw_strip(p, img, n, w / 2, (h - img.height() * scale) / 2, scale)
 
 
 class Spectrum(QWidget):
+    """Frequency bands as glass bars: full colour at the top fading towards the
+    base, a slowly falling peak cap per band, and two soft beat / kick lamps."""
+    RIGHT = 54
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.bands = np.zeros(24)
+        self.peaks = np.zeros(24)
         self.colors = [QColor(themeColor())] * 24
         self.beat = self.kick = 0.0
         self._bg = None
@@ -176,6 +210,10 @@ class Spectrum(QWidget):
 
     def set_data(self, bands, colors, beat: bool, kick: bool):
         self.bands = bands
+        b = np.asarray(bands, np.float64)
+        if self.peaks.shape != b.shape:
+            self.peaks = b.copy()
+        self.peaks = np.maximum(b, self.peaks - 0.008)
         self.colors = colors
         self.beat = 1.0 if beat else self.beat * 0.82
         self.kick = 1.0 if kick else self.kick * 0.82
@@ -186,11 +224,15 @@ class Spectrum(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         w, h = self.width(), self.height()
+        dark = isDarkTheme()
         nb = len(self.bands)
-        right = 46
+        right = self.RIGHT
         bw = (w - right) / nb
-        key = (w, h, nb, isDarkTheme(), self.devicePixelRatioF())
-        if self._bg_key != key:          # static background (tracks + labels) drawn once per size
+        gap = max(3.0, bw * 0.3)
+        top, base = 6.0, h - 6.0
+        span = base - top
+        key = (w, h, nb, dark, self.devicePixelRatioF())
+        if self._bg_key != key:          # static background (guides + labels) drawn once per size
             dpr = self.devicePixelRatioF()
             self._bg = QPixmap(int(w * dpr), int(h * dpr))
             self._bg.setDevicePixelRatio(dpr)
@@ -198,39 +240,62 @@ class Spectrum(QWidget):
             bp = QPainter(self._bg)
             bp.setRenderHint(QPainter.Antialiasing)
             bp.setPen(Qt.NoPen)
-            bp.setBrush(QColor(255, 255, 255, 12) if isDarkTheme() else QColor(0, 0, 0, 14))
-            for i in range(nb):
-                bp.drawRoundedRect(QRectF(i * bw + 2, 4, bw - 4, h - 8), 3, 3)
+            ink = (lambda a: QColor(255, 255, 255, a)) if dark else (lambda a: QColor(0, 0, 0, a))
+            for k in (0.25, 0.5, 0.75):                     # faint level guides
+                bp.setBrush(ink(9))
+                bp.drawRect(QRectF(0, base - span * k, w - right - gap / 2, 1))
+            bp.setBrush(ink(26))                            # baseline
+            bp.drawRoundedRect(QRectF(0, base, w - right - gap / 2, 1.5), 0.75, 0.75)
             bp.setFont(self._font)
-            bp.setPen(QColor(150, 150, 150))
+            bp.setPen(ink(120))
             for k, label in enumerate(("beat", "kick")):
-                bp.drawText(QRectF(w - right / 2 - 22, 24 + k * 40, 44, 14), Qt.AlignCenter, label)
+                bp.drawText(QRectF(w - right / 2 - 22, 28 + k * 46, 44, 14), Qt.AlignCenter, label)
             bp.end()
             self._bg_key = key
         p.drawPixmap(0, 0, self._bg)
+        rad = min(4.0, (bw - gap) / 2)
         for i, v in enumerate(self.bands):
-            x = i * bw + 2
-            bh = max(2.0, float(v) * (h - 8))
+            v = float(v)
+            x = i * bw + gap / 2
+            bh = max(2.0, v * span)
             c = QColor(self.colors[i])
-            c.setAlpha(int(110 + 145 * float(v)))
-            p.setBrush(c)
-            p.drawRoundedRect(QRectF(x, h - 4 - bh, bw - 4, bh), 3, 3)
-        # beat / kick lamps
-        dim = QColor(128, 128, 128, 70)
-        for k, (val, base, label) in enumerate(((self.beat, themeColor(), "beat"),
-                                                (self.kick, QColor("#ff8a3d"), "kick"))):
-            cx, cy = w - right / 2, 14 + k * 40
-            c = QColor(base)
-            c.setAlpha(int(70 + 185 * val))
-            p.setBrush(c if val > 0.05 else dim)
-            p.drawEllipse(QPointF(cx, cy), 8, 8)
+            g = QLinearGradient(0, base - bh, 0, base)
+            c.setAlpha(int(120 + 120 * v))
+            g.setColorAt(0, c)
+            c2 = QColor(c)
+            c2.setAlpha(12 if dark else 26)
+            g.setColorAt(1, c2)
+            p.setBrush(g)
+            p.drawRoundedRect(QRectF(x, base - bh, bw - gap, bh), rad, rad)
+            pk = float(self.peaks[i])
+            if pk > 0.03:                                    # falling peak cap
+                cap = QColor(self.colors[i]).lighter(125)
+                cap.setAlpha(210)
+                p.setBrush(cap)
+                p.drawRoundedRect(QRectF(x, base - pk * span - 4, bw - gap, 2), 1, 1)
+        # beat / kick lamps: soft glowing orbs
+        for k, (val, base_c) in enumerate(((self.beat, themeColor()), (self.kick, QColor("#ff8a3d")))):
+            cx, cy = w - right / 2, 16 + k * 46
+            if val > 0.05:
+                halo = QRadialGradient(QPointF(cx, cy), 16)
+                hc = QColor(base_c)
+                hc.setAlpha(int(110 * val))
+                halo.setColorAt(0, hc)
+                hc.setAlpha(0)
+                halo.setColorAt(1, hc)
+                p.setBrush(halo)
+                p.drawEllipse(QPointF(cx, cy), 16, 16)
+            c = QColor(base_c)
+            c.setAlpha(int(60 + 195 * val))
+            p.setBrush(c if val > 0.05 else (QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 22)))
+            p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
 
 
 class PaletteBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.lut = np.zeros((256, 3), np.float32)
-        self.setFixedHeight(10)
+        self.setFixedHeight(8)
 
     def set_lut(self, lut):
         if not np.array_equal(lut, self.lut):
@@ -246,9 +311,13 @@ class PaletteBar(QWidget):
             g.setColorAt(i / 255, QColor(int(c[0]), int(c[1]), int(c[2])))
         c = self.lut[255] * 255
         g.setColorAt(1, QColor(int(c[0]), int(c[1]), int(c[2])))
+        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(0, 0, self.width(), self.height()), 5, 5)
+        path.addRoundedRect(r, r.height() / 2, r.height() / 2)
         p.fillPath(path, g)
+        p.setPen(QPen(QColor(255, 255, 255, 50), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
 
 
 class MiniBar(QWidget):
@@ -266,15 +335,31 @@ class MiniBar(QWidget):
             self.v = v
             self.update()
 
+    def set_muted(self, muted: bool):
+        """Muted bars (runners-up) are drawn grey, so the leading value stands out."""
+        if muted != getattr(self, "muted", False):
+            self.muted = muted
+            self.update()
+
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         w, h = self.width(), self.height()
-        p.setBrush(QColor(255, 255, 255, 30) if isDarkTheme() else QColor(0, 0, 0, 30))
+        dark = isDarkTheme()
+        p.setBrush(QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 22))
         p.drawRoundedRect(QRectF(0, h / 2 - 1, w, 2), 1, 1)
         if self.v > 0:
-            p.setBrush(themeColor())
+            if getattr(self, "muted", False):
+                p.setBrush(QColor(255, 255, 255, 80) if dark else QColor(0, 0, 0, 70))
+            else:
+                g = QLinearGradient(0, 0, max(h, w * self.v), 0)
+                c = QColor(themeColor())
+                g.setColorAt(1, c)
+                c = QColor(c)
+                c.setAlpha(150)
+                g.setColorAt(0, c)
+                p.setBrush(g)
             p.drawRoundedRect(QRectF(0, 0, max(h, w * self.v), h), h / 2, h / 2)
 
 
@@ -335,41 +420,171 @@ class BandPreview(QWidget):
 
 
 class Badge(QWidget):
-    """Emoji on an accent-tinted rounded tile, like Windows 11 app headers."""
+    """Header tile: the current palette as a soft glass gradient, with one
+    monochrome icon on top (genre, listening, screen...)."""
+    S = 60
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.text = "💤"
-        self.setFixedSize(60, 60)
+        self.icon, self.lut = "none", None
+        self.setFixedSize(self.S, self.S)
 
-    def set_text(self, t):
-        if t != self.text:
-            self.text = t
+    def set_state(self, icon_name: str, lut=None):
+        """lut None: neutral tile (silence)."""
+        if lut is not None:
+            lut = lut[::32].copy()
+        same_lut = (lut is None and self.lut is None) or (
+            lut is not None and self.lut is not None and np.allclose(lut, self.lut, atol=0.01))
+        if icon_name != self.icon or not same_lut:
+            self.icon, self.lut = icon_name, lut
             self.update()
 
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        c = QColor(themeColor())
-        c.setAlpha(46)
-        p.setBrush(c)
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(QRectF(0, 0, 60, 60), 12, 12)
-        p.setFont(QFont("Segoe UI Emoji", 22))
-        p.setPen(QColor(255, 255, 255) if isDarkTheme() else QColor(0, 0, 0))
-        p.drawText(QRectF(0, 0, 60, 60), Qt.AlignCenter, self.text)
+        dark = isDarkTheme()
+        S = self.S
+        r = QRectF(0.5, 0.5, S - 1, S - 1)
+        path = QPainterPath()
+        path.addRoundedRect(r, 15, 15)
+        if self.lut is not None:
+            g = QLinearGradient(0, 0, S, S)
+            n = len(self.lut)
+            for i, c in enumerate(self.lut):
+                c = np.clip(c * 0.85 + 0.08, 0, 1) * 255
+                g.setColorAt(i / max(1, n - 1), QColor(int(c[0]), int(c[1]), int(c[2])))
+            p.fillPath(path, g)
+            p.fillPath(path, QColor(0, 0, 0, 70))                 # keeps the white icon readable
+            ink = QColor(255, 255, 255, 240)
+        else:
+            p.fillPath(path, QColor(255, 255, 255, 16) if dark else QColor(0, 0, 0, 10))
+            ink = QColor(255, 255, 255, 150) if dark else QColor(0, 0, 0, 120)
+        # glass: bright top edge fading out, hairline border
+        hl = QLinearGradient(0, 0, 0, S)
+        hl.setColorAt(0, QColor(255, 255, 255, 70))
+        hl.setColorAt(0.5, QColor(255, 255, 255, 0))
+        p.setPen(QPen(hl, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        sz = 26
+        p.drawPixmap(int((S - sz) / 2), int((S - sz) / 2), icon_pixmap(self.icon, sz, ink, self.devicePixelRatioF()))
 
 
 # =============================================================================== helpers
 class Card(SimpleCardWidget):
+    """Frosted glass panel: a translucent fill that lets the page's colour
+    backdrop through, and a hairline edge that is brighter at the top, like
+    light catching the rim of a glass pane."""
+    RADIUS = 14
+
     def __init__(self, title: str | None = None, parent=None, spacing=8):
         super().__init__(parent)
         self.box = QVBoxLayout(self)
-        self.box.setContentsMargins(20, 16, 20, 16)
+        self.box.setContentsMargins(22, 18, 22, 18)
         self.box.setSpacing(spacing)
         if title:
             self.title = StrongBodyLabel(title, self)
             self.box.addWidget(self.title)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        dark = isDarkTheme()
+        h = self.height()
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, self.RADIUS, self.RADIUS)
+        fill = QLinearGradient(0, 0, 0, h)
+        fill.setColorAt(0, QColor(255, 255, 255, 8) if dark else QColor(255, 255, 255, 190))
+        fill.setColorAt(1, QColor(255, 255, 255, 4) if dark else QColor(255, 255, 255, 150))
+        p.fillPath(path, fill)
+        edge = QLinearGradient(0, 0, 0, min(h, 160))
+        edge.setColorAt(0, QColor(255, 255, 255, 38) if dark else QColor(255, 255, 255, 255))
+        edge.setColorAt(1, QColor(255, 255, 255, 10) if dark else QColor(0, 0, 0, 14))
+        p.setPen(QPen(edge, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+
+
+class StripGlow:
+    """A faint glow behind the LED strip card, as if the strip lights the wall
+    behind it. Colours follow the strip, smoothed so the glow breathes instead of
+    flickering. The rest of the window keeps the plain (OLED-dark) background.
+
+    The glow is rendered once at its exact device-pixel size (with a little
+    dithering against banding) and then blitted 1:1. Scaling a small image at
+    paint time would resample differently for every partial repaint (the strip
+    and spectrum repaint their own rects 60x a second) and show up as tiles."""
+    SEG = 12                       # colour segments along the strip
+    MX, MY = 80, 70                # how far the glow reaches past the strip card (px)
+
+    def __init__(self):
+        self.cols = np.zeros((self.SEG, 3), np.float32)
+        self.rect = QRect()
+        self._img = None           # rendered glow (QImage) for the current colours / size
+        self._shape_key = None
+        self._shape = None         # alpha-only fade mask, depends only on the size
+        self._mbuf = None
+        rng = np.random.default_rng(7)
+        self._dither = (rng.random((64, 64), dtype=np.float32) - 0.5) / 255.0
+
+    def set_frame(self, frame) -> bool:
+        """Feed the current LED colours (uint8 n x 3). True when the glow changed visibly."""
+        seg = np.array([c.mean(axis=0) for c in np.array_split(frame.astype(np.float32) / 255.0, self.SEG)])
+        new = self.cols + (seg - self.cols) * 0.2            # ~0.5 s smoothing at 10 Hz
+        if np.abs(new - self.cols).max() < 0.015 and self._img is not None:
+            return False
+        self.cols = new.astype(np.float32)
+        self._img = None
+        return True
+
+    def place(self, strip_rect: QRect) -> QRect:
+        """Where the glow goes for a strip card at strip_rect (window coordinates)."""
+        self.rect = strip_rect.adjusted(-self.MX, -self.MY, self.MX, self.MY)
+        return self.rect
+
+    def _mask(self, W: int, H: int, dark: bool) -> QImage:
+        """Alpha-only fade shape (soft top / bottom, tapered ends), dithered against banding.
+        Depends only on the size, so it is built once and reused."""
+        key = (W, H, dark)
+        if self._shape_key != key:
+            yy = np.linspace(-1, 1, H, dtype=np.float32)[:, None]
+            xx = np.linspace(-1, 1, W, dtype=np.float32)[None, :]
+            shape = np.exp(-0.5 * (yy / 0.38) ** 2) * np.clip((1 - np.abs(xx)) / 0.18, 0, 1)
+            shape *= (0.2 if dark else 0.14) * 255
+            dith = np.tile(self._dither * 255, (H // 64 + 1, W // 64 + 1))[:H, :W]
+            self._mbuf = np.ascontiguousarray(np.clip(shape + dith + 0.5, 0, 255).astype(np.uint8))
+            self._shape = QImage(self._mbuf.data, W, H, W, QImage.Format_Alpha8)
+            self._shape_key = key
+        return self._shape
+
+    def _render(self, dpr: float, dark: bool) -> QImage:
+        W = max(2, round(self.rect.width() * dpr))
+        H = max(2, round(self.rect.height() * dpr))
+        img = QImage(W, H, QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        g = QLinearGradient(0, 0, W, 0)
+        for k, c in enumerate(self.cols):
+            lum = float(c.max())
+            c = c / max(lum, 1e-3) * 255                        # keep the hue ...
+            g.setColorAt(k / (self.SEG - 1), QColor(int(c[0]), int(c[1]), int(c[2]), int(255 * lum ** 0.5)))   # ... soften the level
+        p.fillRect(0, 0, W, H, g)
+        p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        p.drawImage(0, 0, self._mask(W, H, dark))
+        p.end()
+        img.setDevicePixelRatio(dpr)
+        return img
+
+    def paint(self, p: QPainter, dpr: float):
+        if self.rect.isEmpty() or float(self.cols.max()) < 0.02:
+            return
+        dark = isDarkTheme()
+        key = (self.rect.size(), dpr, dark)
+        if self._img is None or getattr(self, "_img_key", None) != key:
+            self._img = self._render(dpr, dark)
+            self._img_key = key
+        p.drawImage(self.rect.topLeft(), self._img)        # 1:1 blit, no resampling
 
 
 class Page(ScrollArea):
@@ -389,7 +604,7 @@ class Page(ScrollArea):
         self.enableTransparentBackground()
         self.view.setStyleSheet("QWidget#view{background: transparent}")
         if title:
-            self.vbox.addWidget(TitleLabel(title, self.view))
+            self.vbox.addWidget(heading(TitleLabel(title, self.view)))
 
     def group(self, title: str) -> SettingCardGroup:
         g = SettingCardGroup(title, self.view)
@@ -410,6 +625,7 @@ def card_with(icon_name, title, content, *widgets, parent=None) -> SettingCard:
 class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
+        load_fonts()
         self.settings = load_settings()
         # RAVE starts with the screen ambient light on (keeps "Both" if that was chosen)
         self.settings["streaming"] = True
@@ -426,6 +642,7 @@ class MainWindow(FluentWindow):
         self.resize(1240, 900)
         self.setMinimumSize(960, 660)
 
+        self.glow = StripGlow()
         self.home = Page("home", None, self, top_align=False)
         self.devices_page = Page("devices", "Devices", self)
         self.lights_page = Page("lights", "Lights", self)
@@ -433,6 +650,7 @@ class MainWindow(FluentWindow):
         self.screen_page = Page("screen", "Screen", self)
         self.vis_page = VisualizerPage(self.settings, self)
         self._build_home()
+        self.home.verticalScrollBar().valueChanged.connect(lambda *_: self._update_glow())
         self._build_devices()
         self._build_lights()
         self._build_settings()
@@ -459,6 +677,21 @@ class MainWindow(FluentWindow):
         self.timer.timeout.connect(self._tick)
         self.timer.start(16)
 
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.setClipRegion(e.region())
+        if self.stackedWidget.currentWidget() is self.home:
+            self.glow.paint(p, self.devicePixelRatioF())
+
+    def _update_glow(self, frame=None):
+        card = self.leds.parentWidget()
+        old = QRect(self.glow.rect)
+        new = self.glow.place(QRect(card.mapTo(self, card.rect().topLeft()), card.size()))
+        changed = self.glow.set_frame(frame) if frame is not None else False
+        if changed or new != old:
+            self.update(old.united(new))
+
     # --------------------------------------------------------------------- home
     def _build_home(self):
         v = self.home.vbox
@@ -473,19 +706,28 @@ class MainWindow(FluentWindow):
         row.addWidget(self.badge)
         col = QVBoxLayout()
         col.setSpacing(2)
-        self.g_name = TitleLabel("Waiting for music…", head)
+        self.g_name = heading(TitleLabel("Waiting for music…", head))
         self.g_sub = CaptionLabel("", head)
         # long now-playing lines must not force the page wider than the window: elide instead
         self.g_sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.g_sub.setMinimumWidth(0)
+        tr = QHBoxLayout()
+        tr.setSpacing(8)
+        tr.addWidget(self.g_name)
+        tr.addSpacing(4)
+        self.scene_pill = StatusPill(head)
+        self.learn_pill = StatusPill(head)
+        for pill in (self.scene_pill, self.learn_pill):
+            tr.addWidget(pill, 0, Qt.AlignVCenter)
+        tr.addStretch(1)
         col.addStretch(1)
-        col.addWidget(self.g_name)
+        col.addLayout(tr)
         col.addWidget(self.g_sub)
         col.addStretch(1)
         row.addLayout(col, 1)
         rc = QVBoxLayout()
         rc.setSpacing(2)
-        self.bpm_lbl = TitleLabel("— BPM", head)
+        self.bpm_lbl = heading(TitleLabel("— BPM", head))
         self.sec_lbl = CaptionLabel("", head)
         self.bpm_lbl.setAlignment(Qt.AlignRight)
         self.sec_lbl.setAlignment(Qt.AlignRight)
@@ -498,7 +740,8 @@ class MainWindow(FluentWindow):
         head.box.addSpacing(6)
         sep = QWidget(head)
         sep.setFixedHeight(1)
-        sep.setStyleSheet("background: rgba(128,128,128,0.18)")
+        sep.setStyleSheet("background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 rgba(128,128,128,0.22), "
+                          "stop:0.7 rgba(128,128,128,0.12), stop:1 rgba(128,128,128,0))")
         head.box.addWidget(sep)
         head.box.addSpacing(4)
         quick = head
@@ -529,7 +772,7 @@ class MainWindow(FluentWindow):
         top = QHBoxLayout()
         top.addWidget(StrongBodyLabel("Song map", smc))
         top.addStretch(1)
-        self.map_lbl = CaptionLabel("", smc)
+        self.map_lbl = numbers(CaptionLabel("", smc))
         self.map_lbl.setAlignment(Qt.AlignRight)
         top.addWidget(self.map_lbl)
         smc.box.addLayout(top)
@@ -541,7 +784,7 @@ class MainWindow(FluentWindow):
         bot = QHBoxLayout()
         bot.setSpacing(14)
         now = Card("Now showing", root, spacing=6)
-        self.fx_lbl = SubtitleLabel("", now)
+        self.fx_lbl = heading(SubtitleLabel("", now))
         self.fx_desc = BodyLabel("", now)
         self.pal_bar = PaletteBar(now)
         self.pal_lbl = CaptionLabel("", now)
@@ -574,15 +817,23 @@ class MainWindow(FluentWindow):
 
         sty = Card("Style detection", root, spacing=6)
         self.score_rows = []
-        for _ in range(5):
+        for i in range(5):
             r = QHBoxLayout()
+            r.setSpacing(12)
             lbl = BodyLabel("", sty)
-            lbl.setFixedWidth(210)
+            lbl.setFixedWidth(170)
+            if i:                                   # only the leading style is in full contrast
+                lbl.setTextColor(QColor(0, 0, 0, 150), QColor(255, 255, 255, 150))
             bar = MiniBar(sty)
+            pct = numbers(CaptionLabel("", sty))
+            pct.setFixedWidth(34)
+            pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            pct.setTextColor(QColor(0, 0, 0, 120), QColor(255, 255, 255, 120))
             r.addWidget(lbl)
             r.addWidget(bar, 1)
+            r.addWidget(pct)
             sty.box.addLayout(r)
-            self.score_rows.append((lbl, bar))
+            self.score_rows.append((lbl, bar, pct))
         self.mood_lbl = CaptionLabel("", sty)
         self.tags_lbl = CaptionLabel("", sty)
         sty.box.addWidget(self.mood_lbl)
@@ -596,7 +847,7 @@ class MainWindow(FluentWindow):
         top = QHBoxLayout()
         top.addWidget(StrongBodyLabel("Spectrum", spec))
         top.addStretch(1)
-        self.lv_lbl = CaptionLabel("", spec)
+        self.lv_lbl = numbers(CaptionLabel("", spec))
         self.lv_lbl.setMinimumWidth(330)
         self.lv_lbl.setAlignment(Qt.AlignRight)
         top.addWidget(self.lv_lbl)
@@ -974,7 +1225,10 @@ class MainWindow(FluentWindow):
         self.devices = cap.list_devices()
         self._updating = True
         self.dev_combo.clear()
-        self.dev_combo.addItems([d.label for d in self.devices] or ["No audio devices found"])
+        for d in self.devices:
+            self.dev_combo.addItem(d.label, FluentIcon.SPEAKERS if d.kind == "loopback" else FluentIcon.MICROPHONE)
+        if not self.devices:
+            self.dev_combo.addItem("No audio devices found")
         want = self.settings.get("device", "")
         dev = next((d for d in self.devices if d.name == want), None) if want else None
         if dev is None:
@@ -1293,6 +1547,8 @@ class MainWindow(FluentWindow):
             # slight lift so dark palettes stay readable on the dark Mica background
             lift = lambda fr: (np.power(fr / 255.0, 0.8) * 255).astype(np.uint8)
             self.leds.set_frame(lift(frame), None if ftop is None else lift(ftop))
+            if self._tick_n % 6 == 3:            # glow behind the strip card at ~10 Hz
+                self._update_glow(frame)
             cols = pal(np.arange(24) / 24 * 0.7 + d.shift) * 255
             self.spectrum.set_data(f.bands, [QColor(int(c[0]), int(c[1]), int(c[2])) for c in cols],
                                    f.beat, f.kick)
@@ -1325,10 +1581,10 @@ class MainWindow(FluentWindow):
                 m.set_placeholder(f"Learning this song…  {fmt_time(done)}" + (f" / {fmt_time(dur)}" if dur else ""),
                                   "This song is being learned — its light map appears from the next play",
                                   (done / dur) if dur else None)
-                set_text(self.map_lbl, "🧠 recording")
+                set_text(self.map_lbl, "Recording…")
             elif getattr(lr, "analyzing", 0):
                 m.set_placeholder("Analysing the last song…", "Finding its beat grid, parts, drops and movements")
-                set_text(self.map_lbl, "🧠 analysing")
+                set_text(self.map_lbl, "Analysing…")
             elif f.silent:
                 m.set_placeholder("No song playing", "Play a song from the start and RAVE learns its light show")
                 set_text(self.map_lbl, "")
@@ -1346,42 +1602,40 @@ class MainWindow(FluentWindow):
         sy = lr.sync
         pos = sy.time(time.perf_counter()) if (sy is not None and sy.locked) else None
         m.set_pos(pos)
-        info = f"{len(song.sections)} parts  ·  {len(song.movements)} movements"
+        info = f"{len(song.sections)} parts · {len(song.movements)} movements"
         if len(song.drops):
-            info += f"  ·  {len(song.drops)} drop{'s' if len(song.drops) != 1 else ''}"
+            info += f" · {len(song.drops)} drop{'s' if len(song.drops) != 1 else ''}"
         where = f"{fmt_time(pos)} / {fmt_time(song.end)}" if pos is not None else "finding the position…"
-        set_text(self.map_lbl, f"{info}   ·   {where}")
+        set_text(self.map_lbl, f"{info} · {where}")
 
     def _refresh_text(self, f, pal):
         e = self.engine
         d = e.director
         g = e.genre.tracker.result
         shown = d.genre if d.mode != "effect" else g.genre
+        music_on = self.settings.get("source", "music") != "screen"
         if f.silent:
-            self.badge.set_text("💤")
+            self.badge.set_state("none")
             set_text(self.g_name, "Waiting for music…")
         else:
-            name = GENRE_NAMES.get(shown, shown)
-            em = GENRE_EMOJI.get(shown, "🎵")
+            name, ic = GENRE_NAMES.get(shown, shown), shown
             if d.mode == "genre":
                 name += "  (locked)"
             elif shown == "none" and g.updated == 0:
-                name, em = "Listening…", "🎧"
+                name, ic = "Listening…", "listening"
             elif shown == "none":
-                name, em = "Speech / no music", "🎙️"
-            self.badge.set_text(em)
+                name, ic = "Speech / no music", "speech"
+            self.badge.set_state(ic, pal.lut)
             set_text(self.g_name, name)
         np_txt = e.nowplaying.text
         src = {"ai": "AI", "learned": "learned", "online": "online"}.get(g.source, "heuristic")
         if e.genre.tracker.online and g.source != "online":
             src = f"online + {src}"
-        sub = (f"♪  {np_txt}" if np_txt else "") + (f"   ·   {src} {g.confidence:.0%}" if g.updated else "")
-        scene = d.scene_title()
-        if scene and self.settings.get("source", "music") != "screen":
-            sub += f"   ·   🎬 {scene}"
-        learn_txt = e.learner.describe(time.perf_counter())
-        if learn_txt and self.settings.get("source", "music") != "screen":
-            sub += f"   ·   {learn_txt}"
+        sub = np_txt + (f"   ·   {src} {g.confidence:.0%}" if g.updated else "")
+        scene = d.scene_title() if music_on else ""
+        self.scene_pill.set_status(scene or "", "info")
+        learn_txt, learn_state = e.learner.pill_status(time.perf_counter()) if music_on else ("", "info")
+        self.learn_pill.set_status(learn_txt, learn_state)
         sub = sub.strip(" ·")
         set_text(self.g_sub, self.g_sub.fontMetrics().elidedText(sub, Qt.ElideRight, max(40, self.g_sub.width())))
         if self.g_sub.toolTip() != sub:
@@ -1393,12 +1647,12 @@ class MainWindow(FluentWindow):
         if f.silent:
             part = "Silence"
         set_text(self.sec_lbl, f"{part}  ·  {conf}")
-        set_text(self.lv_lbl, f"bass {f.bass:.0%}   ·   mid {f.mid:.0%}   ·   high {f.treble:.0%}   ·   "
-                              f"volume {f.volume:.0%}")
+        set_text(self.lv_lbl, f"bass {f.bass:3.0%} · mid {f.mid:3.0%} · high {f.treble:3.0%} · "
+                              f"volume {f.volume:3.0%}")
 
         src = self.settings.get("source", "music")
         if src != "music":
-            self.badge.set_text("\U0001F5A5" if src == "screen" else "\u2728")
+            self.badge.set_state("screen" if src == "screen" else "ambient", pal.lut)
             set_text(self.g_name, "Ambient light" if src == "screen" else "Ambient light + music")
             set_text(self.fx_lbl, "Screen capture" if src == "screen" else "Screen colours x music")
             set_text(self.fx_desc, e.screen.status)
@@ -1429,15 +1683,17 @@ class MainWindow(FluentWindow):
             line1 = f"intro {r['intro'][0]}  ·  verse {' / '.join(r['verse'])}  ·  chorus {' / '.join(r['chorus'])}"
             line2 = f"breakdown {r['breakdown'][0]}  ·  build {r['build'][0]}  ·  drop {' / '.join(r['drop'])}"
             cues = line1 + "\n" + line2
-            set_text(self.theme_lbl, f"🎬  {state}\n{cues}")
+            set_text(self.theme_lbl, f"{state}\n{cues}")
         else:
             set_text(self.theme_lbl, "")
 
         items = [kv for kv in sorted(g.scores.items(), key=lambda kv: -kv[1])[:5] if kv[1] > 0.005] \
             if g.scores else []
-        for (lbl, bar), (k, v) in zip(self.score_rows, items + [("", 0)] * (5 - len(items))):
-            set_text(lbl, f"{GENRE_EMOJI.get(k, '')}  {GENRE_NAMES.get(k, '')}" if k else "")
+        for i, ((lbl, bar, pct), (k, v)) in enumerate(zip(self.score_rows, items + [("", 0)] * (5 - len(items)))):
+            set_text(lbl, GENRE_NAMES.get(k, "") if k else "")
+            set_text(pct, f"{v:.0%}" if k else "")
             bar.set_value(v)
+            bar.set_muted(i > 0)
             bar.setVisible(bool(k))
         if g.updated:
             en = "energetic" if g.energy > 0.25 else ("calm" if g.energy < -0.25 else "medium energy")
@@ -1458,16 +1714,16 @@ class MainWindow(FluentWindow):
             parts = []
             for t_ in tg:
                 if t_.online:
-                    parts.append(f"● {t_.name} · {t_.n} LEDs · {t_.host}")
+                    parts.append(f"{DOT_ON}{t_.name} · {t_.n} LEDs · {t_.host}")
                     if t_.host not in self._wled_seen:
                         self._wled_seen.add(t_.host)
                         InfoBar.success("WLED connected", f"{t_.name} · {t_.n} LEDs", parent=self,
                                         position=InfoBarPosition.TOP_RIGHT, duration=2500)
                 elif t_.error:
-                    parts.append(f"○ {t_.host}: offline")
+                    parts.append(f"{DOT_OFF}{t_.host}: offline")
                 else:
-                    parts.append(f"… {t_.host}")
-            self.wled_card.setContent("   ".join(parts))
+                    parts.append(f"{DOT_WAIT}{t_.host}: connecting")
+            self.wled_card.setContent("&nbsp;&nbsp;&nbsp;&nbsp;".join(parts))
         if getattr(self, "_discovered", None) is not None:
             self._apply_discovery()
         if self._tick_n % 30 == 0 and hasattr(self, "pc_card"):

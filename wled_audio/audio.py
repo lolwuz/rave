@@ -28,10 +28,8 @@ class AudioDevice:
 
     @property
     def label(self) -> str:
-        icon = "🔊" if self.kind == "loopback" else "🎤"
         base = self.name.replace(" [Loopback]", "")
-        star = "  ★" if self.is_default else ""
-        return f"{icon} {base}{star}"
+        return base + ("  (default)" if self.is_default else "")
 
 
 class RingBuffer:

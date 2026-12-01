@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <img src="docs/icon.png" alt="RAVE app icon: a neon R made of an LED strip" width="88"><br><br>
   <b>A concert light show for your WLED strips, run from your Windows PC.</b><br>
   It listens to your music (or watches your screen) and lights the room like a stage.
 </p>
@@ -20,20 +21,31 @@
 
 ## What it does
 
-- 🎸 **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
-- 🎬 **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
-- 🧠 **Learns songs.** After one listen it knows the beat grid, bar lines, structure and colour movements (beats and bars by the **Beat This!** model), and plays them **ahead of time**, so drops land on the beat.
-- 🎭 **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
-- 🎧 **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
-- ⬇️ **Pre-learns whole songs** (opt-in). It fetches the album version from YouTube Music (or, when you're watching YouTube, that very video), learns all of it in ~10 s and deletes the audio, so even the first play runs the full learned show.
-- 🖥️ **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
-- 🖥️ **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
-- ✨ **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 8 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ and hive.
+- **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
+- **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
+- **Learns songs.** After one listen it knows the beat grid, bar lines, structure and colour movements (beats and bars by the **Beat This!** model), and plays them **ahead of time**, so drops land on the beat.
+- **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
+- **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
+- **Pre-learns whole songs** (opt-in). It fetches the album version from YouTube Music (or, when you're watching YouTube, that very video), learns all of it in ~10 s and deletes the audio, so even the first play runs the full learned show.
+- **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
+- **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
+- **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 8 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ and hive.
 
 <p align="center">
   <img src="docs/visualizer.png" alt="GPU visualizer, stage haze look" width="49%">
   <img src="docs/screen.png" alt="Screen / ambient light settings" width="49%">
 </p>
+
+## Look and feel
+
+A Windows 11 app that stays out of the way of the light it makes.
+
+- **Follows Windows.** Light or dark mode, your accent colour and the Mica window background, like the Settings app.
+- **Glass, not glare.** Frosted cards with a fine light edge. The background stays dark (kind to OLED screens); only the LED strip casts a soft glow behind its card, in the colours it is showing right now.
+- **The strip as it really looks.** LEDs sit in a frosted diffuser channel, with light spilling along it. The song map and spectrum use the same glassy style.
+- **Calm, clear status.** Single-colour line icons instead of emoji, and small status pills (green: in sync, accent: learning, amber: finding the position).
+- **Type.** Segoe UI Variable for text, **Space Grotesk** for headings and BPM, **Geist Mono** for live numbers so they don't jitter. Both fonts ship with the app.
+- **Icon.** The R of RAVE as one glowing LED strip, drawn for every size from the tray (16 px) up.
 
 ## Quick start
 
@@ -48,8 +60,10 @@ python RAVE.pyw
 
 Needs Windows 10/11, Python 3.13 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).
 
+For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
+
 ## More
 
 The full story (the analysis, learning, sync, scenes and every setting) is in **[docs/DETAILS.md](docs/DETAILS.md)**.
 
-<sub>Genre and mood models: Discogs-EffNet, MAEST and the mood heads by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Beat tracking: Beat This! by CPJKU (JKU Linz), MIT. Genre tags from MusicBrainz, previews from the Deezer API, optional whole-song pre-learn with yt-dlp. Not affiliated with WLED, Spotify, Deezer or YouTube.</sub>
+<sub>Genre and mood models: Discogs-EffNet, MAEST and the mood heads by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Beat tracking: Beat This! by CPJKU (JKU Linz), MIT. Genre tags from MusicBrainz, previews from the Deezer API, optional whole-song pre-learn with yt-dlp. Fonts: Space Grotesk (The Space Grotesk Project Authors) and Geist Mono (The Geist Project Authors), SIL Open Font License 1.1. Not affiliated with WLED, Spotify, Deezer or YouTube.</sub>
