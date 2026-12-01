@@ -8,6 +8,8 @@ was heard in full. The audio is deleted right away; only the learned show is kep
 then on the song plays predictively, from the first play.
 
 The right recording is made sure of in three ways:
+  * YouTube in a browser: the very video that is playing (same title, channel and length) is
+    learned as it is - it IS what's playing, so no further checks;
   * YouTube Music "songs" results first (the official album audio), plain YouTube as backup;
   * the length must match the player's (or Deezer's) length within 3 s, and live /
     remix / cover / sped-up versions are skipped unless the title asks for them;
@@ -48,6 +50,7 @@ SR = 48000
 BASE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio")
 MISS_FILE = os.path.join(BASE, "fullsong_misses.json")
 RETRY_DAYS = 14                     # a song not found is tried again after two weeks
+MISS_V = 2                          # misses from older searches (before video pages were understood) don't count
 MAX_SECONDS = 14 * 60               # the recorder holds 15 minutes
 DUR_TOL = 3.0                       # seconds of length difference allowed
 MATCH_R = 0.6                       # preview-in-full-song correlation needed
@@ -159,17 +162,38 @@ def _search(url: str, **kw) -> list[dict]:
         return list(y.extract_info(url, download=False).get("entries") or [])
 
 
-def _candidates(artist: str, title: str) -> list[tuple[str, bool, float]]:
-    """[(video id, from the YouTube Music song results, length or 0 when the search doesn't
-    say)], best first. Both searches run at the same time."""
+def _same_video(video: tuple[str, str], duration: float, e: dict) -> bool:
+    """Is this search result the video that is playing (YouTube in a browser)?
+    Same title, same channel and the length the player reports."""
+    channel, vtitle = video
+    if not _norm(vtitle) or _norm(e.get("title", "")) != _norm(vtitle):
+        return False
+    from .nowplaying import _alnum, _clean_channel
+    # the browser may name the channel differently from the search ("ArtistVEVO" vs "Artist")
+    c = _alnum(_clean_channel(channel or ""))
+    got = _alnum(e.get("channel") or e.get("uploader") or "")
+    if c and got and not (c in got or got in c):
+        return False
+    d = float(e.get("duration") or 0)
+    return not (duration > 0 and d > 0 and abs(d - duration) > 2.0)
+
+
+def _candidates(artist: str, title: str, video: tuple[str, str] | None = None,
+                duration: float = 0.0) -> list[tuple[str, str, float]]:
+    """[(video id, kind, length or 0 when the search doesn't say)], best first. kind: "exact" (the
+    very video playing in the browser), "music" (YouTube Music song result) or "web" (plain
+    YouTube). The searches run at the same time.
+    video: (channel, video title) as the browser reports them, when a video page is playing."""
     from concurrent.futures import ThreadPoolExecutor
     q = urllib.parse.quote(f"{artist} {title}")
-    with ThreadPoolExecutor(2) as ex:
-        jobs = [ex.submit(_search, f"https://music.youtube.com/search?q={q}#songs", playlistend=6),
-                # plain YouTube: official audio uploads and the like
-                ex.submit(_search, f"ytsearch6:{artist} - {title} audio")]
+    searches = [("music", f"https://music.youtube.com/search?q={q}#songs"),
+                ("web", f"ytsearch6:{artist} - {title} audio")]   # official audio uploads and the like
+    if video:
+        searches.insert(0, ("exact", f"ytsearch6:{video[0]} {video[1]}"))
+    with ThreadPoolExecutor(len(searches)) as ex:
+        jobs = [(kind, ex.submit(_search, url, playlistend=6)) for kind, url in searches]
     out, seen, errors = [], set(), []
-    for music, job in zip((True, False), jobs):
+    for kind, job in jobs:
         try:
             entries = job.result()[:6]
         except Exception as e:
@@ -177,12 +201,19 @@ def _candidates(artist: str, title: str) -> list[tuple[str, bool, float]]:
             continue
         for e in entries:
             t = e.get("title", "")
-            if e.get("id") and e["id"] not in seen and _title_ok(title, t) and _version_ok(title, t):
-                out.append((e["id"], music, float(e.get("duration") or 0)))
+            if not e.get("id") or e["id"] in seen:
+                continue
+            if kind == "exact":
+                ok = _same_video(video, duration, e)
+            else:
+                ok = _title_ok(title, t) and _version_ok(title, t)
+            if ok:
+                out.append((e["id"], kind, float(e.get("duration") or 0)))
                 seen.add(e["id"])
-    if len(errors) == 2:                            # offline / YouTube changed: try again next time
+    if len(errors) == len(searches):                # offline / YouTube changed: try again next time
         raise RuntimeError(f"YouTube search failed: {str(errors[-1])[:80]}")
-    return out[:5]
+    out.sort(key=lambda c: c[1] != "exact")         # stable: the playing video first, the rest in order
+    return out[:6]
 
 
 # YouTube clients to fetch a video with, in order. The default ones (TV first) make yt-dlp wait
@@ -235,27 +266,32 @@ def _decode(path: str) -> np.ndarray:
 
 def fetch_full(artist: str, title: str, duration: float, official: bool | None = None, cands=None):
     """(mono float32 48 kHz audio, info) of the song's full recording, or (None, reason).
-    official: True = only accept a YouTube Music album upload (no preview to check against).
+    official: True = only accept a YouTube Music album upload or the very video playing
+    (no preview to check against).
     cands: the _candidates() answer when it was already looked up.
+    info["exact"]: it is the video that is playing in the browser.
     Raises when it failed for a passing reason (network, YouTube), so it is tried again."""
     if cands is None:
         cands = _candidates(artist, title)
     if not cands:
         return None, "not found on YouTube"
 
-    def check(info):
+    def length_ok(info):
         d = float(info.get("duration") or 0)
-        return not (d <= 0 or d > MAX_SECONDS or (duration > 0 and abs(d - duration) > DUR_TOL)
-                    or not (_artist_ok(artist, info) and _version_ok(title, info.get("title", ""))))
+        return 0 < d <= MAX_SECONDS and not (duration > 0 and abs(d - duration) > DUR_TOL)
+
+    def check(info):
+        return length_ok(info) and _artist_ok(artist, info) and _version_ok(title, info.get("title", ""))
     why, transient = "no upload with the right length", False
-    for vid, music, dur in cands:
-        if official and not music:
+    for vid, kind, dur in cands:
+        if official and kind == "web":
             continue
         if dur > 0 and duration > 0 and abs(dur - duration) > DUR_TOL + 1:
             continue                                  # the search already tells the length
         tmp = tempfile.mkdtemp(prefix="rave_full_")
         try:
-            info, _ = _download(vid, tmp, check)
+            # the video that is playing is what to learn, whatever its title says (live, remix)
+            info, _ = _download(vid, tmp, length_ok if kind == "exact" else check)
             if info is None:
                 continue
             files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
@@ -267,7 +303,7 @@ def fetch_full(artist: str, title: str, duration: float, official: bool | None =
             shutil.rmtree(tmp, ignore_errors=True)    # the audio itself is never kept
         if len(audio) < SR * 20:
             continue
-        return audio, dict(video_id=vid, music=music, yt_title=info.get("title"),
+        return audio, dict(video_id=vid, music=kind == "music", exact=kind == "exact", yt_title=info.get("title"),
                            yt_duration=float(info.get("duration") or 0))
     if transient:
         raise RuntimeError(why)
@@ -361,20 +397,22 @@ def _misses() -> dict:
 
 def recently_missed(key: str) -> bool:
     m = _misses().get(key)
-    return bool(m) and time.time() - m.get("t", 0) < RETRY_DAYS * 86400
+    return bool(m) and m.get("v", 1) >= MISS_V and time.time() - m.get("t", 0) < RETRY_DAYS * 86400
 
 
 def _remember_miss(key: str, why: str):
     with _miss_lock:
         m = _misses()
-        m[key] = dict(t=time.time(), why=why)
+        m[key] = dict(t=time.time(), why=why, v=MISS_V)
         os.makedirs(BASE, exist_ok=True)
         json.dump(m, open(MISS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
 
 
 # ----------------------------------------------------------------------------- the job
-def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn):
+def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn, video=None):
     """Find, download, check and learn the full song; save it like a heard song.
+    video: (channel, video title) when a video page plays it (YouTube in a browser): that very
+    video is looked for first, and learned without the preview check (it IS what's playing).
     Returns (ok, message). Runs in the worker process (see FullSongWorker)."""
     from concurrent.futures import ThreadPoolExecutor
     from .learn import save_song, song_file
@@ -385,7 +423,7 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
     # preview is in, its onset curve (the analyzer replay over 30 s)
     ex = ThreadPoolExecutor(3)
     try:
-        cands = ex.submit(_candidates, artist, title)
+        cands = ex.submit(_candidates, artist, title, video, float(duration or 0))
         clf = ex.submit(classifier_fn)
         preview, pinfo, pe = None, {}, None
         try:
@@ -402,6 +440,8 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
             _remember_miss(key, info)
             return False, f"no full song: {info}"
         status("learning the whole song")
+        if info.get("exact"):                       # the playing video itself: nothing to check
+            preview, pe = None, None
         res, why = learn_full(key, display, audio, dur, clf.result(), online_fn(), preview,
                               pe.result() if pe is not None else None)
     finally:
@@ -481,7 +521,7 @@ def _child():
 
     try:
         ok, msg = prelearn(job["key"], job["artist"], job["title"], job["display"], job["duration"],
-                           lambda s: send(op="status", text=s), online, classifier)
+                           lambda s: send(op="status", text=s), online, classifier, job.get("video"))
     except Exception as e:
         ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
     send(op="done", ok=ok, msg=msg)
@@ -504,9 +544,10 @@ class FullSongWorker(threading.Thread):
     while it works. classifier: the app's GenreClassifier, only its model choice is used."""
 
     def __init__(self, key, artist, title, display_title, duration, classifier, online_fn, done_cb,
-                 status_cb=None):
+                 status_cb=None, video=None):
         super().__init__(daemon=True)
         self.key, self.artist, self.title, self.display = key, artist, title, display_title
+        self.video = list(video) if video else None   # (channel, video title) of a video page
         self.duration = float(duration or 0)
         self.genre_model = getattr(classifier, "kind", None) if getattr(classifier, "available", False) else None
         self.online_fn = online_fn
@@ -552,7 +593,7 @@ class FullSongWorker(threading.Thread):
         _procs[p] = self.key
         try:
             job = dict(key=self.key, artist=self.artist, title=self.title, display=self.display,
-                       duration=self.duration, genre_model=self.genre_model)
+                       duration=self.duration, genre_model=self.genre_model, video=self.video)
             p.stdin.write(json.dumps(job) + "\n")
             p.stdin.flush()
             for line in p.stdout:

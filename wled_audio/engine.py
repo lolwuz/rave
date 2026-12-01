@@ -13,7 +13,7 @@ from .analysis import Analyzer, Features
 from .audio import AudioCapture, AudioDevice
 from .director import Director
 from .genre import GenreWorker, GenreResult
-from .nowplaying import NowPlaying
+from .nowplaying import NowPlaying, song_identity
 from .output import WLEDTarget, resample
 from .screen import ScreenWorker
 from .learn import SongLearner
@@ -171,10 +171,15 @@ class Engine(threading.Thread):
         self._commands.append(fn)
 
     def _on_song(self, np_: NowPlaying):
-        # called from the now-playing thread: hand over to the engine thread
-        self._song_event = (np_.text.lower().strip(), np_.text, np_.artist, np_.title)
+        # called from the now-playing thread: hand over to the engine thread.
+        # The key and the shown title stay what the player says; the lookups (preview, genres,
+        # whole song) get the song's own artist and title (a YouTube page reports its channel
+        # and a title like "Artist - Song (Official Video)").
+        artist, song, video = song_identity(np_.artist, np_.title, np_.album)
+        self._song_event = (np_.text.lower().strip(), np_.text, artist, song,
+                            (np_.artist, np_.title) if video else None)
 
-    def _start_song(self, key: str, title: str, artist: str = "", song_title: str = ""):
+    def _start_song(self, key: str, title: str, artist: str = "", song_title: str = "", video=None):
         a = self.analyzer
         tr = self.genre.tracker
         if a:
@@ -204,7 +209,8 @@ class Engine(threading.Thread):
                 key, artist, song_title or title, title, self.nowplaying.duration, self.genre.classifier,
                 lambda: tr.online,
                 lambda k, ok, msg: setattr(self, "_full_event", (k, ok, msg)),
-                lambda k, s: k == self._song_key and setattr(self.learner, "full_status", s + "…")).start()
+                lambda k, s: k == self._song_key and setattr(self.learner, "full_status", s + "…"),
+                video=video).start()
         # what the music world says this artist is (cached after the first lookup)
         if key and artist and self.s.get("online_genres", True):
             self.online.lookup(artist, song_title or title, lambda info, k=key: self._on_online(k, info))

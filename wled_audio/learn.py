@@ -607,19 +607,27 @@ def save_song(result: dict):
 
 
 # ============================================================================= sync
-def _match(stored: np.ndarray, live: np.ndarray):
-    """Normalised cross-correlation of live against every offset in stored."""
+def _ncc(stored: np.ndarray, live: np.ndarray) -> np.ndarray:
+    """Normalised cross-correlation of live against every offset in stored (empty when it
+    doesn't fit)."""
     from scipy.signal import fftconvolve
     L = len(live)
     if len(stored) < L:
-        return 0, 0.0
+        return np.zeros(0)
     lz = (live - live.mean()) / (live.std() + 1e-9)
     c = fftconvolve(stored, lz[::-1], mode="valid")
     cs = np.concatenate([[0.0], np.cumsum(stored)])
     cs2 = np.concatenate([[0.0], np.cumsum(stored * stored)])
     mean = (cs[L:] - cs[:-L]) / L
     var = np.maximum((cs2[L:] - cs2[:-L]) / L - mean * mean, 1e-9)
-    r = c / (L * np.sqrt(var))
+    return c / (L * np.sqrt(var))
+
+
+def _match(stored: np.ndarray, live: np.ndarray):
+    """(offset, correlation) of the best place of live in stored."""
+    r = _ncc(stored, live)
+    if not len(r):
+        return 0, 0.0
     i = int(np.argmax(r))
     return i, float(r[i])
 
@@ -636,6 +644,8 @@ class SongSync:
     on a single bad match."""
 
     WIN = 500          # 5 s of live onset curve
+    NEAR = 12          # +-0.12 s around the clock: "where we are", not a jump
+    MARGIN = 0.06      # how much better a match elsewhere must be than the clock's own spot
 
     def __init__(self, song: LearnedSong):
         self.song = song
@@ -704,16 +714,31 @@ class SongSync:
             if b - a < L + 10:
                 self._miss()
                 return
-            off, r = _match(st[a:b], live)
-            off += a
+            rc = _ncc(st[a:b], live)
+            i = int(np.argmax(rc))
+            off, r = i + a, float(rc[i])
+            # a fast steady beat, or a riff repeating every bar, matches one beat or bar away
+            # nearly as well as in the right place: the clock's own spot wins unless the other
+            # one is clearly better
+            ci = centre - a
+            lo, hi = max(0, ci - self.NEAR), min(len(rc), ci + self.NEAR + 1)
+            if lo < hi:
+                j = lo + int(np.argmax(rc[lo:hi]))
+                if rc[j] >= 0.5 and rc[j] >= r - self.MARGIN:
+                    off, r = j + a, float(rc[j])
             need = 0.5
-        else:                                              # global search
-            off, r = _match(st, live)
-            need = 0.62
-        if r < need:
-            if cur is not None and self.media is None:    # audio only: maybe we sit on the wrong spot
+            if r >= need and abs(off - centre) > self.NEAR:
+                # a jump: the window may only hold a beat / bar repeat of a farther spot (after a
+                # buffering stall or with a recording that starts differently): look at all of it
                 goff, gr = _match(st, live)
-                if gr >= 0.62:
+                if gr > r + self.MARGIN:
+                    off, r = goff, gr
+        else:                                              # global search
+            off, r, need = self._far(st, live, cur)
+        if r < need:
+            if cur is not None:                            # maybe we sit on the wrong spot: look everywhere
+                goff, gr, gneed = self._far(st, live, cur)  # (with a player position too, at once: a
+                if gr >= gneed:                            # stall shouldn't wait 3 s per try)
                     self._propose(self.song.pos0 + (goff + L) / HOP_RATE - cur, cur, now)
                     return
             self._miss()
@@ -742,6 +767,28 @@ class SongSync:
             self._propose(d, cur, now)
         self.conf = 0.7 * self.conf + 0.3 * min(1.0, r + 0.2)
         self.lost = 0
+
+    def _far(self, st: np.ndarray, live: np.ndarray, cur):
+        """(offset, correlation, correlation needed) of the best place of live in the whole song.
+        Anywhere in the song a match needs strong evidence (a riff or chorus comes back); with a
+        player position, a spot within a few seconds of it is believable on less (a browser's
+        position runs on through a buffering stall; a recording may start a bit differently)."""
+        rc = _ncc(st, live)
+        if not len(rc):
+            return 0, 0.0, 1.0
+        i = int(np.argmax(rc))
+        if rc[i] >= 0.62 or cur is None or self.media is None:
+            return i, float(rc[i]), 0.62
+        centre = int(round((cur - self.song.pos0) * HOP_RATE)) - self.WIN
+        lo, hi = max(0, centre - 5 * HOP_RATE), min(len(rc), centre + 5 * HOP_RATE + 1)
+        if lo >= hi:
+            return i, float(rc[i]), 0.62
+        j = lo + int(np.argmax(rc[lo:hi]))
+        # ...but a bar repeat sits there too: only when it is clearly better than the clock's own
+        # spot (in a quieter passage the right spot can dip under the bar for a moment)
+        c0, c1 = max(0, centre - self.NEAR), min(len(rc), centre + self.NEAR + 1)
+        here = float(rc[c0:c1].max()) if c0 < c1 else -1.0
+        return j, float(rc[j]), max(0.5, here + 0.15)
 
     def _propose(self, d: float, cur: float, now: float):
         """A jump of d seconds is accepted only when three matches in a row agree on it."""
