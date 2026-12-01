@@ -47,20 +47,30 @@ A Windows 11 app that stays out of the way of the light it makes.
 - **Type.** Segoe UI Variable for text, **Space Grotesk** for headings and BPM, **Geist Mono** for live numbers so they don't jitter. Both fonts ship with the app.
 - **Icon.** The R of RAVE as one glowing LED strip, drawn for every size from the tray (16 px) up.
 
-## Quick start
+## Install
+
+Download **RAVE-Setup-&lt;version&gt;.exe** from the [latest release](https://github.com/lolwuz/rave/releases/latest) and run it. No Python and no admin rights needed: RAVE installs for your user, with a Start menu shortcut and an uninstaller. Tick **OpenRGB** in the setup to also install it (asks for admin), so your PC's RGB can join the show.
+
+Windows may show a SmartScreen warning because the installer isn't code-signed: choose **More info → Run anyway**.
+
+Then:
+
+1. **Devices:** pick your audio output and press **Find WLEDs**.
+2. Choose **Screen**, **Music** or **Off** in the title bar.
+3. The genre model downloads from **Settings → Genre model** (18 MB) if it isn't there yet.
+
+Needs Windows 10/11 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).
+
+## Run from source
 
 ```powershell
 pip install -r requirements.txt
 python RAVE.pyw
 ```
 
-1. **Devices:** pick your audio output and press **Find WLEDs**.
-2. Choose **Screen**, **Music** or **Off** in the title bar.
-3. The genre model downloads from **Settings → Genre model** (18 MB) if it isn't there yet.
+Needs Python 3.13. For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
 
-Needs Windows 10/11, Python 3.13 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).
-
-For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
+To build the installer yourself: `pip install pyinstaller`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. The setup lands in `installer\Output\`.
 
 ## More
 

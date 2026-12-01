@@ -496,7 +496,10 @@ def _child():
             out.flush()
 
     replies: queue.Queue = queue.Queue()
-    job = json.loads(inp.readline())
+    first = inp.readline()
+    if not first.strip():                    # parent gone before sending a job: nothing to do
+        return
+    job = json.loads(first)
 
     def read():
         for line in inp:
@@ -587,7 +590,10 @@ class FullSongWorker(threading.Thread):
         if sys.platform == "win32":                  # no console window; leave the CPU to the show
             flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         err = tempfile.TemporaryFile()
-        p = subprocess.Popen([sys.executable, "-c", _CHILD, _ROOT], stdin=subprocess.PIPE,
+        # packaged RAVE.exe has no Python to run "-c" with: it starts itself in worker mode
+        cmd = [sys.executable, "--fullsong-child"] if getattr(sys, "frozen", False) \
+            else [sys.executable, "-c", _CHILD, _ROOT]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=err, creationflags=flags,
                              cwd=_ROOT, text=True, encoding="utf-8")
         _procs[p] = self.key

@@ -18,6 +18,8 @@ def _pythonw() -> str:
 
 
 def command() -> str:
+    if getattr(sys, "frozen", False):          # installed RAVE.exe
+        return f'"{sys.executable}" --tray'
     return f'"{_pythonw()}" "{LAUNCHER}" --tray'
 
 

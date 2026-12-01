@@ -2,3 +2,9 @@
 models/
 __pycache__/
 *.pyc
+
+# installer build output
+build/
+dist/
+installer/Output/
+installer/version_info.txt
