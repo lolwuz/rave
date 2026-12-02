@@ -7,7 +7,7 @@ import sys
 import time
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient)
 from PySide6.QtGui import QAction, QActionGroup
@@ -507,87 +507,6 @@ class Card(SimpleCardWidget):
         p.drawPath(path)
 
 
-class StripGlow:
-    """A faint glow behind the LED strip card, as if the strip lights the wall
-    behind it. Colours follow the strip, smoothed so the glow breathes instead of
-    flickering. The rest of the window keeps the plain (OLED-dark) background.
-
-    The glow is rendered once at its exact device-pixel size (with a little
-    dithering against banding) and then blitted 1:1. Scaling a small image at
-    paint time would resample differently for every partial repaint (the strip
-    and spectrum repaint their own rects 60x a second) and show up as tiles."""
-    SEG = 12                       # colour segments along the strip
-    MX, MY = 80, 70                # how far the glow reaches past the strip card (px)
-
-    def __init__(self):
-        self.cols = np.zeros((self.SEG, 3), np.float32)
-        self.rect = QRect()
-        self._img = None           # rendered glow (QImage) for the current colours / size
-        self._shape_key = None
-        self._shape = None         # alpha-only fade mask, depends only on the size
-        self._mbuf = None
-        rng = np.random.default_rng(7)
-        self._dither = (rng.random((64, 64), dtype=np.float32) - 0.5) / 255.0
-
-    def set_frame(self, frame) -> bool:
-        """Feed the current LED colours (uint8 n x 3). True when the glow changed visibly."""
-        seg = np.array([c.mean(axis=0) for c in np.array_split(frame.astype(np.float32) / 255.0, self.SEG)])
-        new = self.cols + (seg - self.cols) * 0.2            # ~0.5 s smoothing at 10 Hz
-        if np.abs(new - self.cols).max() < 0.015 and self._img is not None:
-            return False
-        self.cols = new.astype(np.float32)
-        self._img = None
-        return True
-
-    def place(self, strip_rect: QRect) -> QRect:
-        """Where the glow goes for a strip card at strip_rect (window coordinates)."""
-        self.rect = strip_rect.adjusted(-self.MX, -self.MY, self.MX, self.MY)
-        return self.rect
-
-    def _mask(self, W: int, H: int, dark: bool) -> QImage:
-        """Alpha-only fade shape (soft top / bottom, tapered ends), dithered against banding.
-        Depends only on the size, so it is built once and reused."""
-        key = (W, H, dark)
-        if self._shape_key != key:
-            yy = np.linspace(-1, 1, H, dtype=np.float32)[:, None]
-            xx = np.linspace(-1, 1, W, dtype=np.float32)[None, :]
-            shape = np.exp(-0.5 * (yy / 0.38) ** 2) * np.clip((1 - np.abs(xx)) / 0.18, 0, 1)
-            shape *= (0.2 if dark else 0.14) * 255
-            dith = np.tile(self._dither * 255, (H // 64 + 1, W // 64 + 1))[:H, :W]
-            self._mbuf = np.ascontiguousarray(np.clip(shape + dith + 0.5, 0, 255).astype(np.uint8))
-            self._shape = QImage(self._mbuf.data, W, H, W, QImage.Format_Alpha8)
-            self._shape_key = key
-        return self._shape
-
-    def _render(self, dpr: float, dark: bool) -> QImage:
-        W = max(2, round(self.rect.width() * dpr))
-        H = max(2, round(self.rect.height() * dpr))
-        img = QImage(W, H, QImage.Format_ARGB32_Premultiplied)
-        img.fill(Qt.transparent)
-        p = QPainter(img)
-        g = QLinearGradient(0, 0, W, 0)
-        for k, c in enumerate(self.cols):
-            lum = float(c.max())
-            c = c / max(lum, 1e-3) * 255                        # keep the hue ...
-            g.setColorAt(k / (self.SEG - 1), QColor(int(c[0]), int(c[1]), int(c[2]), int(255 * lum ** 0.5)))   # ... soften the level
-        p.fillRect(0, 0, W, H, g)
-        p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        p.drawImage(0, 0, self._mask(W, H, dark))
-        p.end()
-        img.setDevicePixelRatio(dpr)
-        return img
-
-    def paint(self, p: QPainter, dpr: float):
-        if self.rect.isEmpty() or float(self.cols.max()) < 0.02:
-            return
-        dark = isDarkTheme()
-        key = (self.rect.size(), dpr, dark)
-        if self._img is None or getattr(self, "_img_key", None) != key:
-            self._img = self._render(dpr, dark)
-            self._img_key = key
-        p.drawImage(self.rect.topLeft(), self._img)        # 1:1 blit, no resampling
-
-
 class Page(ScrollArea):
     def __init__(self, name: str, title: str | None, parent=None, top_align=True):
         super().__init__(parent)
@@ -643,7 +562,6 @@ class MainWindow(FluentWindow):
         self.resize(1240, 900)
         self.setMinimumSize(960, 660)
 
-        self.glow = StripGlow()
         self.home = Page("home", None, self, top_align=False)
         self.devices_page = Page("devices", "Devices", self)
         self.lights_page = Page("lights", "Lights", self)
@@ -651,7 +569,6 @@ class MainWindow(FluentWindow):
         self.screen_page = Page("screen", "Screen", self)
         self.vis_page = VisualizerPage(self.settings, self)
         self._build_home()
-        self.home.verticalScrollBar().valueChanged.connect(lambda *_: self._update_glow())
         self._build_devices()
         self._build_lights()
         self._build_settings()
@@ -677,21 +594,6 @@ class MainWindow(FluentWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(16)
-
-    def paintEvent(self, e):
-        super().paintEvent(e)
-        p = QPainter(self)
-        p.setClipRegion(e.region())
-        if self.stackedWidget.currentWidget() is self.home:
-            self.glow.paint(p, self.devicePixelRatioF())
-
-    def _update_glow(self, frame=None):
-        card = self.leds.parentWidget()
-        old = QRect(self.glow.rect)
-        new = self.glow.place(QRect(card.mapTo(self, card.rect().topLeft()), card.size()))
-        changed = self.glow.set_frame(frame) if frame is not None else False
-        if changed or new != old:
-            self.update(old.united(new))
 
     # --------------------------------------------------------------------- home
     def _build_home(self):
@@ -1616,8 +1518,6 @@ class MainWindow(FluentWindow):
             # slight lift so dark palettes stay readable on the dark Mica background
             lift = lambda fr: (np.power(fr / 255.0, 0.8) * 255).astype(np.uint8)
             self.leds.set_frame(lift(frame), None if ftop is None else lift(ftop))
-            if self._tick_n % 6 == 3:            # glow behind the strip card at ~10 Hz
-                self._update_glow(frame)
             cols = pal(np.arange(24) / 24 * 0.7 + d.shift) * 255
             self.spectrum.set_data(f.bands, [QColor(int(c[0]), int(c[1]), int(c[2])) for c in cols],
                                    f.beat, f.kick)

@@ -41,7 +41,7 @@
 A Windows 11 app that stays out of the way of the light it makes.
 
 - **Follows Windows.** Light or dark mode, your accent colour and the Mica window background, like the Settings app.
-- **Glass, not glare.** Frosted cards with a fine light edge. The background stays dark (kind to OLED screens); only the LED strip casts a soft glow behind its card, in the colours it is showing right now.
+- **Glass, not glare.** Frosted cards with a fine light edge. The background stays dark (kind to OLED screens).
 - **The strip as it really looks.** LEDs sit in a frosted diffuser channel, with light spilling along it. The song map and spectrum use the same glassy style.
 - **Calm, clear status.** Single-colour line icons instead of emoji, and small status pills (green: in sync, accent: learning, amber: finding the position).
 - **Type.** Segoe UI Variable for text, **Space Grotesk** for headings and BPM, **Geist Mono** for live numbers so they don't jitter. Both fonts ship with the app.
