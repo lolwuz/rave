@@ -375,7 +375,11 @@ class Ambilight:
         area_col = area[zidx]
         return 1.0 - strength * neutral * (1.0 - area_col)[None, :]
 
-    def process(self, lin: np.ndarray, n: int, s: dict, dt: float, aspect: float = 16 / 9) -> np.ndarray:
+    def process(self, lin: np.ndarray, n: int, s: dict, dt: float, aspect: float = 16 / 9,
+                part=None, detect: bool = True) -> np.ndarray:
+        """part: (a, b), the stretch of this edge the strip covers, as fractions of the screen's
+        width (bottom, top) or height (left, right); None = the Screen page's start / end.
+        detect=False: use the black bars (self.bar) another sampler measured."""
         depth = s.get("screen_depth", 0.12)
         span = None
         if self.edge in ("left", "right"):
@@ -388,7 +392,11 @@ class Ambilight:
             lo = int(np.searchsorted(self.rows, self.bar + pad))
             hi = int(np.searchsorted(self.rows, self.limit - self.bar - pad))
             lo = min(lo, len(self.rows) - 1)
-            span = (lo, max(lo + 1, hi))
+            hi = max(lo + 1, hi)
+            if part is not None:                         # the strip covers part of the side
+                lo, hi = (int(np.clip(np.searchsorted(self.rows, v), lo, hi)) for v in part)
+                hi = max(lo + 1, hi)
+            span = (lo, hi)
             sel = None
         elif self.edge == "top":
             # letterbox bars are symmetric: the bottom strip's detected bar is used (self.bar set by the worker)
@@ -397,7 +405,9 @@ class Ambilight:
             if not sel.any():
                 sel[0] = True
         else:
-            if s.get("screen_blackbars", True):
+            if not detect:
+                pass
+            elif s.get("screen_blackbars", True):
                 self._detect_bar(lin, 0.0025)
             else:
                 self.bar = 0.0
@@ -411,7 +421,8 @@ class Ambilight:
         else:
             band = lin[sel]                                  # (r, cols, 3)
             cols = band.shape[1]
-            span = (s.get("screen_hstart", 0.0) * cols, s.get("screen_hend", 1.0) * cols)
+            h0, h1 = part if part is not None else (s.get("screen_hstart", 0.0), s.get("screen_hend", 1.0))
+            span = (h0 * cols, h1 * cols)
         edges = np.linspace(span[0], span[1], n + 1).astype(int)
         edges = np.clip(edges, 0, cols)
         if s.get("screen_tame_white", True):
@@ -436,12 +447,35 @@ class Ambilight:
             grey = zone @ np.array([0.2126, 0.7152, 0.0722], np.float32)
             zone = np.clip(grey[:, None] + (zone - grey[:, None]) * sat, 0, 1)
 
+        # dark scenes: shadows fall away faster than the picture, so a dark film gives a dark
+        # room instead of a grey glow (bright scenes are barely touched: 10 % grey keeps ~90 %)
+        dark = float(s.get("screen_dark", 0.7))
+        if dark > 0:
+            lum = zone @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+            zone = zone * (lum / (lum + 0.016 * dark))[:, None]
+
         # smoothing (HyperHDR 'linear' style, time constant in ms)
         tau = max(0.001, s.get("screen_smooth_ms", 150) / 1000.0 / 3.0)
+        calm = float(s.get("screen_calm", 0.6))
         if self.out is None or len(self.out) != n:
             self.out = zone
-        else:
+        elif calm <= 0:
             self.out = self.out + (zone - self.out) * min(1.0, dt / tau)
+        else:
+            # steady light: film grain, compression noise and small movements change a zone a
+            # little, a cut or an explosion changes it a lot. Small changes (relative to how
+            # bright the zone is) glide in slowly, big ones keep the speed set above; and
+            # neighbouring LEDs share a little, so single LEDs don't twinkle on their own.
+            if n >= 3:
+                z = zone.copy()
+                z[1:-1] = zone[1:-1] * (1 - 0.5 * calm) + (zone[:-2] + zone[2:]) * (0.25 * calm)
+                zone = z
+            change = np.abs(zone - self.out).max(axis=1)
+            rel = change / (np.maximum(zone, self.out).max(axis=1) + 0.03)
+            fast = self._smooth(rel, 0.06, 0.3)
+            slow_tau = tau * (1.0 + 10.0 * calm) + 0.15 * calm
+            t_eff = slow_tau + (tau - slow_tau) * fast
+            self.out = self.out + (zone - self.out) * np.minimum(1.0, dt / t_eff)[:, None]
         # preview of what was sampled (sRGB-ish, downsized)
         self.band_img = np.clip(band.mean(axis=0), 0, 1) ** (1 / 2.2)
         return self.out
@@ -458,9 +492,9 @@ class ScreenWorker(threading.Thread):
         self.running = True
         self.frame: np.ndarray | None = None
         self.frame_top: np.ndarray | None = None      # for a strip mounted above (follows the top edge)
-        self.frames: dict = {}                        # screen edge -> frame, for every edge a strip sits at
+        self.strip_frames: dict = {}                  # host -> frame: every strip, read where it hangs
         self.amb_top = Ambilight("top")
-        self.amb_side = {e: Ambilight(e) for e in ("left", "right")}
+        self.amb_strip: dict = {}                     # host -> its own sampler (own length, own smoothing)
         self.lock = threading.Lock()
         self.fps = 0.0
         self.status = "idle"
@@ -491,12 +525,13 @@ class ScreenWorker(threading.Thread):
             try:
                 # the bottom rows are always read (black bars are measured there); the top rows and
                 # the full-height rows for the sides only when a strip sits at that edge
-                edges = set(getattr(self.engine, "screen_edges", ()) or ())
+                strips = list(getattr(self.engine, "screen_strips", ()) or ())   # (host, edge, a, b, leds)
+                edges = {st[1] for st in strips}
                 blocks = []
                 if "top" in edges:
                     blocks.append(("top", self.amb_top.rows))
                 if edges & {"left", "right"}:
-                    blocks.append(("side", self.amb_side["left"].rows))
+                    blocks.append(("side", Ambilight("left").rows))
                 blocks.append(("bottom", self.amb.rows))
                 got = self.grabber.grab(np.concatenate([r for _, r in blocks]), timeout_ms=15)
                 if got is not None:
@@ -528,14 +563,23 @@ class ScreenWorker(threading.Thread):
                 if "top" in part:
                     self.amb_top.bar = self.amb.bar
                     out["top"] = drive(self.amb_top.process(part["top"], n, s, dt))
-                if "side" in part:
-                    w, h = self.grabber.size
-                    for e in edges & {"left", "right"}:
-                        a = self.amb_side[e]
-                        a.bar, a.limit = self.amb.bar, self.amb.limit
-                        out[e] = drive(a.process(part["side"], n, s, dt, w / max(h, 1)))
+                # every strip: its own stretch of its own edge, at its own length
+                w, h = self.grabber.size
+                per = {}
+                for host, edge, a0, b0, leds in strips:
+                    block = "side" if edge in ("left", "right") else edge
+                    if block not in part or not leds:
+                        continue
+                    amb = self.amb_strip.get(host)
+                    if amb is None or amb.edge != edge:
+                        amb = self.amb_strip[host] = Ambilight(edge)
+                    amb.bar, amb.limit = self.amb.bar, self.amb.limit
+                    per[host] = drive(amb.process(part[block], int(leds), s, dt, w / max(h, 1),
+                                                  part=(a0, b0), detect=False))
+                for host in [k for k in self.amb_strip if k not in per]:
+                    del self.amb_strip[host]
                 with self.lock:
-                    self.frames = out
+                    self.strip_frames = per
                     self.frame = out["bottom"]
                     self.frame_top = out.get("top")
             if now - t0 >= 1.0:

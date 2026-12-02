@@ -29,6 +29,7 @@ from .palettes import PALETTES
 from .songmap import SongMap, fmt_time
 from .theme import ROLE_NAMES
 from .visualizer import VisualizerPage
+from .layout_editor import StripLayout
 
 SECTION_TXT = {"quiet": "Silence", "normal": "Groove", "breakdown": "Breakdown", "build": "Build-up", "drop": "Drop"}
 # small coloured status dots for rich-text labels (online / offline / connecting)
@@ -929,6 +930,17 @@ class MainWindow(FluentWindow):
         self.scr_status = card_with("INFO", "Capture", "Off")
         g.addSettingCard(self.scr_status)
 
+        # where the strips hang around the screen: drag them into place
+        lay_card = Card("Strip layout", pg.view, spacing=6)
+        lay_card.box.addWidget(CaptionLabel("Where each strip hangs around the screen. The bars show the light "
+                                            "the strips get right now.", lay_card))
+        self.strip_layout = StripLayout(lay_card)
+        self.strip_layout.setFixedHeight(300)
+        self.strip_layout.moved.connect(self._strip_moved)
+        lay_card.box.addWidget(self.strip_layout)
+        lay_card.setFixedHeight(372)         # ExpandLayout uses the widget's own height
+        pg.vbox.addWidget(lay_card)
+
         prev_card = Card("Capture area", pg.view, spacing=6)
         prev_card.box.addWidget(CaptionLabel("Bottom of the screen, and the LED strip it drives (live)", prev_card))
         self.band_prev = BandPreview(prev_card)
@@ -974,6 +986,10 @@ class MainWindow(FluentWindow):
                                     "colour and HDR highlights still shine", self.tame_sw))
         for args in (("SPEED_HIGH", "Smoothing", "Softens fast changes (your HyperHDR uses 150 ms)",
                       "screen_smooth_ms", 0, 600, 1, "{:.0f} ms"),
+                     ("SPEED_OFF", "Steady light", "Calms flicker from film grain and small movements; "
+                      "cuts and explosions stay fast", "screen_calm", 0, 100, 0.01, "{:.0%}"),
+                     ("BRIGHTNESS", "Dim dark scenes", "A dark film gives a dark room instead of a grey glow",
+                      "screen_dark", 0, 100, 0.01, "{:.0%}"),
                      ("PALETTE", "Saturation", "Make the screen colours richer", "screen_sat", 50, 200, 0.01,
                       "{:.0%}"),
                      ("BRIGHTNESS", "Gamma", "Lower = brighter shadows (your HyperHDR uses 1.5)", "screen_gamma",
@@ -1320,6 +1336,17 @@ class MainWindow(FluentWindow):
             if t.host == card.host:
                 t.position = key
 
+    def _strip_moved(self, host, edge, a, b, mirror):
+        """A strip was dragged in the layout editor (Screen page)."""
+        st = self.settings
+        st.setdefault("edges", {})[host] = edge
+        st.setdefault("spans", {})[host] = [round(a, 4), round(b, 4)]
+        st.setdefault("mirrors", {})[host] = bool(mirror)
+        for t in self.engine.targets:
+            if t.host == host:
+                t.edge, t.span, t.mirror = edge, (a, b), bool(mirror)
+        self._update_strip_cards()
+
     def _set_edge(self, card, idx):
         if not card.host:
             return
@@ -1602,6 +1629,14 @@ class MainWindow(FluentWindow):
             st = self.settings
             self.band_prev.set_data(e.screen.amb.band_img, frame / 255.0, st.get("screen_hstart", 0.0),
                                     st.get("screen_hend", 1.0), st.get("screen_reverse", False))
+            if self._tick_n % 6 == 0:            # the strip layout at ~10 Hz
+                items = []
+                for t in e.targets:
+                    a, b = e.span_of(t)
+                    items.append(dict(host=t.host, name=t.name if t.online else t.host, n=t.n, edge=e.edge_of(t),
+                                      a=a, b=b, mirror=bool(t.mirror)))
+                sw, sh = e.screen.grabber.size
+                self.strip_layout.set_items(items, dict(e.strip_preview), sw / sh if sw and sh else None)
         if not resizing and self._tick_n % 6 == 0:   # text at ~10 Hz keeps the layout calm
             self._refresh_text(f, pal)
 

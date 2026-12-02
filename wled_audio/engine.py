@@ -32,6 +32,7 @@ DEFAULTS = dict(
     edges={},                     # host -> edge of the screen the strip sits at (Screen mode):
                                   # "bottom" | "top" | "left" | "right" ("" = from its place in the show)
     mirrors={},                   # host -> True: the strip runs the other way (LED 1 at the far end)
+    spans={},                     # host -> [start, end]: the stretch of its screen edge the strip covers (0..1)
     layers=True,                  # layered looks: a wash under beams, hi-hat / snare accents on top
     stereo=True,                  # the side the sound is on gets more light
     rgbw_white=False,             # RGBW strips: drive the white LEDs from RAVE (WLED auto-white: None)
@@ -69,6 +70,8 @@ DEFAULTS = dict(
     screen_taskbar=True,          # ignore the Windows taskbar while it is visible
     screen_tame_white=True,       # white text / UI barely lights the strip; bright scenes still do
     screen_smooth_ms=150,
+    screen_calm=0.6,              # steady light: small changes (grain, noise) glide in slowly; 0 = off
+    screen_dark=0.7,              # dim dark scenes: shadows fall away faster than the picture; 0 = off
     screen_sat=1.15,
     screen_gamma=1.5,             # like HyperHDR's gamma (your HyperHDR uses 1.5)
 )
@@ -121,6 +124,7 @@ class Engine(threading.Thread):
         self.lead = 0.0
         self._pulse = 0.0
         self._pan = self._pan_slow = 0.0
+        self.strip_preview: dict = {}     # host -> the frame it was last sent (for the layout editor)
         self.running = True
         self.lock = threading.Lock()
         self.frame = np.zeros((self.n, 3), np.uint8)
@@ -173,6 +177,8 @@ class Engine(threading.Thread):
             t.position = pos.get(t.host, "bottom" if i == 0 else "mirror")
             t.edge = self.s.get("edges", {}).get(t.host, "")
             t.mirror = bool(self.s.get("mirrors", {}).get(t.host, False))
+            sp = self.s.get("spans", {}).get(t.host)
+            t.span = (float(sp[0]), float(sp[1])) if sp and len(sp) == 2 and sp[1] > sp[0] else None
             t.use_white = bool(self.s.get("rgbw_white", False))
 
         def done(t):
@@ -189,9 +195,19 @@ class Engine(threading.Thread):
         edge for a truss strip and the bottom edge for every other."""
         return t.edge or ("top" if t.position == "top" else "bottom")
 
+    def span_of(self, t) -> tuple:
+        """The stretch of its screen edge a strip covers: where it was dragged to, else the
+        Screen page's start / end for a strip under or above the screen and all of a side."""
+        if t.span:
+            return t.span
+        if self.edge_of(t) in ("bottom", "top"):
+            return (self.s.get("screen_hstart", 0.0), self.s.get("screen_hend", 1.0))
+        return (0.0, 1.0)
+
     @property
-    def screen_edges(self) -> set:
-        return {self.edge_of(t) for t in self.targets}
+    def screen_strips(self) -> list:
+        """(host, edge, start, end, LEDs) of every strip, for the screen capture."""
+        return [(t.host, self.edge_of(t), *self.span_of(t), t.n) for t in self.targets if t.n]
 
     def do(self, fn):
         """Run fn on the engine thread (UI buttons), avoiding races with rendering."""
@@ -419,12 +435,14 @@ class Engine(threading.Thread):
         # screen capture as the light source (ambient light), optionally driven by the music
         source = self.s.get("source", "music")
         scr = scr_top = None
-        sides = {}                            # Screen mode: one frame per screen edge a strip sits at
+        sides = {}                            # Screen mode: every strip's own frame, read where it hangs
         if source in ("screen", "both"):
             with self.screen.lock:
-                sides = dict(self.screen.frames)
-            sides = {e: (x if len(x) == len(img) else resample(x, len(img))) for e, x in sides.items()}
-            scr, scr_top = sides.get("bottom"), sides.get("top")
+                scr, scr_top, sides = self.screen.frame, self.screen.frame_top, dict(self.screen.strip_frames)
+            if scr is not None and len(scr) != len(img):
+                scr = resample(scr, len(img))
+            if scr_top is not None and len(scr_top) != len(img):
+                scr_top = resample(scr_top, len(img))
         if scr is not None:
             if scr_top is None:
                 scr_top = scr
@@ -433,10 +451,9 @@ class Engine(threading.Thread):
                     self._pulse = 1.0
                 self._pulse *= float(np.exp(-dt / 0.18))
                 dyn = 0.4 + 0.6 * min(1.0, f.volume * 1.2) if not f.silent else 0.55
-                sides = {e: np.clip(x * dyn * (1.0 + (0.25 if e == "top" else 0.4) * self._pulse), 0, 1)
-                         for e, x in sides.items()}
-                img = sides["bottom"]
-                top = sides.get("top", np.clip(scr_top * dyn * (1.0 + 0.25 * self._pulse), 0, 1))
+                sides = {h: np.clip(x * dyn * (1.0 + 0.4 * self._pulse), 0, 1) for h, x in sides.items()}
+                img = np.clip(scr * dyn * (1.0 + 0.4 * self._pulse), 0, 1)
+                top = np.clip(scr_top * dyn * (1.0 + 0.25 * self._pulse), 0, 1)
             else:
                 img, top = scr, scr_top
             idle_look = False                 # the screen decides; no silence handling
@@ -462,11 +479,10 @@ class Engine(threading.Thread):
         img, top = post(img), post(top)
         out = {"main": self._quantize(img, 0), "top": self._quantize(top, 1),
                "back": self._quantize(post(back), 2) if back is not None else None}
-        for e in ("left", "right"):           # bottom and top are the main and top frames
-            if e in sides:
-                out[e] = self._quantize(post(sides[e]), e)
-        if sides:
-            out["bottom"], out["screen"] = out["main"], True
+        for h, x in sides.items():
+            out["s:" + h] = self._quantize(post(x), "s:" + h)
+        if scr is not None:
+            out["screen"] = True
 
         # optional delay so the light lines up with laggy (wireless) speakers
         # the learned show is already shifted; live mode can only delay (never predict) except beats
@@ -489,8 +505,10 @@ class Engine(threading.Thread):
         if self.sending:
             for t in self.targets:
                 fr, half = frame["main"], len(frame["main"]) // 2
-                if frame.get("screen"):                  # Screen mode: the edge of the screen it sits at
-                    fr = frame.get(self.edge_of(t), fr)
+                if frame.get("screen"):                  # Screen mode: the part of the screen it hangs at
+                    fr = frame.get("s:" + t.host)
+                    if fr is None:                       # not captured yet (its length is still unknown)
+                        fr = frame["top"] if self.edge_of(t) == "top" else frame["main"]
                 elif t.position == "top":
                     fr = frame["top"]
                 elif t.position == "behind" and frame["back"] is not None:
@@ -499,6 +517,7 @@ class Engine(threading.Thread):
                     fr = fr[:half]                       # sweeps travel from one onto the other
                 elif t.position == "right" and half:
                     fr = fr[half:]
+                self.strip_preview[t.host] = fr
                 if t.mirror:                             # mounted the other way round
                     fr = fr[::-1]
                 t.send(fr if t.n in (None, len(fr)) else resample(fr.astype(np.float32), t.n).astype(np.uint8))
