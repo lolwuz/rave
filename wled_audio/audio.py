@@ -99,6 +99,7 @@ class AudioCapture:
         self.ring = RingBuffer(int(self.rate * seconds))
         self._seconds = seconds
         self.error: str | None = None
+        self.pan = 0.0             # stereo balance of the last ~60 ms: -1 left .. 1 right
 
     # ------------------------------------------------------------------ devices
     def list_devices(self) -> list[AudioDevice]:
@@ -155,11 +156,20 @@ class AudioCapture:
         self.rate = device.rate
         self.ring = RingBuffer(int(self.rate * self._seconds))
         channels = max(1, device.channels)
+        self.pan = 0.0
+        energy = [1e-9, 1e-9]      # smoothed left / right power
 
         def callback(data, frames, time_info, status):
             x = np.frombuffer(data, np.float32)
             if channels > 1:
-                x = x.reshape(-1, channels).mean(axis=1)
+                x = x.reshape(-1, channels)
+                if len(x):
+                    k = min(1.0, len(x) / (0.06 * self.rate))
+                    energy[0] += (float(np.mean(x[:, 0] ** 2)) - energy[0]) * k
+                    energy[1] += (float(np.mean(x[:, 1] ** 2)) - energy[1]) * k
+                    tot = energy[0] + energy[1]
+                    self.pan = (energy[1] - energy[0]) / tot if tot > 1e-8 else 0.0
+                x = x.mean(axis=1)
             self.ring.write(x)
             return (None, pyaudio.paContinue)
 

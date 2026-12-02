@@ -26,7 +26,12 @@ SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 DEFAULTS = dict(
     device="",                    # audio device name ("" = default speakers loopback)
     hosts="",                     # comma separated WLED hosts ("Find WLEDs" fills this in)
-    positions={},                 # host -> "bottom" (stage floor) | "top" (truss above) | "mirror"
+    # host -> "bottom" (stage floor) | "top" (truss above) | "mirror" | "left" / "right" (that
+    # half of the floor) | "behind" (soft backlight)
+    positions={},
+    layers=True,                  # layered looks: a wash under beams, hi-hat / snare accents on top
+    stereo=True,                  # the side the sound is on gets more light
+    rgbw_white=False,             # RGBW strips: drive the white LEDs from RAVE (WLED auto-white: None)
     brightness=0.85,
     pc_lights="follow",          # PC RGB through OpenRGB: follow | off | leave
     pc_lights_autostart=True,     # start OpenRGB (hidden, SDK server) when it isn't running
@@ -112,6 +117,7 @@ class Engine(threading.Thread):
         self.auto_lead = 0.0
         self.lead = 0.0
         self._pulse = 0.0
+        self._pan = self._pan_slow = 0.0
         self.running = True
         self.lock = threading.Lock()
         self.frame = np.zeros((self.n, 3), np.uint8)
@@ -138,6 +144,9 @@ class Engine(threading.Thread):
         d.lock_effect = s["lock_effect"]
         d.lock_palette = s["lock_palette"] or None
         d.strobe_ok = s["strobe"]
+        d.layers = bool(s.get("layers", True))
+        for t in self.targets:
+            t.use_white = bool(s.get("rgbw_white", False))
         if self.analyzer:
             self.analyzer.sensitivity = s["sensitivity"]
         self.genre.use_ai = s["use_ai"]
@@ -157,6 +166,7 @@ class Engine(threading.Thread):
         pos = self.s.get("positions", {})
         for i, t in enumerate(self.targets):
             t.position = pos.get(t.host, "bottom" if i == 0 else "mirror")
+            t.use_white = bool(self.s.get("rgbw_white", False))
 
         def done(t):
             if self.targets and t is self.targets[0] and t.n:
@@ -344,6 +354,12 @@ class Engine(threading.Thread):
                 self.director.set_scene(sc)
         a.feed(x)
         f = a.snapshot()
+        # stereo: where the sound is right now, against the mix's own average balance (a mix
+        # that leans left all song doesn't keep one side dim)
+        raw = self.capture.pan if self.s.get("stereo", True) and not f.silent else 0.0
+        self._pan_slow += (raw - self._pan_slow) * min(1.0, dt / 6.0)
+        self._pan += (float(np.clip((raw - self._pan_slow) * 2.5, -1.0, 1.0)) - self._pan) * min(1.0, dt / 0.08)
+        f.pan = self._pan
 
         # song learning: record / sync / play the learned map slightly ahead of time
         np_ = self.nowplaying
@@ -374,10 +390,14 @@ class Engine(threading.Thread):
 
         g: GenreResult = self.genre.tracker.result
         self.director.update(f, dt, g, silent_look=idle_look)
-        ctx = dict(speed=self.s["speed"])
+        # LED 1 on the right: left and right swap on that strip
+        ctx = dict(speed=self.s["speed"], pan=-f.pan if self.s.get("screen_reverse") else f.pan,
+                   pan_top=-f.pan if self.s.get("screen_reverse_top") else f.pan)
         self.director.has_top = any(t.position == "top" for t in self.targets)
+        has_back = self.director.has_back = any(t.position == "behind" for t in self.targets)
         img = self.director.render(f, dt, ctx)
         top = self.director.top_frame                 # truss layer (None without a top strip)
+        back = self.director.back_frame               # soft backlight (None without a strip behind)
 
         # screen capture as the light source (ambient light), optionally driven by the music
         source = self.s.get("source", "music")
@@ -402,6 +422,7 @@ class Engine(threading.Thread):
             else:
                 img, top = scr, scr_top
             idle_look = False                 # the screen decides; no silence handling
+            back = self.director.backlight(np.asarray(img, np.float32)) if has_back else None
         if top is None:
             top = img
 
@@ -416,7 +437,8 @@ class Engine(threading.Thread):
             return x
 
         img, top = post(img), post(top)
-        out = (self._quantize(img, 0), self._quantize(top, 1))
+        out = (self._quantize(img, 0), self._quantize(top, 1),
+               self._quantize(post(back), 2) if back is not None else None)
 
         # optional delay so the light lines up with laggy (wireless) speakers
         # the learned show is already shifted; live mode can only delay (never predict) except beats
@@ -438,7 +460,15 @@ class Engine(threading.Thread):
         self.pclights.push(img, self.sending)       # PC RGB plays along (or goes dark)
         if self.sending:
             for t in self.targets:
-                fr = frame[1] if t.position == "top" else frame[0]
+                fr, half = frame[0], len(frame[0]) // 2
+                if t.position == "top":
+                    fr = frame[1]
+                elif t.position == "behind" and frame[2] is not None:
+                    fr = frame[2]
+                elif t.position == "left" and half:      # two strips side by side form one stage:
+                    fr = fr[:half]                       # sweeps travel from one onto the other
+                elif t.position == "right" and half:
+                    fr = fr[half:]
                 t.send(fr if t.n in (None, len(fr)) else resample(fr.astype(np.float32), t.n).astype(np.uint8))
         with self.lock:
             self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma

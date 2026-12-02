@@ -1,6 +1,8 @@
 """Stream pixels to WLED over UDP (WLED realtime protocol, port 21324).
 
 DRGB (protocol 2) for up to 490 LEDs, DNRGB (protocol 4, chunked) above that.
+RGBW strips can get DRGBW (protocol 3, up to 367 LEDs) with the white taken out
+of the colour and sent to the white LEDs (opt-in, see WLEDTarget.use_white).
 The timeout byte makes WLED return to its own effect two seconds after we
 stop sending, so 'hand back to WLED' is simply: stop sending.
 """
@@ -22,7 +24,11 @@ class WLEDTarget:
         self.timeout_s = timeout_s
         self.n: int | None = None
         self.fps = 40.0
-        self.position = "bottom"        # bottom (stage floor) | top (truss above) | mirror
+        # bottom (stage floor) | top (truss above) | mirror | left / right (that half of the
+        # floor, so two strips form one wide stage) | behind (soft backlight)
+        self.position = "bottom"
+        self.rgbw = False               # the strip has white LEDs (from WLED's info)
+        self.use_white = False          # send the white part of each colour to them
         self.name = self.host
         self.online = False
         self.error = ""
@@ -35,6 +41,7 @@ class WLEDTarget:
                 info = json.load(r)
             self.n = int(info["leds"]["count"])
             self.fps = float(info["leds"].get("fps") or 40.0)
+            self.rgbw = bool(info["leds"].get("rgbw"))
             self.name = info.get("name", self.host)
             self.addr = (socket.gethostbyname(self.host), WLED_PORT)
             self.online = True
@@ -54,9 +61,16 @@ class WLEDTarget:
     def send(self, rgb: np.ndarray):
         if not self.online or self.addr is None:
             return
-        data = rgb.astype(np.uint8).tobytes()
         n = len(rgb)
         try:
+            if self.use_white and self.rgbw and n <= 367:
+                # what all three colours share is white: the white LEDs do it better (and a
+                # warm blinder becomes real white light with a warm tint on top)
+                c = rgb.astype(np.uint8)
+                w = c.min(axis=1, keepdims=True)
+                self.sock.sendto(bytes([3, self.timeout_s]) + np.hstack([c - w, w]).tobytes(), self.addr)
+                return
+            data = rgb.astype(np.uint8).tobytes()
             if n <= 490:
                 self.sock.sendto(bytes([2, self.timeout_s]) + data, self.addr)
             else:

@@ -8,6 +8,7 @@ like a lighting operator who programmed a show for every song.
 """
 from __future__ import annotations
 
+import math
 import random
 import time
 import zlib
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .analysis import Features
-from .effects import EFFECTS, Effect
+from .effects import EFFECTS, RNG, Effect, fbm
 from .genre import GenreResult
 from .palettes import PALETTES, Palette, resolve
 from .theme import ROLE_LEVEL, SongTheme, ThemeStore, group_palettes, make_theme, pick_effects, pick_palette
@@ -143,6 +144,22 @@ ROLE_ENERGY = {"": 0.2, "idle": 0.0, "intro": 0.2, "breakdown": 0.3, "verse": 0.
 PRESENCE = {"intro": 0.08, "verse": 0.16, "chorus": 0.2, "build": 0.16, "drop": 0.24, "breakdown": 0.06}
 KICK_ACCENT = {"verse": 0.08, "build": 0.12, "chorus": 0.18, "drop": 0.25}
 TOP_LEVEL = {"intro": 0.45, "verse": 0.6, "chorus": 1.0, "breakdown": 0.5, "build": 0.6, "drop": 1.0, "idle": 1.0}
+# The song's arc. Every chorus / drop gets a lift: 0 = the first one holds back, 1 = the ones in
+# between, 2 = the last one gets everything (a learned song knows which is which; live, the
+# third high point counts as the big one).
+PEAKS = ("chorus", "drop")
+LIFT_LEVEL = (0.88, 0.95, 1.0)            # dimmer
+LIFT_TOP = (0.75, 0.9, 1.0)               # truss
+LIFT_HIT = {"chorus": (0.45, 0.75, 1.0), "drop": (0.8, 1.0, 1.0)}     # blinder hit on the way in
+LIFT_ACCENT = (0.6, 0.85, 1.0)
+# hi-hat glitter and snare pops laid over washes and beams, per part (0 = none)
+ACCENTS = {"verse": 0.35, "build": 0.5, "chorus": 0.8, "drop": 1.0}
+
+
+def _mix(a: np.ndarray, b: np.ndarray, t) -> np.ndarray:
+    """Crossfade in linear light. Frames are in perceptual brightness; mixing those directly
+    makes the strip dip darker halfway through a fade."""
+    return (np.maximum(a, 0) ** 2.2 * (1 - t) + np.maximum(b, 0) ** 2.2 * t) ** (1 / 2.2)
 
 
 class Director:
@@ -208,6 +225,14 @@ class Director:
         self.song_groups: dict = {}     # learned song: movement colour groups
         self.cur_group = -1
         self.hit = 0.0                  # blinder overlay
+        self.layers = True              # looks are layered: wash + cue + accents
+        self.peaks = 0                  # choruses / drops so far in this song
+        self.verses = 0                 # verses that came back after a chorus
+        self.lift = 1                   # 0..2: how big the current chorus / drop is (the song's arc)
+        self.bass_env = 0.0
+        self._spark = self._pop = None  # accent layer: hi-hat glitter, snare pops
+        self.has_back = False           # a strip behind the stage wants the soft backlight
+        self.back_frame = None
         self.new_song("", "")
 
     def set_n(self, n: int):
@@ -259,8 +284,10 @@ class Director:
             self.top_fade_t = min(1.0, self.top_fade_t + dt / self.top_fade_len)
             old = self.top_effect(self.top_prev).render(ft, dt, pal, tctx)
             a = self.top_fade_t * self.top_fade_t * (3 - 2 * self.top_fade_t)
-            img = old * (1 - a) + img * a
+            img = _mix(old, img, a)
         target = TOP_LEVEL.get(role, 0.7) if self.mode != "effect" else 1.0
+        if role in PEAKS and self.mode != "effect":
+            target *= LIFT_TOP[self.lift]
         if role == "build":                                     # the truss joins in as the build climbs
             target = min(1.0, 0.25 + f.section_age / 8.0)
         if 0.0 < f.drop_in < min(0.6, 60.0 / max(60.0, f.bpm)) and self.mode != "effect":
@@ -349,6 +376,7 @@ class Director:
         self.calm = False
         self.cur_group = -1
         self.role_idx = {}
+        self.peaks, self.verses, self.lift = 0, 0, 1
         self.role = ""
         self.pending_role, self.relook = None, False
         self.committed, self.commits, self._last_ai = False, 0, None
@@ -633,6 +661,17 @@ class Director:
         self.pending_role = None
         self.bars_in_role = 0
         self.relook = False
+        # the song's arc: count the high points, and give the verse after a chorus its second cue
+        if role in PEAKS:
+            if prev not in PEAKS:
+                self.peaks += 1
+            if f.part_of > 0 and f.part_n > 0:           # learned song: first / in between / last
+                self.lift = 2 if f.part_n >= f.part_of else (0 if f.part_n == 1 else 1)
+            else:
+                self.lift = min(2, self.peaks - 1)
+        elif role == "verse" and prev in PEAKS:
+            self.verses += 1
+            self.role_idx["verse"] = self.verses
         de = ROLE_ENERGY.get(role, 0.5) - ROLE_ENERGY.get(prev, 0.5)
         if prev == "":
             kind, beats = "fade", 6                    # the song starts: fade the look up
@@ -642,8 +681,8 @@ class Director:
             kind, beats = "cut", 0                     # after the drop hit: the full show, on the 1
         elif de > 0.15:
             kind, beats = "cut", 0                     # energy up: hard cut on the 1
-            if prof.hits and role in ("chorus", "drop"):
-                self.hit = 1.0 if role == "drop" else 0.75
+            if prof.hits and role in PEAKS:
+                self.hit = LIFT_HIT[role][self.lift]
         elif de < -0.15:
             kind, beats = "dip", (4 if prof.hits else 8)   # energy down: dip through dark
         else:
@@ -653,17 +692,79 @@ class Director:
         if not self.lock_palette and self._wanted_palette() != self.pal_name:
             self._set_palette(self._wanted_palette(), max(0.3, fade))
 
+    def _layers(self, cur: np.ndarray, f: Features, dt: float, pal: Palette, ctx: dict, prof) -> np.ndarray:
+        """A look is more than its cue: beams and hits stand in a wash of the palette's fill
+        colour that breathes with the bass, and washes and beams get hi-hat glitter and snare
+        pops in the accent colour. Each layer follows its own instrument."""
+        n = len(cur)
+        rot = ctx.get("rot", 0)
+        role = self.role
+        kind = EFFECTS[self.cur_name].kind if self.cur_name in EFFECTS else "wash"
+        ts = float(np.clip(f.beat_period / 0.5, 0.6, 1.6)) if f.beat_conf >= 0.2 else 1.0
+        u = np.linspace(0.0, 1.0, n, dtype=np.float32)
+        # --- wash: as much as the look is missing for this part, never quite absent under beams
+        lum = float(cur.max(axis=1).mean())
+        self.presence += (lum - self.presence) * min(1.0, dt / 1.5)
+        floor = PRESENCE.get(role, 0.0) if not f.silent else 0.0
+        need = float(np.clip((floor - self.presence) / max(floor, 1e-3), 0.0, 1.0))
+        want = min(1.0, 2.0 * need)
+        if kind != "wash" and self.layers:
+            want = max(want, 0.3)
+        self.wash += (want - self.wash) * min(1.0, dt / 0.8)
+        self.bass_env += (f.bass - self.bass_env) * min(1.0, dt / 0.1)
+        if f.kick:
+            self.wash_k = 1.0
+        self.wash_k *= math.exp(-dt / (0.18 * ts))
+        if self.wash > 0.02 and floor > 0:
+            key, fill = pal.roles[rot % 3], pal.roles[(rot + 1) % 3]
+            if fill.max() - fill.min() < 0.25:           # a white fill would grey the stage: use the key
+                fill = key
+            g = 0.4 * (1.0 - fbm(u * 1.5 + self._clock * 0.05, self._clock * 0.08))[:, None]
+            col = fill[None, :] * (1 - g) + key[None, :] * g       # the key drifts through the fill
+            lvl = floor * 1.6 * self.wash * (0.3 + 0.25 * self.bass_env + 0.45 * self.wash_k)
+            cur = np.maximum(cur, col * lvl)
+        # --- accents
+        if self._spark is None or len(self._spark) != n:
+            self._spark, self._pop = np.zeros(n, np.float32), np.zeros(n, np.float32)
+        dens = ACCENTS.get(role, 0.0) if (self.layers and prof.hits and not self.calm and kind != "accent") else 0.0
+        if role in PEAKS:
+            dens *= LIFT_ACCENT[self.lift]
+        if dens > 0 and not f.silent:
+            if f.hihat:                                   # glitter, on the side the sound is on
+                k = 1 + int(2 * dens * (0.5 + f.treble))
+                pos = RNG.random(k)
+                pan = ctx.get("pan", 0.0)
+                if abs(pan) > 0.15:
+                    lean = RNG.random(k) < 0.8 * abs(pan)
+                    pos = np.where(lean, (0.5 if pan > 0 else 0.0) + 0.5 * RNG.random(k), pos)
+                i = np.minimum(n - 1, (pos * n).astype(int))
+                self._spark[i] = np.maximum(self._spark[i], 0.35 + 0.5 * dens)
+            if f.snare and dens >= 0.5:                   # a mirrored pair of pops; the spots repeat every 4 bars
+                seed = (self.theme.seed if self.theme else 0, self.bars_in_role % 4, f.bar_beat)
+                r = 0.12 + 0.3 * float(np.random.default_rng(seed).random())
+                w = max(1.5 / n, 0.02)
+                blob = np.exp(-0.5 * ((u - 0.5 + r) / w) ** 2) + np.exp(-0.5 * ((u - 0.5 - r) / w) ** 2)
+                self._pop = np.maximum(self._pop, blob * (0.35 + 0.45 * dens))
+        self._spark *= math.exp(-dt / (0.12 * ts))
+        self._pop *= math.exp(-dt / (0.16 * ts))
+        amp = np.maximum(self._spark, self._pop)
+        if amp.max() > 0.01:
+            acc = pal.roles[(rot + 2) % 3] * 0.75 + 0.25
+            cur = cur + (1.0 - cur) * (acc[None, :] * amp[:, None])     # screen: adds without clipping
+        return cur
+
     def render(self, f: Features, dt: float, ctx: dict) -> np.ndarray:
         prof = self.profile()
         self.shift = (self.shift + dt * 0.002 * (1 + f.intensity)) % 1.0
         bar = self._beats(4, f.bpm)
         self.var_cur += (self.var_target - self.var_cur) * min(1.0, dt * 3.0 / bar)   # colour step glides over a bar
+        # long parts also rotate the colour roles (key -> fill -> accent) with every colour step
         ctx = dict(ctx, shift=(self.shift + self.var_cur) % 1.0, speed=prof.speed * ctx.get("speed", 1.0),
-                   fire_native=prof.fire_native)
+                   fire_native=prof.fire_native, rot=int(round(self.var_target / 0.18)))
         if self.pal_mix < 1.0:
             self.pal_mix = min(1.0, self.pal_mix + dt / self._pal_fade)
         pal = self._current_palette()
-        cur = self.effect(self.cur_name).render(f, dt, pal, ctx)
+        cur = np.asarray(self.effect(self.cur_name).render(f, dt, pal, ctx), np.float32)
         if self.prev_name and self.fade_t < 1.0:
             self.fade_t = min(1.0, self.fade_t + dt / self.fade_len)
             old = self.effect(self.prev_name).render(f, dt, pal, ctx)
@@ -673,32 +774,29 @@ class Director:
                 cur = old * (1 - sm(min(1.0, 2 * a))) if a < 0.5 else cur * sm(2 * a - 1)
             elif self.trans == "wipe":                   # new look spreads out from centre stage
                 dc = np.abs(np.linspace(-1.0, 1.0, len(cur), dtype=np.float32))
-                m = np.clip((a * 1.25 - dc) / 0.25, 0, 1)[:, None]
-                cur = old * (1 - m) + cur * m
+                cur = _mix(old, cur, np.clip((a * 1.25 - dc) / 0.25, 0, 1)[:, None])
             else:
-                cur = old * (1 - sm(a)) + cur * sm(a)
+                cur = _mix(old, cur, sm(a))
+        show = self.mode != "effect" and self.theme is not None
         # the drop hit: its cue (strobes, blinders, lasers, CO2...) fires on top of the full rig
         # (the chorus look), not instead of it, so the biggest moment is also the brightest
-        if self.role == "drop" and self.mode != "effect" and self.theme:
+        if self.role == "drop" and show:
             rig = self._cue("chorus")
             if rig != self.cur_name and rig != self.prev_name:
                 base = self.effect(rig).render(f, dt, pal, ctx)
                 cur = np.maximum(cur, base * 0.8)
-        # presence floor: a look that's too empty for this part gets a pumping stage wash below it
-        lum = float(cur.max(axis=1).mean())
-        self.presence += (lum - self.presence) * min(1.0, dt / 1.5)
-        floor = PRESENCE.get(self.role, 0.0) if self.mode != "effect" and not f.silent else 0.0
-        need = float(np.clip((floor - self.presence) / max(floor, 1e-3), 0.0, 1.0))
-        self.wash += (min(1.0, 2.0 * need) - self.wash) * min(1.0, dt / 0.8)
-        if self.wash > 0.02:
-            if f.kick:
-                self.wash_k = 1.0
-            self.wash_k *= float(np.exp(-dt / 0.18))
-            u = np.linspace(0.0, 1.0, len(cur), dtype=np.float32)
-            wash = pal(u * 0.25 + ctx["shift"] + 0.5) * (floor * 1.6 * self.wash * (0.45 + 0.55 * self.wash_k))
-            cur = np.maximum(cur, wash)
-        # verses sit a little lower so choruses and drops hit harder
+        # the last chorus gets everything: the theme's second chorus look joins the first
+        if self.role == "chorus" and self.lift == 2 and show and self.layers:
+            cues = [c for c in self.theme.roles.get("chorus", []) if self._strobe or not EFFECTS[c].strobe]
+            if len(cues) > 1 and cues[1] not in (self.cur_name, self.prev_name):
+                cur = np.maximum(cur, self.effect(cues[1]).render(f, dt, pal, ctx) * 0.55)
+        if show and self.role not in ("", "idle"):
+            cur = self._layers(cur, f, dt, pal, ctx, prof)
+        # verses sit a little lower so choruses and drops hit harder, and the first chorus holds
+        # back a little for the last one
         target = ROLE_LEVEL.get(self.role, 0.85) if self.mode != "effect" else 1.0
+        if self.role in PEAKS and self.mode != "effect":
+            target *= LIFT_LEVEL[self.lift]
         # learned song: hold your breath for the last beat before a drop, then hit it at full power
         if 0.0 < f.drop_in < min(0.6, 60.0 / max(60.0, f.bpm)) and self.mode != "effect":
             target = 0.1
@@ -720,6 +818,13 @@ class Director:
         out = cur * self.level * (1.0 - 0.4 * acc + acc * self.kenv)
         self._clock += dt
         top = self._render_top(f, dt, pal, ctx) if self.has_top else None
+        # stereo: the side the sound is on gets a little more light
+        pan = float(ctx.get("pan", 0.0))
+        if abs(pan) > 0.02 and self.mode != "effect":
+            tilt = np.linspace(-1.0, 1.0, len(out), dtype=np.float32)[:, None] * 0.3
+            out = out * (1.0 + tilt * pan)
+            if top is not None:
+                top = top * (1.0 + tilt * float(ctx.get("pan_top", pan)))
         if self.hit > 0.01:                     # warm white blinder hit fading like hot lamps
             warm = np.array([1.0, 0.86, 0.66], np.float32)[None, :] * (0.85 * self.hit ** 1.4)
             if top is not None:                 # blinders hang on the truss; the floor gets the spill
@@ -729,4 +834,19 @@ class Director:
                 out = out + warm
             self.hit *= float(np.exp(-dt / 0.45))
         self.top_frame = np.clip(top, 0, 1) if top is not None else None
-        return np.clip(out, 0, 1)
+        out = np.clip(out, 0, 1)
+        self.back_frame = self.backlight(out) if self.has_back else None
+        return out
+
+    @staticmethod
+    def backlight(img: np.ndarray) -> np.ndarray:
+        """The show as a soft backlight (for a strip behind the stage or the screen): its
+        colours and energy without the detail, about as bright as the show's brightest part."""
+        n = len(img)
+        k = max(3, n // 3) | 1
+        ker = np.hanning(k + 2)[1:-1]
+        ker /= ker.sum()
+        pad = np.pad(img, ((k // 2, k // 2), (0, 0)), mode="edge")
+        soft = np.stack([np.convolve(pad[:, c], ker, mode="valid") for c in range(3)], axis=1)
+        gain = min(2.5, max(1.0, 0.75 * float(img.max()) / (float(soft.max()) + 1e-3)))
+        return np.clip(soft * gain, 0, 1).astype(np.float32)

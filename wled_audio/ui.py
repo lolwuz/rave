@@ -1021,8 +1021,10 @@ class MainWindow(FluentWindow):
         g.addSettingCard(self.wled_card)
         self.wled_group = g
         # where each strip hangs: floor (bottom), truss (top) or a mirror of the floor
-        self.pos_keys = ["bottom", "top", "mirror"]
-        self.pos_names = ["Bottom · stage floor", "Top · truss above", "Mirror · same as bottom"]
+        self.pos_keys = ["bottom", "top", "mirror", "left", "right", "behind"]
+        self.pos_names = ["Bottom · stage floor", "Top · truss above", "Mirror · same as bottom",
+                          "Left · left half of the show", "Right · right half of the show",
+                          "Behind · soft backlight"]
         self.strip_cards = []
         for _ in range(4):
             cb = ComboBox(pg.view)
@@ -1038,6 +1040,12 @@ class MainWindow(FluentWindow):
         self.p_stream.setChecked(bool(self.settings["streaming"]))
         self.p_stream.checkedChanged.connect(self._set_stream)
         g.addSettingCard(card_with("PLAY", "Stream to WLED", "Send the light show to the strip", self.p_stream))
+        self.white_sw = SwitchButton(pg.view)
+        self.white_sw.setChecked(bool(self.settings.get("rgbw_white", False)))
+        self.white_sw.checkedChanged.connect(lambda c: self._set_flag("rgbw_white", c))
+        g.addSettingCard(card_with("BRIGHTNESS", "Use the white LEDs (RGBW strips)",
+                                   "Whites and blinders come from the white LEDs. Set WLED's auto-white "
+                                   "to None; up to 367 LEDs", self.white_sw))
 
         # the RGB inside the PC (graphics card, motherboard, ARGB fans, RAM) through OpenRGB
         g = pg.group("PC lighting")

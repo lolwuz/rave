@@ -448,6 +448,24 @@ class LearnedSong:
     def covers(self, t: float) -> bool:
         return self.pos0 <= t < self.end - 0.05
 
+    def peak_at(self, t: float):
+        """(n, total): t lies in the song's n-th high point (a chorus or drop; a drop that
+        runs on into a chorus is one) out of `total`. (0, total) outside the high points."""
+        peaks = getattr(self, "_peaks", None)
+        if peaks is None:
+            peaks = []
+            for a, b, r in self.sections:
+                if r in ("chorus", "drop"):
+                    if peaks and a - peaks[-1][1] < 0.5:
+                        peaks[-1][1] = b
+                    else:
+                        peaks.append([a, b])
+            self._peaks = peaks
+        for i, (a, b) in enumerate(peaks):
+            if a <= t < b:
+                return i + 1, len(peaks)
+        return 0, len(peaks)
+
     def movement_at(self, t: float):
         """(group id, boundary sharpness) of the movement playing at t, or (-1, 0)."""
         for a, b, g, s in self.movements:
@@ -1128,6 +1146,13 @@ class SongLearner:
         f.drop_in = float(nxt[0] - t) if len(nxt) else -1.0
         f.movement, f.movement_sharp = sg.movement_at(t)
         f.accent = bool(len(sg.accents) and np.any((sg.accents > tp) & (sg.accents <= t)))
+        # what comes next (1.5 s ahead): effects can arrive on a hit instead of starting from it
+        ahead = sg.flags[i1 + 1:i1 + 151]
+        for bit, name in ((2, "kick_in"), (4, "snare_in")):
+            hits = np.flatnonzero(ahead & bit)
+            setattr(f, name, float(hits[0] + 1) / HOP_RATE if len(hits) else -1.0)
+        if sg is self.song and hasattr(sg, "peak_at"):       # only a whole song knows its arc
+            f.part_n, f.part_of = sg.peak_at(t)
         f.learned = True
         f.silent = False
         return f

@@ -63,6 +63,11 @@ class Features:
     movement: int = -1          # learned song: colour group of the current movement
     movement_sharp: float = 0.0 # how sudden the change into this movement was (0..1)
     accent: bool = False        # learned song: a big accent lands now
+    kick_in: float = -1.0       # learned song: seconds until the next kick / snare (-1 = unknown)
+    snare_in: float = -1.0
+    part_n: int = 0             # learned song: this is the n-th chorus / drop of the song ...
+    part_of: int = 0            # ... out of this many (0 = unknown)
+    pan: float = 0.0            # stereo balance of this moment: -1 left .. 1 right (0 = centre / mono)
     # tonal
     chroma: np.ndarray = field(default_factory=lambda: np.zeros(12, np.float32))
     centroid: float = 0.5       # 0 (dark) .. 1 (bright)
