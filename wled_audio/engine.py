@@ -43,6 +43,7 @@ DEFAULTS = dict(
     close_to_tray=True,           # the window's X hides RAVE to the tray; Quit is in the tray menu
     sensitivity=1.0,
     speed=1.0,
+    smoothness=0.5,               # lamp response in music mode: 0 = raw, 1 = slow lamps
     saturation=1.0,
     mode="auto",                  # auto | genre | effect
     lock_genre="edm",
@@ -122,7 +123,7 @@ class Engine(threading.Thread):
         self._full_event = None
         self.auto_lead = 0.0
         self.lead = 0.0
-        self._pulse = 0.0
+        self._pulse = self._pulse_to = 0.0
         self._pan = self._pan_slow = 0.0
         self.strip_preview: dict = {}     # host -> the frame it was last sent (for the layout editor)
         self.running = True
@@ -154,6 +155,7 @@ class Engine(threading.Thread):
         d.lock_palette = s["lock_palette"] or None
         d.strobe_ok = s["strobe"]
         d.layers = bool(s.get("layers", True))
+        d.smooth = float(s.get("smoothness", 0.5))
         for t in self.targets:
             t.use_white = bool(s.get("rgbw_white", False))
         if self.analyzer:
@@ -447,9 +449,11 @@ class Engine(threading.Thread):
             if scr_top is None:
                 scr_top = scr
             if source == "both":
-                if f.kick:
-                    self._pulse = 1.0
-                self._pulse *= float(np.exp(-dt / 0.18))
+                self._pulse_to *= float(np.exp(-dt / 0.18))
+                if f.kick:                    # a soft kick pumps less
+                    self._pulse_to = max(self._pulse_to, self.director._kick_amp(f))
+                # the light comes up over two or three frames and falls with the pulse
+                self._pulse += (self._pulse_to - self._pulse) * (0.6 if self._pulse_to > self._pulse else 1.0)
                 dyn = 0.4 + 0.6 * min(1.0, f.volume * 1.2) if not f.silent else 0.55
                 sides = {h: np.clip(x * dyn * (1.0 + 0.4 * self._pulse), 0, 1) for h, x in sides.items()}
                 img = np.clip(scr * dyn * (1.0 + 0.4 * self._pulse), 0, 1)

@@ -27,7 +27,7 @@ import zlib
 import numpy as np
 from collections import deque
 
-from .analysis import HOP_RATE, NB, Features
+from .analysis import BAND_FALL, HOP_RATE, NB, Features
 
 SONG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "songs")
 INDEX_FILE = os.path.join(SONG_DIR, "index.json")
@@ -1107,7 +1107,7 @@ class SongLearner:
         # like the live analyzer (which smooths every 10 ms hop): attack on the loudest hop since
         # the last frame, so a kick between two frames isn't missed
         peak = (sg.bands[i0:i1 + 1].max(axis=0) if i1 >= i0 else sg.bands[i1]).astype(np.float32) / 255.0
-        k = 1.0 - (1.0 - 0.16) ** (dt * HOP_RATE)
+        k = 1.0 - (1.0 - BAND_FALL) ** (dt * HOP_RATE)
         self._bs = np.where(peak > self._bs, self._bs + (peak - self._bs) * 0.7, self._bs + (raw - self._bs) * k)
         # the stored volume is already the live-smoothed volume: use it as is (no second smoothing)
         self._vol = float((sg.vol[i0:i1 + 1].max() if i1 >= i0 else sg.vol[i1]) / 255.0)
@@ -1131,6 +1131,7 @@ class SongLearner:
         f.kick_strength = float(sg.kstr[i0:i1 + 1].max() / 255.0) if i1 >= i0 else 0.0
         f.onset_strength = max(0.6, f.kick_strength) if f.onset else 0.0
         f.beat, f.drop, f.beat_phase, f.bpm, f.beat_conf = beat, drop, float(phase), float(bpm), 1.0
+        f.beat_lock = True
         f.beat_count = int(bi)
         dbs = sg.downbeats
         eps = 2e-3                        # downbeats are float32; sections float64: same frame

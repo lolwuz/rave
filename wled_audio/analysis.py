@@ -18,6 +18,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 HOP_RATE = 100           # analysis frames per second
+BAND_FALL = 0.11         # how fast a band's level falls per hop (rise: 0.7): ~85 ms. Slower than a
+                         # single hop-to-hop dip in the spectrum, so drawn spectra don't shimmer
+VOL_FALL = 0.09          # same for the overall volume: ~105 ms
 NB = 24                  # spectrum bands
 F_LO, F_HI = 30.0, 16000.0
 
@@ -45,6 +48,7 @@ class Features:
     # rhythm
     bpm: float = 120.0
     beat_conf: float = 0.0
+    beat_lock: bool | None = None   # the tracked beat is trusted (with hysteresis); None = judge by beat_conf
     beat_phase: float = 0.0     # 0..1 within the current beat
     beat_count: int = 0
     downbeat: bool = False      # this beat is the "1" of a bar (switches happen here)
@@ -75,7 +79,11 @@ class Features:
     @property
     def pulse(self) -> bool:
         """Best 'hit' signal: tracked beat when confident, else raw kick."""
-        return self.beat if self.beat_conf >= 0.35 else self.kick
+        return self.beat if self.beat_locked else self.kick
+
+    @property
+    def beat_locked(self) -> bool:
+        return self.beat_lock if self.beat_lock is not None else self.beat_conf >= 0.35
 
     @property
     def beat_period(self) -> float:
@@ -147,10 +155,13 @@ class Analyzer:
         # beat tracking
         self.oenv = np.zeros(600, np.float32)       # 6 s onset envelope
         self.raw_ring = np.full((2, 600), -100.0, np.float32)   # 6 s of raw loudness / bass dB
-        self.period = 50.0                           # frames per beat (120 BPM)
+        self.period = 50.0                           # frames per beat (120 BPM); glides to period_t
+        self.period_t = 50.0                         # the tempo estimate
+        self._phase_adj = 0.0                        # phase correction still to be paid out
         self.cand = None
         self.cand_n = 0
         self.beat_conf = 0.0
+        self.beat_lock = False                       # hits follow the tracked beat (else raw kicks)
         self.phase = 0.0
         self.out_phase = 0.0
         self._lp_prev = 0.0
@@ -271,14 +282,14 @@ class Analyzer:
         self.bands_n = norm.astype(np.float32)
         up = norm > self.bands_s
         self.bands_s = np.where(up, self.bands_s + (norm - self.bands_s) * 0.7,
-                                self.bands_s + (norm - self.bands_s) * 0.16).astype(np.float32)
+                                self.bands_s + (norm - self.bands_s) * BAND_FALL).astype(np.float32)
 
         total_db = 10 * math.log10(float(power.sum()) + 1e-10)
         self.vol_ref = total_db if total_db > self.vol_ref else self.vol_ref - decay
         vol = max(0.0, min(1.0, (total_db - (self.vol_ref - rng)) / rng)) ** 1.4
         if self.silent:
             vol = 0.0
-        self.volume += (vol - self.volume) * (0.6 if vol > self.volume else 0.12)
+        self.volume += (vol - self.volume) * (0.6 if vol > self.volume else VOL_FALL)
 
         # ---- onsets (log spectral flux)
         diff = np.maximum(0.0, db - self.db_prev)
@@ -313,7 +324,15 @@ class Analyzer:
         self.oenv[-1] = 0.5 * flux_all + 0.5 * flux_kick
         if self.hops % 25 == 0 and not self.silent:
             self._estimate_tempo()
-        self.phase += 1.0 / self.period
+        # the clock glides to the estimate: tempo over ~0.2 s, and a phase correction is paid
+        # out over the next hops as a faster or slower clock (at most double, at least half
+        # speed) instead of a jump. Lights that move with the beat don't jerk, and the clock
+        # never runs backwards over a beat (which fired that beat twice).
+        self.period += (self.period_t - self.period) * 0.05
+        step = 1.0 / self.period
+        adj = max(-0.5 * step, min(step, self._phase_adj * 0.1))
+        self._phase_adj -= adj
+        self.phase += step + adj
         if self.phase >= 1.0:
             self.phase -= 1.0
         # the beat is *predicted*: fire it `lead_s` early so the light lands on the beat
@@ -428,7 +447,7 @@ class Analyzer:
     def seed_tempo(self, bpm: float):
         """Start the beat tracker at a known tempo (from the song preview)."""
         if 50 <= bpm <= 210:
-            self.period = 60.0 * HOP_RATE / bpm
+            self.period = self.period_t = 60.0 * HOP_RATE / bpm
             self.cand, self.cand_n = None, 0
 
     @property
@@ -466,11 +485,17 @@ class Analyzer:
                 L += 0.5 * (a - c) / den
         conf = float(max(0.0, ac[int(round(L))]))
         self.beat_conf += (conf - self.beat_conf) * 0.3
+        # hits follow the tracked beat once it is clearly there and go back to raw kicks only
+        # when it is clearly gone: around one threshold they would swap timing back and forth
+        if self.beat_conf > (0.30 if self.beat_lock else 0.42):
+            self.beat_lock = True
+        elif self.beat_conf < 0.30:
+            self.beat_lock = False
 
         # tempo smoothing with octave tolerance and a confirmation counter
-        rel = L / self.period
+        rel = L / self.period_t
         if abs(rel - 1) < 0.06:
-            self.period += (L - self.period) * 0.25
+            self.period_t += (L - self.period_t) * 0.25
             self.cand_n = 0
         elif abs(rel - 2) < 0.08 or abs(rel - 0.5) < 0.04:
             pass   # octave error: keep current tempo
@@ -481,11 +506,11 @@ class Analyzer:
             else:
                 self.cand, self.cand_n = L, 1
             if self.cand_n >= 3 and conf > 0.12:
-                self.period = self.cand
+                self.period_t = self.cand
                 self.cand_n = 0
 
         # beat phase via comb filter over the last few beats
-        P = self.period
+        P = self.period_t
         nphase = int(round(P))
         ks = np.arange(8)
         w = 0.85 ** ks
@@ -497,10 +522,8 @@ class Analyzer:
             if sc > best_s:
                 best, best_s = ph, sc
         target = best / P        # fraction of a beat elapsed since the last beat
-        d = ((target - self.phase + 0.5) % 1.0) - 0.5
-        self.phase += 0.3 * d
-        if self.phase < 0:
-            self.phase += 1.0
+        d = ((target - (self.phase + self._phase_adj) + 0.5) % 1.0) - 0.5   # against where the clock is heading
+        self._phase_adj += 0.3 * d
 
     def new_song(self):
         self.e_song = self.t_song = None
@@ -576,7 +599,7 @@ class Analyzer:
             bass=float(b[self.bass_idx].mean()) if len(self.bass_idx) else 0.0,
             mid=float(b[self.mid_idx].mean()) if len(self.mid_idx) else 0.0,
             treble=float(b[self.treble_idx].mean()) if len(self.treble_idx) else 0.0,
-            bpm=self.bpm, beat_conf=float(self.beat_conf), beat_phase=float(self.out_phase),
+            bpm=self.bpm, beat_conf=float(self.beat_conf), beat_lock=self.beat_lock, beat_phase=float(self.out_phase),
             beat_count=self.beat_count, bar_beat=(self.beat_count - self.bar_offset) % 4,
             phrase_bar=((self.beat_count - self.phrase_start) // 4) % 8,
             intensity=float(self.intensity), section=self.section,

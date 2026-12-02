@@ -1052,6 +1052,9 @@ class MainWindow(FluentWindow):
                                            "sensitivity", 40, 200, 0.01, "{:.1f}×")[0])
         g.addSettingCard(self._slider_card(pg.view, "SPEED_HIGH", "Speed", "Movement speed of effects",
                                            "speed", 40, 200, 0.01, "{:.1f}×")[0])
+        g.addSettingCard(self._slider_card(pg.view, "SPEED_HIGH", "Smoothness",
+                                           "Light eases in and out like stage lamps (music); 0 % = hard LED edges",
+                                           "smoothness", 0, 100, 0.01, "{:.0%}")[0])
         g.addSettingCard(self._slider_card(pg.view, "CONSTRACT", "Colour saturation", "Pastel ↔ vivid",
                                            "saturation", 30, 150, 0.01, "{:.0%}")[0])
         self.strobe_sw = SwitchButton(pg.view)

@@ -37,6 +37,7 @@ class Profile:
     speed: float = 1.0
     fire_native: bool = True
     hits: bool = True             # big moments (chorus in, drop) get a warm blinder hit
+    soft: float = 1.0             # lamp response: >1 = slower lamps (calm styles), <1 = snappier
 
 
 PROFILES: dict[str, Profile] = {
@@ -115,6 +116,9 @@ for _g, _extra in {"rock": {"Moving Heads": 2, "Blinders": 1, "Silhouette": 1},
     PROFILES[_g].effects.update(_extra)
 for _g in ("chill", "classical", "none"):
     PROFILES[_g].hits = False
+for _g, _soft in {"edm": 0.75, "metal": 0.7, "rock": 0.9, "jazz": 1.5, "acoustic": 1.6, "chill": 2.0,
+                  "classical": 2.2, "none": 2.0}.items():
+    PROFILES[_g].soft = _soft
 
 LOCK_SECONDS = 25.0     # after this the song's theme is fixed (unless you press a button)
 
@@ -152,6 +156,10 @@ LIFT_LEVEL = (0.88, 0.95, 1.0)            # dimmer
 LIFT_TOP = (0.75, 0.9, 1.0)               # truss
 LIFT_HIT = {"chorus": (0.45, 0.75, 1.0), "drop": (0.8, 1.0, 1.0)}     # blinder hit on the way in
 LIFT_ACCENT = (0.6, 0.85, 1.0)
+# Lamp response at Smoothness 50 % in a style with soft = 1, at 120 BPM: how fast light comes up
+# and how slowly it falls (time constants, seconds). A LED switches within a frame; a stage lamp
+# doesn't, and a hit that is at full power one frame after darkness reads as a twitch.
+LAMP_ATTACK, LAMP_RELEASE = 0.018, 0.07
 # hi-hat glitter and snare pops laid over washes and beams, per part (0 = none)
 ACCENTS = {"verse": 0.35, "build": 0.5, "chorus": 0.8, "drop": 1.0}
 
@@ -233,6 +241,8 @@ class Director:
         self._spark = self._pop = None  # accent layer: hi-hat glitter, snare pops
         self.has_back = False           # a strip behind the stage wants the soft backlight
         self.back_frame = None
+        self.smooth = 0.5               # Smoothness setting: 0 = raw frames .. 1 = slow lamps
+        self._lamp: dict = {}           # lamp response: the light each layer gave last frame
         self.new_song("", "")
 
     def set_n(self, n: int):
@@ -712,9 +722,9 @@ class Director:
             want = max(want, 0.3)
         self.wash += (want - self.wash) * min(1.0, dt / 0.8)
         self.bass_env += (f.bass - self.bass_env) * min(1.0, dt / 0.1)
-        if f.kick:
-            self.wash_k = 1.0
         self.wash_k *= math.exp(-dt / (0.18 * ts))
+        if f.kick:                                       # a soft (or misheard) kick pumps less
+            self.wash_k = max(self.wash_k, self._kick_amp(f))
         if self.wash > 0.02 and floor > 0:
             key, fill = pal.roles[rot % 3], pal.roles[(rot + 1) % 3]
             if fill.max() - fill.min() < 0.25:           # a white fill would grey the stage: use the key
@@ -813,8 +823,14 @@ class Director:
                 self.hit = max(self.hit, 0.8)
         self.level += (target - self.level) * min(1.0, dt * (8 if target > self.level else 2.5))
         # the kick drives the dimmer a little (more in choruses and drops)
-        self.kenv = 1.0 if f.kick else self.kenv * float(np.exp(-dt / 0.12))
+        self.kenv *= float(np.exp(-dt / 0.12))
+        if f.kick:
+            self.kenv = max(self.kenv, self._kick_amp(f))
         acc = KICK_ACCENT.get(self.role, 0.0) * (1.0 if prof.hits else 0.4) if self.mode != "effect" else 0.0
+        # one kick, one pump: where the wash under the look already pumps with the kick, the
+        # dimmer leaves it to the wash instead of pumping the same light a second time
+        if show and self.role not in ("", "idle"):
+            acc *= 1.0 - float(np.clip(self.wash, 0.0, 1.0))
         out = cur * self.level * (1.0 - 0.4 * acc + acc * self.kenv)
         self._clock += dt
         top = self._render_top(f, dt, pal, ctx) if self.has_top else None
@@ -833,10 +849,40 @@ class Director:
             else:
                 out = out + warm
             self.hit *= float(np.exp(-dt / 0.45))
-        self.top_frame = np.clip(top, 0, 1) if top is not None else None
-        out = np.clip(out, 0, 1)
+        self.top_frame = self._lamps("top", np.clip(top, 0, 1), f, dt, prof) if top is not None else None
+        out = self._lamps("main", np.clip(out, 0, 1), f, dt, prof)
         self.back_frame = self.backlight(out) if self.has_back else None
         return out
+
+    @staticmethod
+    def _kick_amp(f: Features) -> float:
+        """How hard a kick pumps the light: its strength (0.5 = just over the detection
+        threshold .. 1 = a clear kick) mapped to 0.35 .. 1."""
+        return float(np.clip(0.35 + 1.3 * (f.kick_strength - 0.5), 0.35, 1.0))
+
+    def _lamps(self, key: str, x: np.ndarray, f: Features, dt: float, prof) -> np.ndarray:
+        """Lamp response, the last step of every frame: each LED comes up over a frame or two
+        and falls off with a short afterglow instead of jumping, whatever the effects, layers
+        and hits above asked for. How much is the Smoothness setting times the style (calm
+        styles get slow lamps, EDM and metal stay tight), and it follows the tempo so a flash
+        still fits in its beat. A strobe keeps its hard edge: no attack, hardly any afterglow."""
+        prev, last = self._lamp.get(key), self._lamp.get(key + "_in")
+        self._lamp[key + "_in"] = x
+        if self.smooth <= 0.005 or prev is None or prev.shape != x.shape:
+            self._lamp[key] = x
+            return x
+        ts = float(np.clip(f.beat_period / 0.5, 0.6, 1.6)) if f.beat_conf >= 0.2 else 1.0
+        k = 2.0 * self.smooth * prof.soft * (1.4 if self.calm else 1.0) * ts
+        strobe = EFFECTS[self.cur_name].strobe if self.cur_name in EFFECTS else False
+        up = 0.0 if strobe else LAMP_ATTACK * k
+        down = LAMP_RELEASE * k * (0.3 if strobe else 1.0)
+        a_up = 1.0 - math.exp(-dt / up) if up > 1e-4 else 1.0
+        a_down = 1.0 - math.exp(-dt / down) if down > 1e-4 else 1.0
+        if not strobe and last is not None and last.shape == x.shape:
+            x = np.maximum(x, last)       # a one-frame flash is asked for twice: the lamp gets there
+        x = (prev + (x - prev) * np.where(x > prev, a_up, a_down)).astype(np.float32)
+        self._lamp[key] = x
+        return x
 
     @staticmethod
     def backlight(img: np.ndarray) -> np.ndarray:

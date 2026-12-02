@@ -393,7 +393,7 @@ class Strobe(Effect):
             if self.roll > 0 and not f.silent and f.beat_period >= 0.3:    # 16ths stay under 14 Hz
                 self.roll -= 1
                 rolled = True
-        if rolled or f.drop or (f.pulse and (f.downbeat or f.intensity > 0.62 or f.beat_conf < 0.35)):
+        if rolled or f.drop or (f.pulse and (f.downbeat or f.intensity > 0.62 or not f.beat_locked)):
             self.hold = 0.035
             self.ci += 0.25
         self.flash = 1.0 if self.hold > 0 else 0.0
