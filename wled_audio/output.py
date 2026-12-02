@@ -27,6 +27,8 @@ class WLEDTarget:
         # bottom (stage floor) | top (truss above) | mirror | left / right (that half of the
         # floor, so two strips form one wide stage) | behind (soft backlight)
         self.position = "bottom"
+        self.edge = ""                  # Screen mode: bottom | top | left | right edge of the screen
+        self.mirror = False             # the strip is mounted the other way round: LED 1 at the far end
         self.rgbw = False               # the strip has white LEDs (from WLED's info)
         self.use_white = False          # send the white part of each colour to them
         self.name = self.host

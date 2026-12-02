@@ -299,10 +299,15 @@ class Ambilight:
     SAMPLE_TOP = 0.55      # rows sampled from 55 % of the height to the bottom
     NROWS = 40
 
+    SIDE_ROWS = 72         # a strip beside the screen: rows from top to bottom, read at that edge
+
     def __init__(self, edge: str = "bottom"):
-        self.edge = edge             # "bottom": strip under the screen; "top": strip above it
+        # "bottom": strip under the screen; "top": above it; "left" / "right": beside it
+        # (LED 1 at the top of the screen, like LED 1 on the left for a strip under it)
+        self.edge = edge
         self.rows = (np.linspace(self.SAMPLE_TOP, 0.999, self.NROWS) if edge == "bottom"
-                     else np.linspace(0.001, 0.30, 14))
+                     else np.linspace(0.001, 0.30, 14) if edge == "top"
+                     else np.linspace(0.004, 0.996, self.SIDE_ROWS))
         self.out = None
         self.bar = 0.0               # detected letterbox bar height (fraction)
         self._cand = 0.0
@@ -370,9 +375,22 @@ class Ambilight:
         area_col = area[zidx]
         return 1.0 - strength * neutral * (1.0 - area_col)[None, :]
 
-    def process(self, lin: np.ndarray, n: int, s: dict, dt: float) -> np.ndarray:
+    def process(self, lin: np.ndarray, n: int, s: dict, dt: float, aspect: float = 16 / 9) -> np.ndarray:
         depth = s.get("screen_depth", 0.12)
-        if self.edge == "top":
+        span = None
+        if self.edge in ("left", "right"):
+            # a band as wide as the bottom band is high, down the side of the picture (inside
+            # letterbox bars and above the taskbar; self.bar / self.limit come from the bottom strip)
+            cols = lin.shape[1]
+            k = max(1, int(round(cols * min(0.4, depth / max(aspect, 0.5)))))
+            side = lin[:, :k] if self.edge == "left" else lin[:, cols - k:]
+            pad = 0.012 if self.bar > 0 else 0.0
+            lo = int(np.searchsorted(self.rows, self.bar + pad))
+            hi = int(np.searchsorted(self.rows, self.limit - self.bar - pad))
+            lo = min(lo, len(self.rows) - 1)
+            span = (lo, max(lo + 1, hi))
+            sel = None
+        elif self.edge == "top":
             # letterbox bars are symmetric: the bottom strip's detected bar is used (self.bar set by the worker)
             top = self.bar + (0.012 if self.bar > 0 else 0.0)
             sel = (self.rows >= top - 1e-3) & (self.rows <= top + depth)
@@ -387,17 +405,22 @@ class Ambilight:
             sel = (self.rows >= bottom - depth) & (self.rows <= bottom + 1e-3)
             if not sel.any():
                 sel[-1] = True
-        band = lin[sel]                                      # (r, cols, 3)
-        cols = band.shape[1]
-        h0, h1 = s.get("screen_hstart", 0.0), s.get("screen_hend", 1.0)
-        edges = np.linspace(h0 * cols, h1 * cols, n + 1).astype(int)
+        if span is not None:
+            band = side.transpose(1, 0, 2)                   # (k, rows, 3): along the strip = down the screen
+            cols = band.shape[1]
+        else:
+            band = lin[sel]                                  # (r, cols, 3)
+            cols = band.shape[1]
+            span = (s.get("screen_hstart", 0.0) * cols, s.get("screen_hend", 1.0) * cols)
+        edges = np.linspace(span[0], span[1], n + 1).astype(int)
         edges = np.clip(edges, 0, cols)
         if s.get("screen_tame_white", True):
             band = band * self._white_weights(band, edges)[..., None]
         colsum = np.concatenate([np.zeros((1, 3), np.float32), np.cumsum(band.mean(axis=0), axis=0)])
         width = np.maximum(1, edges[1:] - edges[:-1])[:, None]
         zone = (colsum[np.maximum(edges[1:], edges[:-1] + 1)] - colsum[edges[:-1]]) / width   # (n, 3)
-        if s.get("screen_reverse_top" if self.edge == "top" else "screen_reverse", False):
+        if self.edge in ("bottom", "top") and s.get("screen_reverse_top" if self.edge == "top"
+                                                    else "screen_reverse", False):
             zone = zone[::-1]
 
         # HDR highlights: soft roll-off above the knee instead of hard clipping
@@ -435,7 +458,9 @@ class ScreenWorker(threading.Thread):
         self.running = True
         self.frame: np.ndarray | None = None
         self.frame_top: np.ndarray | None = None      # for a strip mounted above (follows the top edge)
+        self.frames: dict = {}                        # screen edge -> frame, for every edge a strip sits at
         self.amb_top = Ambilight("top")
+        self.amb_side = {e: Ambilight(e) for e in ("left", "right")}
         self.lock = threading.Lock()
         self.fps = 0.0
         self.status = "idle"
@@ -464,11 +489,19 @@ class ScreenWorker(threading.Thread):
                 self._monitor = mon
                 lin = None
             try:
-                want_top = getattr(self.engine.director, "has_top", False)
-                rows = np.concatenate([self.amb_top.rows, self.amb.rows]) if want_top else self.amb.rows
-                got = self.grabber.grab(rows, timeout_ms=15)
+                # the bottom rows are always read (black bars are measured there); the top rows and
+                # the full-height rows for the sides only when a strip sits at that edge
+                edges = set(getattr(self.engine, "screen_edges", ()) or ())
+                blocks = []
+                if "top" in edges:
+                    blocks.append(("top", self.amb_top.rows))
+                if edges & {"left", "right"}:
+                    blocks.append(("side", self.amb_side["left"].rows))
+                blocks.append(("bottom", self.amb.rows))
+                got = self.grabber.grab(np.concatenate([r for _, r in blocks]), timeout_ms=15)
                 if got is not None:
                     lin = got
+                    layout = [(name, len(r)) for name, r in blocks]
                     frames += 1
                 self.active = True
             except Exception as e:
@@ -484,20 +517,27 @@ class ScreenWorker(threading.Thread):
                 self.amb.limit = visible_bottom(self.grabber.hmonitor) if skip else 1.0
             if lin is not None:
                 n = self.engine.n
-                nt = len(self.amb_top.rows)
-                has_top = len(lin) == nt + len(self.amb.rows)
-                lit = self.amb.process(lin[nt:] if has_top else lin, n, s, dt)
+                part, at = {}, 0
+                for name, k in layout:
+                    part[name] = lin[at:at + k]
+                    at += k
                 g = s.get("screen_gamma", 1.5)
                 # LED drive = sRGB^g (like HyperHDR's gamma); engine applies ^2.2 afterwards
-                perceptual = np.power(np.power(lit, 1 / 2.2), g / 2.2)
-                top = None
-                if has_top:
+                drive = lambda lit: np.power(np.power(lit, 1 / 2.2), g / 2.2).astype(np.float32)
+                out = {"bottom": drive(self.amb.process(part["bottom"], n, s, dt))}
+                if "top" in part:
                     self.amb_top.bar = self.amb.bar
-                    lt = self.amb_top.process(lin[:nt], n, s, dt)
-                    top = np.power(np.power(lt, 1 / 2.2), g / 2.2).astype(np.float32)
+                    out["top"] = drive(self.amb_top.process(part["top"], n, s, dt))
+                if "side" in part:
+                    w, h = self.grabber.size
+                    for e in edges & {"left", "right"}:
+                        a = self.amb_side[e]
+                        a.bar, a.limit = self.amb.bar, self.amb.limit
+                        out[e] = drive(a.process(part["side"], n, s, dt, w / max(h, 1)))
                 with self.lock:
-                    self.frame = perceptual.astype(np.float32)
-                    self.frame_top = top
+                    self.frames = out
+                    self.frame = out["bottom"]
+                    self.frame_top = out.get("top")
             if now - t0 >= 1.0:
                 self.fps = frames / (now - t0)
                 frames, t0 = 0, now

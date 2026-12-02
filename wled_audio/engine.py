@@ -29,6 +29,9 @@ DEFAULTS = dict(
     # host -> "bottom" (stage floor) | "top" (truss above) | "mirror" | "left" / "right" (that
     # half of the floor) | "behind" (soft backlight)
     positions={},
+    edges={},                     # host -> edge of the screen the strip sits at (Screen mode):
+                                  # "bottom" | "top" | "left" | "right" ("" = from its place in the show)
+    mirrors={},                   # host -> True: the strip runs the other way (LED 1 at the far end)
     layers=True,                  # layered looks: a wash under beams, hi-hat / snare accents on top
     stereo=True,                  # the side the sound is on gets more light
     rgbw_white=False,             # RGBW strips: drive the white LEDs from RAVE (WLED auto-white: None)
@@ -168,6 +171,8 @@ class Engine(threading.Thread):
         pos = self.s.get("positions", {})
         for i, t in enumerate(self.targets):
             t.position = pos.get(t.host, "bottom" if i == 0 else "mirror")
+            t.edge = self.s.get("edges", {}).get(t.host, "")
+            t.mirror = bool(self.s.get("mirrors", {}).get(t.host, False))
             t.use_white = bool(self.s.get("rgbw_white", False))
 
         def done(t):
@@ -177,6 +182,16 @@ class Engine(threading.Thread):
                 cb(t)
         for t in self.targets:
             t.fetch_async(done)
+
+    @staticmethod
+    def edge_of(t) -> str:
+        """The screen edge a strip follows in Screen mode: the one picked for it, else the top
+        edge for a truss strip and the bottom edge for every other."""
+        return t.edge or ("top" if t.position == "top" else "bottom")
+
+    @property
+    def screen_edges(self) -> set:
+        return {self.edge_of(t) for t in self.targets}
 
     def do(self, fn):
         """Run fn on the engine thread (UI buttons), avoiding races with rendering."""
@@ -396,7 +411,7 @@ class Engine(threading.Thread):
         ctx = dict(speed=self.s["speed"], pan=-f.pan if self.s.get("screen_reverse") else f.pan,
                    pan_top=-f.pan if self.s.get("screen_reverse_top") else f.pan)
         self.director.has_top = any(t.position == "top" for t in self.targets)
-        has_back = self.director.has_back = any(t.position == "behind" for t in self.targets)
+        self.director.has_back = any(t.position == "behind" for t in self.targets)
         img = self.director.render(f, dt, ctx)
         top = self.director.top_frame                 # truss layer (None without a top strip)
         back = self.director.back_frame               # soft backlight (None without a strip behind)
@@ -404,13 +419,12 @@ class Engine(threading.Thread):
         # screen capture as the light source (ambient light), optionally driven by the music
         source = self.s.get("source", "music")
         scr = scr_top = None
+        sides = {}                            # Screen mode: one frame per screen edge a strip sits at
         if source in ("screen", "both"):
             with self.screen.lock:
-                scr, scr_top = self.screen.frame, self.screen.frame_top
-            if scr is not None and len(scr) != len(img):
-                scr = resample(scr, len(img))
-            if scr_top is not None and len(scr_top) != len(img):
-                scr_top = resample(scr_top, len(img))
+                sides = dict(self.screen.frames)
+            sides = {e: (x if len(x) == len(img) else resample(x, len(img))) for e, x in sides.items()}
+            scr, scr_top = sides.get("bottom"), sides.get("top")
         if scr is not None:
             if scr_top is None:
                 scr_top = scr
@@ -419,12 +433,16 @@ class Engine(threading.Thread):
                     self._pulse = 1.0
                 self._pulse *= float(np.exp(-dt / 0.18))
                 dyn = 0.4 + 0.6 * min(1.0, f.volume * 1.2) if not f.silent else 0.55
-                img = np.clip(scr * dyn * (1.0 + 0.4 * self._pulse), 0, 1)
-                top = np.clip(scr_top * dyn * (1.0 + 0.25 * self._pulse), 0, 1)
+                sides = {e: np.clip(x * dyn * (1.0 + (0.25 if e == "top" else 0.4) * self._pulse), 0, 1)
+                         for e, x in sides.items()}
+                img = sides["bottom"]
+                top = sides.get("top", np.clip(scr_top * dyn * (1.0 + 0.25 * self._pulse), 0, 1))
             else:
                 img, top = scr, scr_top
             idle_look = False                 # the screen decides; no silence handling
-            back = self.director.backlight(np.asarray(img, np.float32)) if has_back else None
+            back = None
+        else:
+            sides = {}
         if top is None:
             top = img
 
@@ -442,8 +460,13 @@ class Engine(threading.Thread):
             return x
 
         img, top = post(img), post(top)
-        out = (self._quantize(img, 0), self._quantize(top, 1),
-               self._quantize(post(back), 2) if back is not None else None)
+        out = {"main": self._quantize(img, 0), "top": self._quantize(top, 1),
+               "back": self._quantize(post(back), 2) if back is not None else None}
+        for e in ("left", "right"):           # bottom and top are the main and top frames
+            if e in sides:
+                out[e] = self._quantize(post(sides[e]), e)
+        if sides:
+            out["bottom"], out["screen"] = out["main"], True
 
         # optional delay so the light lines up with laggy (wireless) speakers
         # the learned show is already shifted; live mode can only delay (never predict) except beats
@@ -465,15 +488,19 @@ class Engine(threading.Thread):
         self.pclights.push(img, self.sending)       # PC RGB plays along (or goes dark)
         if self.sending:
             for t in self.targets:
-                fr, half = frame[0], len(frame[0]) // 2
-                if t.position == "top":
-                    fr = frame[1]
-                elif t.position == "behind" and frame[2] is not None:
-                    fr = frame[2]
+                fr, half = frame["main"], len(frame["main"]) // 2
+                if frame.get("screen"):                  # Screen mode: the edge of the screen it sits at
+                    fr = frame.get(self.edge_of(t), fr)
+                elif t.position == "top":
+                    fr = frame["top"]
+                elif t.position == "behind" and frame["back"] is not None:
+                    fr = frame["back"]
                 elif t.position == "left" and half:      # two strips side by side form one stage:
                     fr = fr[:half]                       # sweeps travel from one onto the other
                 elif t.position == "right" and half:
                     fr = fr[half:]
+                if t.mirror:                             # mounted the other way round
+                    fr = fr[::-1]
                 t.send(fr if t.n in (None, len(fr)) else resample(fr.astype(np.float32), t.n).astype(np.uint8))
         with self.lock:
             self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma

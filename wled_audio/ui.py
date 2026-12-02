@@ -12,7 +12,7 @@ from PySide6.QtGui import (QColor, QFont, QImage, QLinearGradient, QPainter, QPa
                            QRadialGradient)
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget
-from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, ExpandLayout, FluentIcon, FluentWindow, InfoBar,
+from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, ExpandLayout, FluentIcon, FluentWindow, InfoBar,
                             InfoBarPosition, LineEdit, MessageBox, NavigationItemPosition, PrimaryPushButton,
                             ProgressBar, PushButton, ScrollArea, SegmentedWidget, SettingCard, SettingCardGroup,
                             SimpleCardWidget, Slider, StrongBodyLabel, SubtitleLabel, SwitchButton, Theme,
@@ -1022,17 +1022,29 @@ class MainWindow(FluentWindow):
         self.wled_group = g
         # where each strip hangs: floor (bottom), truss (top) or a mirror of the floor
         self.pos_keys = ["bottom", "top", "mirror", "left", "right", "behind"]
-        self.pos_names = ["Bottom · stage floor", "Top · truss above", "Mirror · same as bottom",
+        self.pos_names = ["Bottom · stage floor", "Top · truss above", "Copy · same as bottom",
                           "Left · left half of the show", "Right · right half of the show",
                           "Behind · soft backlight"]
+        self.edge_keys = ["", "bottom", "top", "left", "right"]
+        self.edge_names = ["Screen: automatic", "Screen: bottom", "Screen: top", "Screen: left", "Screen: right"]
         self.strip_cards = []
         for _ in range(4):
             cb = ComboBox(pg.view)
             cb.addItems(self.pos_names)
-            cb.setMinimumWidth(230)
-            card = card_with("ALIGNMENT", "Strip", "", cb)
+            cb.setMinimumWidth(215)
+            cb.setToolTip("Music: where this strip hangs in the show")
+            eb = ComboBox(pg.view)                       # Screen mode: which edge of the screen it follows
+            eb.addItems(self.edge_names)
+            eb.setMinimumWidth(150)
+            eb.setToolTip("Screen: the edge of the screen this strip sits at. "
+                          "Left and right run from the top of the screen down.")
+            mb = CheckBox("Mirrored", pg.view)
+            mb.setToolTip("The strip is mounted the other way round: LED 1 at the far end")
+            card = card_with("ALIGNMENT", "Strip", "", cb, eb, mb)
             cb.currentIndexChanged.connect(lambda i, c=card: self._set_position(c, i))
-            card.combo, card.host = cb, None
+            eb.currentIndexChanged.connect(lambda i, c=card: self._set_edge(c, i))
+            mb.toggled.connect(lambda on, c=card: self._set_mirror(c, on))
+            card.combo, card.edge_combo, card.mirror_box, card.host = cb, eb, mb, None
             g.addSettingCard(card)
             card.hide()
             self.strip_cards.append(card)
@@ -1284,6 +1296,11 @@ class MainWindow(FluentWindow):
                 card.combo.blockSignals(True)
                 card.combo.setCurrentIndex(self.pos_keys.index(t.position) if t.position in self.pos_keys else 0)
                 card.combo.blockSignals(False)
+                for w, value in ((card.edge_combo, self.edge_keys.index(t.edge) if t.edge in self.edge_keys else 0),
+                                 (card.mirror_box, bool(t.mirror))):
+                    w.blockSignals(True)
+                    w.setCurrentIndex(value) if w is card.edge_combo else w.setChecked(value)
+                    w.blockSignals(False)
                 card.setTitle(f"{t.name if t.online else 'WLED'} · {t.host}")
                 card.setContent(f"{t.n} LEDs · where this strip hangs" if t.n else "where this strip hangs")
                 card.show()
@@ -1302,6 +1319,23 @@ class MainWindow(FluentWindow):
         for t in self.engine.targets:
             if t.host == card.host:
                 t.position = key
+
+    def _set_edge(self, card, idx):
+        if not card.host:
+            return
+        key = self.edge_keys[idx]
+        self.settings.setdefault("edges", {})[card.host] = key
+        for t in self.engine.targets:
+            if t.host == card.host:
+                t.edge = key
+
+    def _set_mirror(self, card, on):
+        if not card.host:
+            return
+        self.settings.setdefault("mirrors", {})[card.host] = bool(on)
+        for t in self.engine.targets:
+            if t.host == card.host:
+                t.mirror = bool(on)
 
     def _find_wleds(self, auto: bool):
         """Scan the LAN for WLEDs; new ones are added (the first new one as the top strip)."""
