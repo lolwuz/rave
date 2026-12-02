@@ -70,7 +70,7 @@ DEFAULTS = dict(
     screen_taskbar=True,          # ignore the Windows taskbar while it is visible
     screen_tame_white=True,       # white text / UI barely lights the strip; bright scenes still do
     screen_smooth_ms=150,
-    screen_calm=0.6,              # steady light: small changes (grain, noise) glide in slowly; 0 = off
+    screen_calm=0.8,              # steady light: small changes (grain, noise) glide in slowly; 0 = off
     screen_dark=0.7,              # dim dark scenes: shadows fall away faster than the picture; 0 = off
     screen_sat=1.15,
     screen_gamma=1.5,             # like HyperHDR's gamma (your HyperHDR uses 1.5)

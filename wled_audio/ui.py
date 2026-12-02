@@ -986,8 +986,8 @@ class MainWindow(FluentWindow):
                                     "colour and HDR highlights still shine", self.tame_sw))
         for args in (("SPEED_HIGH", "Smoothing", "Softens fast changes (your HyperHDR uses 150 ms)",
                       "screen_smooth_ms", 0, 600, 1, "{:.0f} ms"),
-                     ("SPEED_OFF", "Steady light", "Calms flicker from film grain and small movements; "
-                      "cuts and explosions stay fast", "screen_calm", 0, 100, 0.01, "{:.0%}"),
+                     ("SPEED_OFF", "Steady light", "Broad, flowing light like the glow behind a TV: colours blend "
+                      "along the strip and glide in time", "screen_calm", 0, 100, 0.01, "{:.0%}"),
                      ("BRIGHTNESS", "Dim dark scenes", "A dark film gives a dark room instead of a grey glow",
                       "screen_dark", 0, 100, 0.01, "{:.0%}"),
                      ("PALETTE", "Saturation", "Make the screen colours richer", "screen_sat", 50, 200, 0.01,

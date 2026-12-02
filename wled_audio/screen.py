@@ -309,6 +309,7 @@ class Ambilight:
                      else np.linspace(0.001, 0.30, 14) if edge == "top"
                      else np.linspace(0.004, 0.996, self.SIDE_ROWS))
         self.out = None
+        self.glide = None            # the smoothed light that is sent on
         self.bar = 0.0               # detected letterbox bar height (fraction)
         self._cand = 0.0
         self._cand_n = 0
@@ -456,29 +457,38 @@ class Ambilight:
 
         # smoothing (HyperHDR 'linear' style, time constant in ms)
         tau = max(0.001, s.get("screen_smooth_ms", 150) / 1000.0 / 3.0)
-        calm = float(s.get("screen_calm", 0.6))
+        calm = float(s.get("screen_calm", 0.8))
         if self.out is None or len(self.out) != n:
-            self.out = zone
+            self.out = self.glide = zone
         elif calm <= 0:
-            self.out = self.out + (zone - self.out) * min(1.0, dt / tau)
+            self.out = self.glide = self.out + (zone - self.out) * min(1.0, dt / tau)
         else:
-            # steady light: film grain, compression noise and small movements change a zone a
-            # little, a cut or an explosion changes it a lot. Small changes (relative to how
-            # bright the zone is) glide in slowly, big ones keep the speed set above; and
-            # neighbouring LEDs share a little, so single LEDs don't twinkle on their own.
-            if n >= 3:
-                z = zone.copy()
-                z[1:-1] = zone[1:-1] * (1 - 0.5 * calm) + (zone[:-2] + zone[2:]) * (0.25 * calm)
-                zone = z
+            # steady light, like the glow behind a TV: broad soft colours that flow instead of
+            # following every pixel.
+            # 1. along the strip: neighbouring LEDs blend (a wash, not a row of pixels)
+            sigma = max(0.6, n / 25.0) * calm
+            r = int(3 * sigma + 0.5)
+            if r >= 1 and n >= 3:
+                k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2).astype(np.float32)
+                k /= k.sum()
+                pad = np.pad(zone, ((r, r), (0, 0)), mode="edge")
+                zone = np.stack([np.convolve(pad[:, c], k, mode="valid") for c in range(3)], axis=1)
+            # 2. in time: film grain, compression noise and small movements change a zone a
+            # little, a cut or an explosion a lot. Small changes (relative to how bright the zone
+            # is) drift in slowly; big ones move at the speed set above, a little gentler.
             change = np.abs(zone - self.out).max(axis=1)
             rel = change / (np.maximum(zone, self.out).max(axis=1) + 0.03)
             fast = self._smooth(rel, 0.06, 0.3)
-            slow_tau = tau * (1.0 + 10.0 * calm) + 0.15 * calm
-            t_eff = slow_tau + (tau - slow_tau) * fast
+            quick = tau * (1.0 + 1.5 * calm)
+            slow_tau = tau * (1.0 + 10.0 * calm) + 0.25 * calm
+            t_eff = slow_tau + (quick - slow_tau) * fast
             self.out = self.out + (zone - self.out) * np.minimum(1.0, dt / t_eff)[:, None]
+            # 3. a second, plain glide on top: changes ease in and out instead of starting with
+            # a jerk, and the steps between video frames (24-30 a second) disappear
+            self.glide = self.glide + (self.out - self.glide) * min(1.0, dt / (0.10 * calm + 1e-3))
         # preview of what was sampled (sRGB-ish, downsized)
         self.band_img = np.clip(band.mean(axis=0), 0, 1) ** (1 / 2.2)
-        return self.out
+        return self.glide
 
 
 class ScreenWorker(threading.Thread):
