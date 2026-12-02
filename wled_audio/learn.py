@@ -1089,7 +1089,9 @@ class SongLearner:
         sg, sy = self.song, self.sync
         if sg is None and self.preview is not None and self.preview.placed:
             sg, sy = self.preview, self.preview_sync          # pre-listened part of a new song
-        if sg is None or sy is None or not sy.locked:
+        # paused: the song clock stands still. Playing the map there would repeat that one
+        # moment (and its kick or hi-hat) on every frame; the live audio says what is true: silence
+        if sg is None or sy is None or not sy.locked or not sy.playing:
             self._prev_t = None
             return f
         t = sy.time(now) + lead

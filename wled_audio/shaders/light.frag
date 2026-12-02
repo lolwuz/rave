@@ -10,19 +10,27 @@ vec3 stageLight(vec2 uv) {
     float energy = 0.45 + 0.55 * show.y;
     float haze = fbm(vec2(p.x * 2.0 + t * 0.03, p.y * 2.4 - t * 0.11));
     haze = 0.3 + 1.25 * haze * haze;
+    haze *= 1.0 + 0.3 * fx.x * (uv.x - 0.5) * 2.0;                 // brighter on the side the sound is on
+    haze *= 1.0 + 0.25 * hatEnv() * vnoise(p * 60.0 + t * 3.0);    // hi-hats glitter in the haze
     vec3 col = vec3(0.0);
     if (uv.y >= Y0) {
         const int NB = 16;
         float sway = 0.22 + 0.12 * show.y;
         float fan = 0.75 * sin(t * 0.09);
         float bp = sin(tm.z * 2.0 * PI) * 0.05 * energy;
-        float spread = 0.07 + 0.05 * kickEnv() * energy;
+        float spread = 0.07 + 0.05 * kickEnv() * energy + 0.03 * snareEnv();
+        // small parts of the song run half the rig; the big ones (and the last chorus) all of it
+        float rig = smoothstep(0.35, 0.75, level() + 0.25 * song.y);
         for (int i = 0; i < NB; i++) {
             float fi = (float(i) + 0.5) / float(NB);
             vec3 c = ledSoft(fi, 0.5 / float(NB));
+            if (i % 2 == 1) c *= rig;
             if (luma(c) < 0.0005) continue;
             float side = (i % 2 == 0) ? 1.0 : -1.0;
-            float ang = sin(t * 0.33 + float(i) * 0.83) * sway + (fi - 0.5) * fan + bp * side;
+            // the beams lean the way the light on the strip is moving (scanners, moving heads)
+            float lean = (fi < 0.5 ? fx2.x : fx2.y) * 0.55;
+            float ang = sin(t * 0.33 + float(i) * 0.83 + fx.z * 40.0) * sway * (1.0 - 0.5 * abs(lean))
+                      + (fi - 0.5) * fan + bp * side + lean;
             vec2 dir = vec2(sin(ang), cos(ang));
             vec2 v = p - vec2(fi * A, Y0);
             float along = dot(v, dir);
@@ -58,7 +66,8 @@ vec3 stageLight(vec2 uv) {
         col += texture(prevTex, fbUV(m)).rgb * 0.30 * exp(-dy * 4.0);
     }
     // faint backdrop in the show's palette so the stage is never pitch black
-    col += pal(uv.x * 0.3 + t * 0.008) * 0.006 * (0.4 + show.y) * smoothstep(Y0, 1.0, uv.y);
+    col += mix(fillCol.rgb, keyCol.rgb, fbm(vec2(uv.x * 1.5 + t * 0.02, t * 0.03)))
+         * 0.008 * (0.4 + show.y) * smoothstep(Y0, 1.0, uv.y);
     // blinder: the haze lights up warm white
     col += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.35 * haze;
     if (uv.y >= Y0) {
@@ -94,10 +103,15 @@ vec3 liquidLight(vec2 uv) {
     vec2 p = vec2((uv.x - 0.5) * A, uv.y - 0.5);
     float r = length(p);
     float zoom = 1.0 + (0.006 + 0.016 * audio.x + 0.035 * kickEnv()) * f;
-    float rot = (0.003 * sin(t * 0.21) + 0.005 * (audio.y - 0.25)) * f;
+    float turn = fx.z < 0.5 ? 1.0 : -1.0;
+    float rot = turn * (0.003 * sin(t * 0.21) + 0.005 * (audio.y - 0.25) + 0.002 * level()) * f;
     vec2 q = p / zoom;
+    float folds = floor(fract(fx.z * 5.0) * 3.0);          // 0 = free, 1 = mirrored, 2 = four-fold
+    if (folds > 0.5) q.x = abs(q.x);
+    if (folds > 1.5) q.y = abs(q.y);
     q = mat2(cos(rot), -sin(rot), sin(rot), cos(rot)) * q;
-    q += 0.0025 * f * (0.4 + audio.z) * vec2(sin(p.y * 7.0 + t * 1.1), cos(p.x * 6.0 - t * 0.9));
+    float kx = 5.0 + 4.0 * fx.w;                           // the ripple changes with every part
+    q += 0.0025 * f * (0.4 + audio.z) * vec2(sin(p.y * (kx + 2.0) + t * 1.1), cos(p.x * kx - t * 0.9));
     vec2 quv = vec2(q.x / A + 0.5, q.y + 0.5);
     vec2 px = 1.0 / res.zw;
     vec3 prev = texture(prevTex, fbUV(quv)).rgb * 0.5
@@ -133,6 +147,27 @@ vec3 hiveLight(vec2 uv) {
     return hiveAt(uv, false) * 0.85;
 }
 
+vec3 scopeLight(vec2 uv) {
+    // echoes of the line drift away from it, up and down, and fade
+    float f = clamp(tm.y * 60.0, 0.0, 4.0);
+    float mid = show.w > 0.5 ? 0.51 : 0.5;
+    vec2 q = vec2(0.5 + (uv.x - 0.5) / (1.0 + 0.004 * f), mid + (uv.y - mid) / (1.0 + (0.022 + 0.03 * kickEnv()) * f));
+    vec3 prev = texture(prevTex, fbUV(q)).rgb * pow(0.90 + 0.05 * level(), f);
+    vec3 c = scopeLines(uv, 0.007) * 0.55 * f;
+    c += avg.rgb * exp(-abs(uv.y - mid) * 9.0) * 0.03 * (1.0 + 2.0 * kickEnv());
+    return min(max(prev, c) + c * 0.3, vec3(8.0));
+}
+
+vec3 burstLight(vec2 uv) {
+    float f = clamp(tm.y * 60.0, 0.0, 4.0);
+    // trails: the last frame, sinking a little
+    vec3 prev = texture(prevTex, fbUV(uv + vec2(0.0, 0.0018 * f))).rgb * pow(0.86, f);
+    vec3 c = bursts(uv);
+    // the strip glows along the bottom so the stage is never empty
+    c += ledSoft(uv.x, 0.03) * (exp(-uv.y * 22.0) * 0.7 + exp(-uv.y * 4.0) * 0.06 * (1.0 + 1.5 * kickEnv()));
+    return min(max(prev, c), vec3(8.0));
+}
+
 void main() {
     int look = int(cfg.x + 0.5);
     vec3 c;
@@ -143,6 +178,8 @@ void main() {
     else if (look == 4) c = curtainLight(vUV);
     else if (look == 5) c = floorLight(vUV);
     else if (look == 6) c = eqLight(vUV);
-    else c = hiveLight(vUV);
+    else if (look == 7) c = hiveLight(vUV);
+    else if (look == 8) c = scopeLight(vUV);
+    else c = burstLight(vUV);
     fragColor = vec4(max(c, vec3(0.0)), 1.0);
 }

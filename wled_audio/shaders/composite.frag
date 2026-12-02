@@ -1,20 +1,7 @@
 #version 440
-// Composite pass at full resolution: the light buffer + bloom + the crisp parts of each look,
-// then output as scRGB (HDR displays, highlights above SDR white) or tone-mapped, dithered sRGB.
+// Composite pass at full resolution: the light buffer + the crisp parts of each look, as linear
+// HDR light. down.frag builds the bloom chain from it and final.frag puts it on the screen.
 #include "common.glsl"
-
-vec3 bloom(vec2 uv) {
-    vec2 px = 1.0 / res.zw;
-    vec3 s = vec3(0.0);
-    for (int i = 0; i < 8; i++) {
-        float a = float(i) * 0.785398 + 0.39;
-        vec2 o = vec2(cos(a), sin(a));
-        s += texture(prevTex, fbUV(uv + o * px * 3.0)).rgb;
-        s += texture(prevTex, fbUV(uv + o.yx * vec2(1.0, -1.0) * px * 8.0)).rgb * 0.7;
-        s += texture(prevTex, fbUV(uv + o * px * 18.0)).rgb * 0.45;
-    }
-    return s / (8.0 * 2.15);
-}
 
 vec3 stageSharp(vec2 uv) {
     float n = nLeds();
@@ -87,42 +74,21 @@ vec3 hiveSharp(vec2 uv) {
     return hiveAt(uv, true);
 }
 
-vec3 finish(vec3 c, vec2 uv) {
-    vec2 v = (uv - 0.5) * vec2(1.0, 1.15);
-    c *= 1.0 - 0.5 * smoothstep(0.3, 0.9, length(v));
-    float m = max(max(c.r, c.g), c.b);
-    if (cfg.y > 0.5) {
-        // HDR: 1.0 = SDR white; very hot light turns white and rolls off softly towards the peak
-        c += vec3(max(m - 2.0, 0.0) * 0.10);
-        m = max(max(c.r, c.g), c.b);
-        float pk = max(cfg.w, 1.25);
-        if (m > 1.0) c *= (1.0 + (pk - 1.0) * (1.0 - exp(-(m - 1.0) / (pk - 1.0)))) / m;
-        return c * cfg.z;
-    }
-    // SDR: overexposed light burns towards white, then a soft shoulder
-    c += vec3(max(m - 1.0, 0.0) * 0.2);
-    vec3 k = vec3(0.72);
-    c = mix(c, k + (1.0 - k) * (1.0 - exp(-(c - k) / (1.0 - k))), step(k, c));
-    c = clamp(c, 0.0, 1.0);
-    c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));   // sRGB
-    c += (hash12(gl_FragCoord.xy + fract(tm.x * 7.13) * 91.0) - 0.5) / 255.0;   // dither: no banding
-    return c;
-}
-
 void main() {
     vec2 uv = vUV;
     int look = int(cfg.x + 0.5);
     vec3 base = texture(prevTex, fbUV(uv)).rgb;
-    vec3 b = bloom(uv);
     vec3 c;
-    if (look == 0) c = base + b * 0.35 + stageSharp(uv);
-    else if (look == 1) c = wallSharp(uv) + base * 0.18 + b * 0.5;
-    else if (look == 2) c = tunnel(uv, 1.0 / res.y) * 0.8 + base * 0.3 + b * 0.4;
-    else if (look == 3) c = base + b * 0.35 + liquidRing(uv, 0.0028) * 1.3;
-    else if (look == 4) c = curtainSharp(uv) + base * 0.18 + b * 0.5;
-    else if (look == 5) c = floorSharp(uv) + base * 0.22 + b * 0.5;
-    else if (look == 6) c = eqSharp(uv) + base * 0.18 + b * 0.55;
-    else c = hiveSharp(uv) + base * 0.18 + b * 0.5;
-    c += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.08;  // blinder: the whole room lights up a bit
-    fragColor = vec4(finish(c, uv), 1.0);
+    if (look == 0) c = base + stageSharp(uv);
+    else if (look == 1) c = wallSharp(uv) + base * 0.18;
+    else if (look == 2) c = tunnel(uv, 1.0 / res.y) * 0.8 + base * 0.3;
+    else if (look == 3) c = base + liquidRing(uv, 0.0028) * 1.3;
+    else if (look == 4) c = curtainSharp(uv) + base * 0.18;
+    else if (look == 5) c = floorSharp(uv) + base * 0.22;
+    else if (look == 6) c = eqSharp(uv) + base * 0.18;
+    else if (look == 7) c = hiveSharp(uv) + base * 0.18;
+    else if (look == 8) c = base + scopeLines(uv, 0.0022) * 1.6;
+    else c = base * 1.25;
+    c += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.045;  // blinder: the whole room lights up a bit
+    fragColor = vec4(max(c, vec3(0.0)), 1.0);             // linear light; the final pass blooms and tone-maps
 }

@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SOURCES = ("fullscreen.vert", "light.frag", "composite.frag")
+SOURCES = ("fullscreen.vert", "light.frag", "composite.frag", "down.frag", "final.frag")
 
 
 def qsb_tool() -> str:

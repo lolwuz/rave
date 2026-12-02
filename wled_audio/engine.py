@@ -122,8 +122,10 @@ class Engine(threading.Thread):
         self.lock = threading.Lock()
         self.frame = np.zeros((self.n, 3), np.uint8)
         self.frame_top = None
-        # every rendered frame (t, frame, top, features, hit) for the visualizer, which takes them
-        # in order at the display's refresh instead of sampling the latest one on a UI timer
+        # every rendered frame (t, frame, top, features, hit, show) for the visualizer, which takes
+        # them in order at the display's refresh instead of sampling the latest one on a UI timer.
+        # The frames are the show before the brightness slider; `show` is what the director is
+        # doing (song part, lift, colours) plus the newest audio for waveform looks.
         self.vis_frames: deque = deque(maxlen=32)
         self.features = Features()
         self.fps = 0.0
@@ -426,6 +428,9 @@ class Engine(threading.Thread):
         if top is None:
             top = img
 
+        vis = (np.clip(img, 0, 1) * 255).astype(np.uint8)
+        vis_top = (np.clip(top, 0, 1) * 255).astype(np.uint8) if self.director.has_top else None
+
         def post(x):
             sat = self.s["saturation"] if scr is None else 1.0
             if abs(sat - 1.0) > 0.01:
@@ -474,27 +479,38 @@ class Engine(threading.Thread):
             self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma
             self.frame_top = (top * 255).astype(np.uint8) if self.director.has_top else None
             self.features = f
-        self.vis_frames.append((now, self.frame, self.frame_top, f, self.director.hit))
+        d = self.director
+        music = scr is None or source == "both"
+        self.vis_frames.append((now, vis, vis_top, f, d.hit, dict(
+            role=d.role if music else "", lift=d.lift, calm=d.calm or not d.profile().hits,
+            seed=d.theme.seed if d.theme else 0, title=d.song_title, scene=d.scene_title(),
+            roles=d._current_palette().roles, wave=self.capture.ring.latest(1536))))
 
     def _quantize(self, x: np.ndarray, key: int) -> np.ndarray:
         """Perceptual 0..1 -> 8-bit LED values (gamma 2.2) with temporal dithering: dim
         levels and slow fades fall between the few lowest LED codes, so each pixel carries
         its rounding error to the next frame. Fades glide instead of stepping, and dim
-        glows keep their colour. Near-black stays black (no sparkle)."""
+        glows keep their colour. Below the first LED step there is nothing to dither with:
+        blinking between off and step 1 is a flicker you can see (an idle glow, a dark
+        screen). There a LED is simply on or off, and it only changes when the level has
+        clearly moved (on above 0.6 of a step, off below 0.35)."""
         v = np.power(np.clip(x, 0, 1), 2.2) * 255.0
         errs = getattr(self, "_dither_err", None)
         if errs is None:
             errs = self._dither_err = {}
+            self._low_on = {}
         err = errs.get(key)
+        on = self._low_on.get(key)
         if err is None or err.shape != v.shape:
-            err = np.zeros_like(v)
+            err, on = np.zeros_like(v), np.zeros(v.shape, bool)
         acc = v + err
         q = np.floor(acc + 0.5)
-        dark = v < 0.3
-        q[dark] = 0.0
+        low = v < 1.0
+        on = np.where(v > 0.6, True, np.where(v < 0.35, False, on))
+        q[low] = on[low]
         err = np.clip(acc - q, -0.5, 0.5)
-        err[dark] = 0.0
-        errs[key] = err
+        err[low] = 0.0
+        errs[key], self._low_on[key] = err, on
         return np.clip(q, 0, 255).astype(np.uint8)
 
     def stop(self):

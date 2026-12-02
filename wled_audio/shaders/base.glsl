@@ -1,0 +1,40 @@
+// Shared by every fragment shader: the full-screen triangle's UV, the output and the one uniform block.
+
+layout(location = 0) in vec2 vUV;              // 0..1, y up
+layout(location = 0) out vec4 fragColor;
+
+layout(std140, binding = 0) uniform U {
+    vec4 res;     // full w, full h, light-buffer w, light-buffer h (pixels)
+    vec4 tm;      // time (s), dt (s), beat phase 0..1, bpm
+    vec4 ages;    // seconds since kick, beat, drop, onset
+    vec4 audio;   // bass, mid, treble, volume
+    vec4 show;    // blinder hit, intensity, LED count, has top strip
+    vec4 cfg;     // look, hdr output, scRGB value of SDR white, highlight peak (in SDR-white units)
+    vec4 hist;    // newest history row (fractional), rows in the ring, rows per second, framebuffer y-up
+    vec4 avg;     // average LED colour (linear), brightest LED
+    vec4 bands[6];
+    vec4 song;    // part level 0..1 (breakdown low, drop 1), lift 0..1 (first chorus .. last), build-up progress 0..1, seconds to the drop (-1 unknown)
+    vec4 ages2;   // seconds since snare, hi-hat, downbeat, the part changed
+    vec4 kicks;   // seconds since each of the last four kicks
+    vec4 kseed;   // a random number per kick (stays with it)
+    vec4 snares;  // the same for the last four snares
+    vec4 sseed;
+    vec4 fx;      // stereo balance -1..1, look fade 0..1, song seed 0..1, variation 0..1 (new per part)
+    vec4 fx2;     // light moving on the strip: left half, right half (-1..1); title overlay alpha; tempo scale (1 = 120 BPM)
+    vec4 keyCol;  // the palette's key, fill and accent colour (linear)
+    vec4 fillCol;
+    vec4 accCol;
+};
+
+const float PI = 3.14159265;
+
+float aspect() { return res.x / max(res.y, 1.0); }
+// sample a texture we rendered ourselves at the logical position uv (y up)
+vec2 fbUV(vec2 uv) { return vec2(uv.x, hist.w > 0.5 ? uv.y : 1.0 - uv.y); }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}

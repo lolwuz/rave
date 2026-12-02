@@ -718,9 +718,9 @@ class IdleGlow(Effect):
     description = "Very dim, slowly breathing colour (for silence)"
 
     def draw(self, f, dt, pal, ctx):
-        b = 0.06 + 0.04 * math.sin(self.t * 0.6)
+        b = 0.09 + 0.03 * math.sin(self.t * 0.6)        # stays above the LEDs' first step while it breathes
         v = fbm(self.u * 1.5 + self.t * 0.02, self.t * 0.05)
-        return pal(v * 0.4 + self.t * 0.01 + ctx["shift"]) * (b * (0.7 + 0.3 * v))[:, None]
+        return pal(v * 0.4 + self.t * 0.01 + ctx["shift"]) * b       # even brightness: it sits near the LEDs' first step
 
 
 # --------------------------------------------------------------------------- concert set

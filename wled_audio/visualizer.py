@@ -11,10 +11,18 @@ LED history) and the show's palette; the audio features only drive motion and pu
                 and only while it is exposed.
 * VisualizerPage – the Fluent page: looks, display picker, HDR switch, fullscreen.
 
-Two passes per frame: a soft light buffer at reduced resolution (with feedback for haze,
-trails and the liquid warp), then a full-resolution composite with bloom and the crisp
-parts of each look. A native window is used instead of QOpenGLWidget because GL widgets
-make the whole Mica window black, and the widget backing store can't show HDR anyway.
+* Pipeline    – the GPU passes, shared by the windows and tools/render_vis.py.
+
+Per frame: a soft light buffer at reduced resolution (with feedback for haze, trails and
+the liquid warp), a full-resolution composite with the crisp parts of each look (linear
+HDR light), a five-level bloom chain of that picture, and a final pass that adds the glow,
+moves the camera with the song (push-in on a build-up, shock ring on a drop), draws the
+song title and tone-maps. A native window is used instead of QOpenGLWidget because GL
+widgets make the whole Mica window black, and the widget backing store can't show HDR anyway.
+
+The visualizer knows the song like the lights do: the part (verse, chorus, build-up, drop),
+how big this chorus is (the arc), snares, hi-hats, downbeats, the stereo balance, the
+palette's key / fill / accent colours and the audio waveform all reach the shaders.
 """
 from __future__ import annotations
 
@@ -26,7 +34,7 @@ from ctypes import wintypes
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QRhi, QRhiBuffer, QRhiColorAttachment,
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QImage, QPainter, QRhi, QRhiBuffer, QRhiColorAttachment,
                            QRhiD3D11InitParams, QRhiDepthStencilClearValue, QRhiSampler,
                            QRhiShaderResourceBinding, QRhiShaderStage,
                            QRhiSwapChain, QRhiTexture, QRhiTextureRenderTargetDescription,
@@ -38,10 +46,18 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, Prima
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
 LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), ("liquid", "Liquid"),
-         ("curtain", "Curtain"), ("floor", "Light floor"), ("eq", "LED EQ"), ("hive", "Hive"))
+         ("curtain", "Curtain"), ("floor", "Light floor"), ("eq", "LED EQ"), ("hive", "Hive"),
+         ("scope", "Scope"), ("burst", "Sparks"))
 LOOK_KEYS = [k for k, _ in LOOKS]
+CALM_LOOKS = ["stage", "liquid", "curtain", "floor", "scope"]     # Auto: looks that suit a quiet song
 LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
-UBUF_SIZE = 14 * 16       # 8 vec4 + bands[6]
+UBUF_SIZE = 25 * 16       # see shaders/base.glsl
+BLOOM_LEVELS = 5
+TITLE_SIZE = (1024, 160)
+# how big each part of the song is for the picture (the lights use the same idea)
+PART_LEVEL = {"": 0.55, "idle": 0.1, "intro": 0.3, "verse": 0.5, "breakdown": 0.25, "build": 0.6,
+              "chorus": 0.85, "drop": 1.0}
+PEAKS = ("chorus", "drop")
 
 
 # =============================================================================== displays
@@ -142,14 +158,15 @@ def screen_key(screen) -> str:
 # =============================================================================== shared state
 class VisState:
     """What the visualizer shows: the engine's frames (pulled at the display's refresh)
-    plus the palette and brightness (set by the UI tick)."""
+    with what the director is doing, plus the palette (set by the UI tick)."""
     W = 256                   # texels per LED row (longer strips are resampled)
     H = 256                   # rows of LED history: 60 per second, about 4 seconds
     RATE = 60.0
 
     def __init__(self):
-        self.data = np.zeros((4, self.W, 4), np.uint8)
+        self.data = np.zeros((4, self.W, 4), np.uint8)   # rows: bottom strip, top strip, palette, waveform
         self.data[..., 3] = 255
+        self.data[3, :, :3] = 128
         self.hist = np.zeros((self.H, self.W, 4), np.uint8)
         self.hist[..., 3] = 255
         self.rows = 0                         # history rows written so far
@@ -159,6 +176,9 @@ class VisState:
         self.t0 = time.perf_counter()
         self._hist_t: float | None = None
         self.kick_t = self.beat_t = self.drop_t = self.onset_t = -1e9
+        self.snare_t = self.hat_t = self.down_t = self.part_t = self.song_t = -1e9
+        self.kick_ts, self.kick_seeds = [-1e9] * 4, [0.0] * 4      # the last four kicks / snares
+        self.snare_ts, self.snare_seeds = [-1e9] * 4, [0.0] * 4
         self._beat_count = None
         self.bpm = 120.0
         self.phase = 0.0
@@ -169,8 +189,25 @@ class VisState:
         self.hit = 0.0
         self.intensity = 0.5
         self.fed = 0.0
-        self.brightness = 1.0
         self.source = deque()                 # the engine's frame queue (Engine.vis_frames)
+        # the song, as the director sees it
+        self.role = ""
+        self.level = self.level_to = 0.55     # how big this part is (smoothed for the picture)
+        self.build = self.build_to = 0.0      # build-up progress
+        self.lift = 0.5
+        self.drop_in = -1.0
+        self.pan = 0.0
+        self.seed = 0                         # the song's theme seed: each song gets its own variations
+        self.title, self.scene = "", ""
+        self.title_ver = 0
+        self.calm = False
+        self.song_id = self.parts = self.peaks = self.drops = 0     # counters the Auto look follows
+        self.roles = np.full((3, 3), 0.2, np.float32)               # key / fill / accent, linear
+        self.flow = np.zeros(2, np.float32)   # which way the light moves on the left / right half
+        self._cent = [None, None]
+        self._wave_peak = 0.05
+        self._tscale = 1.0
+        self._rng = np.random.default_rng()
 
     @staticmethod
     def _fit(frame: np.ndarray, w: int) -> np.ndarray:
@@ -180,12 +217,11 @@ class VisState:
         x = np.linspace(0, n - 1, w)
         return np.stack([np.interp(x, np.arange(n), frame[:, c]) for c in range(3)], axis=1)
 
-    def set_style(self, lut, brightness: float):
-        """Palette and brightness slider (UI tick)."""
+    def set_style(self, lut, brightness: float = 1.0):
+        """The palette (UI tick). The frames already come without the brightness slider."""
         if lut is not None and len(lut) == 256:
             self.data[2, :, :3] = np.clip(np.asarray(lut) * 255.0, 0, 255).astype(np.uint8)
             self.version += 1
-        self.brightness = float(brightness)
 
     def pull(self):
         """Take the engine's new frames, in order (called once per displayed frame).
@@ -200,14 +236,13 @@ class VisState:
                 break
             self.push(*item)
 
-    def push(self, t: float, frame, top, f, hit: float):
-        gain = 1.0 / max(0.08, self.brightness)          # show the show, not the brightness slider
-        fr = np.clip(self._fit(frame.astype(np.float32), self.W) * gain, 0, 255).astype(np.uint8)
+    def push(self, t: float, frame, top, f, hit: float, show: dict | None = None):
+        fr = np.clip(self._fit(frame.astype(np.float32), self.W), 0, 255).astype(np.uint8)
         n = len(fr)
         self.n = max(1, n)
         self.data[0, :n, :3] = fr
         if top is not None and len(top):
-            tp = np.clip(self._fit(top.astype(np.float32), self.W) * gain, 0, 255).astype(np.uint8)
+            tp = np.clip(self._fit(top.astype(np.float32), self.W), 0, 255).astype(np.uint8)
             self.data[1, :len(tp), :3] = tp
             self.has_top = True
         else:
@@ -221,37 +256,146 @@ class VisState:
         # events become timestamps, so envelopes stay smooth at any frame rate
         if f.kick:
             self.kick_t = t
+            self.kick_ts = [t] + self.kick_ts[:3]
+            self.kick_seeds = [float(self._rng.random() * 50.0)] + self.kick_seeds[:3]
+        if f.snare:
+            self.snare_t = t
+            self.snare_ts = [t] + self.snare_ts[:3]
+            self.snare_seeds = [float(self._rng.random() * 50.0)] + self.snare_seeds[:3]
+        if f.hihat:
+            self.hat_t = t
+        if f.downbeat:
+            self.down_t = t
         if f.onset:
             self.onset_t = t
         if f.drop:
             self.drop_t = t
+            self.drops += 1
         if self._beat_count is not None and f.beat_count != self._beat_count:
             self.beat_t = t
         self._beat_count = f.beat_count
         self.bpm = float(f.bpm) if f.bpm > 0 else 120.0
+        self._tscale = float(np.clip(60.0 / max(40.0, self.bpm) / 0.5, 0.6, 1.6)) if f.beat_conf >= 0.2 else 1.0
         self.phase, self.phase_t = float(f.beat_phase), t
         self.audio[:] = (f.bass, f.mid, f.treble, f.volume)
         b = np.asarray(f.bands, np.float32)
         self.bands[:min(24, len(b))] = b[:24]
         self.intensity = float(f.intensity)
         self.hit = float(hit)
+        self.pan = float(getattr(f, "pan", 0.0))
         lin = (fr[:, :3].astype(np.float32) / 255.0) ** 2.2
         self.avg[:3] = lin.mean(axis=0)
         self.avg[3] = float(lin.max()) if n else 0.0
+        self._flow(fr, n)
+        self._song(t, f, show or {})
         self.fed = t
+
+    def _flow(self, fr: np.ndarray, n: int):
+        """Which way the light is moving on each half of the strip (a scanner, moving heads):
+        the speed of the brightness centre, smoothed. The stage beams lean with it."""
+        lum = fr.max(axis=1).astype(np.float32)
+        half = n // 2
+        for k, (a, b) in enumerate(((0, half), (half, n))):
+            seg = lum[a:b]
+            tot = float(seg.sum())
+            if tot < 6.0 * max(1, b - a):
+                self._cent[k] = None
+                self.flow[k] *= 0.9
+                continue
+            c = float((seg * np.arange(a, b)).sum() / tot / max(1, n))
+            if self._cent[k] is not None:
+                v = (c - self._cent[k]) * self.RATE          # strip lengths per second
+                if abs(v) < 2.0:                             # a jump is a new light, not a moving one
+                    self.flow[k] += (float(np.clip(v / 0.6, -1.0, 1.0)) - self.flow[k]) * 0.12
+            self._cent[k] = c
+
+    def _song(self, t: float, f, show: dict):
+        role = show.get("role", "")
+        seed, title = int(show.get("seed", 0)), show.get("title", "") or ""
+        if (seed, title) != (self.seed, self.title):         # a new song
+            self.seed, self.title = seed, title
+            self.song_id += 1
+            self.song_t = t
+            self.parts = self.peaks = 0
+            self.title_ver += 1
+        if show.get("scene", "") != self.scene:
+            self.scene = show.get("scene", "")
+            self.title_ver += 1
+        if role != self.role:
+            if role in PEAKS and self.role not in PEAKS:
+                self.peaks += 1
+            self.role = role
+            self.parts += 1
+            self.part_t = t
+        self.calm = bool(show.get("calm", False))
+        self.lift = float(show.get("lift", 1)) / 2.0
+        self.level_to = PART_LEVEL.get(role, 0.55) if role else 0.3 + 0.5 * self.intensity
+        if f.section == "build":
+            self.build_to = (f.section_age / (f.section_age + f.drop_in) if f.drop_in > 0
+                             else min(1.0, f.section_age / (16 * f.beat_period)))
+        else:
+            self.build_to = 0.0
+        self.drop_in = float(f.drop_in)
+        roles = show.get("roles")
+        if roles is not None:
+            self.roles = np.asarray(roles, np.float32) ** 2.2
+        w = show.get("wave")
+        if w is not None and len(w) >= 1536:
+            # start at a rising zero crossing so the trace stands still, then 4 samples per texel
+            seg = w[:512]
+            zc = np.flatnonzero((seg[:-1] < 0) & (seg[1:] >= 0))
+            s0 = int(zc[0]) if len(zc) else 0
+            x = w[s0:s0 + 1024].reshape(256, 4).mean(axis=1)
+            self._wave_peak = max(float(np.abs(x).max()), self._wave_peak * 0.98, 1e-3)
+            self.data[3, :, 0] = np.clip((x / self._wave_peak * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+        else:
+            self.data[3, :, 0] = 128
 
     def head(self, now: float) -> float:
         """Newest history row as a float that moves smoothly between rows (one row behind)."""
         frac = 0.0 if self._hist_t is None else min(1.0, max(0.0, (now - self._hist_t) * self.RATE))
         return ((self.rows - 2 + frac) % self.H) if self.rows >= 2 else 0.0
 
-    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up) -> bytes:
+    def title_alpha(self, now: float) -> float:
+        """The song title fades in when a song starts and leaves after a few seconds."""
+        a = now - self.song_t - 0.6
+        if not self.title or a <= 0 or a >= 8.0:
+            return 0.0
+        return float(min(1.0, a / 0.7) * min(1.0, (8.0 - a) / 1.5))
+
+    def title_image(self) -> bytes:
+        """The song title (and the concert scene under it) as white text on transparent RGBA."""
+        w, h = TITLE_SIZE
+        img = QImage(w, h, QImage.Format.Format_RGBA8888)
+        img.fill(QColor(0, 0, 0, 0))
+        qp = QPainter(img)
+        qp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        qp.setPen(QColor(255, 255, 255))
+        big = QFont(QGuiApplication.font())
+        big.setPixelSize(84)
+        big.setWeight(QFont.Weight.DemiBold)
+        qp.setFont(big)
+        qp.drawText(0, 0, w, 104, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    QFontMetrics(big).elidedText(self.title, Qt.TextElideMode.ElideRight, w - 8))
+        if self.scene:
+            small = QFont(QGuiApplication.font())
+            small.setPixelSize(38)
+            qp.setFont(small)
+            qp.setPen(QColor(255, 255, 255, 190))
+            qp.drawText(2, 104, w, 52, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.scene)
+        qp.end()
+        return bytes(img.constBits())[: w * h * 4]
+
+    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0) -> bytes:
         u = np.zeros(UBUF_SIZE // 4, np.float32)
         ph = (self.phase + (now - self.phase_t) * self.bpm / 60.0) % 1.0
+        # the part's size glides; a build-up climbs and lets go at once when the drop lands
+        self.level += (self.level_to - self.level) * min(1.0, dt * 3.0)
+        self.build += (self.build_to - self.build) * min(1.0, dt * (6.0 if self.build_to > self.build else 14.0))
+        age = lambda t: min(now - t, 99.0)
         u[0:4] = (size[0], size[1], light[0], light[1])
         u[4:8] = (now - self.t0, dt, ph, self.bpm)
-        u[8:12] = (min(now - self.kick_t, 99), min(now - self.beat_t, 99), min(now - self.drop_t, 99),
-                   min(now - self.onset_t, 99))
+        u[8:12] = (age(self.kick_t), age(self.beat_t), age(self.drop_t), age(self.onset_t))
         quiet = now - self.fed > 0.5                     # no data (page just opened, engine stalled)
         u[12:16] = self.audio * (0.0 if quiet else 1.0)
         u[16:20] = (self.hit, self.intensity, self.n, 1.0 if self.has_top else 0.0)
@@ -259,10 +403,20 @@ class VisState:
         u[24:28] = (self.head(now), self.H, self.RATE, 1.0 if fb_up else 0.0)
         u[28:32] = self.avg
         u[32:56] = self.bands
+        u[56:60] = (self.level, self.lift, self.build, self.drop_in)
+        u[60:64] = (age(self.snare_t), age(self.hat_t), age(self.down_t), age(self.part_t))
+        u[64:68] = [age(t) for t in self.kick_ts]
+        u[68:72] = self.kick_seeds
+        u[72:76] = [age(t) for t in self.snare_ts]
+        u[76:80] = self.snare_seeds
+        variation = (self.seed % 9973) / 9973.0
+        u[80:84] = (0.0 if quiet else self.pan, fade, variation, (variation * 7.0 + self.parts * 0.381) % 1.0)
+        u[84:88] = (self.flow[0], self.flow[1], title, self._tscale)
+        u[88:91], u[92:95], u[96:99] = self.roles[0], self.roles[1], self.roles[2]
         return u.tobytes()
 
 
-# =============================================================================== render window
+# =============================================================================== GPU passes
 def _load_shader(name: str) -> QShader:
     with open(os.path.join(SHADER_DIR, name + ".qsb"), "rb") as fh:
         s = QShader.fromSerialized(fh.read())
@@ -271,6 +425,191 @@ def _load_shader(name: str) -> QShader:
     return s
 
 
+class Pipeline:
+    """Everything the visualizer draws with, except the place the picture ends up (a window's
+    swapchain, or a texture in tools/render_vis.py). Per frame:
+    light (soft, reduced size, feedback) -> composite (full size, linear HDR) -> bloom chain
+    (1/2 .. 1/32) -> final (glow, camera, title, tone map) into the target."""
+
+    def __init__(self, rhi: QRhi, state: VisState):
+        r = self.rhi = rhi
+        self.state = state
+        self.vs = _load_shader("fullscreen.vert")
+        fs = {n: _load_shader(n + ".frag") for n in ("light", "composite", "down", "final")}
+        self.fs_final = fs["final"]
+        self.ubuf = r.newBuffer(QRhiBuffer.Type.Dynamic, QRhiBuffer.UsageFlag.UniformBuffer, UBUF_SIZE)
+        self.ubuf.create()
+        self.data_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, 4))
+        self.hist_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, VisState.H))
+        self.title_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*TITLE_SIZE))
+        for t in (self.data_tex, self.hist_tex, self.title_tex):
+            t.create()
+        clamp = QRhiSampler.AddressMode.ClampToEdge
+        lin_f, none_f = QRhiSampler.Filter.Linear, QRhiSampler.Filter.None_
+        self.smp = r.newSampler(lin_f, lin_f, none_f, clamp, clamp)
+        self.smp.create()
+        self.hist_smp = r.newSampler(lin_f, lin_f, none_f, clamp, QRhiSampler.AddressMode.Repeat)
+        self.hist_smp.create()
+        fmt = QRhiTexture.Format.RGBA16F
+        if not r.isTextureFormatSupported(fmt):
+            fmt = QRhiTexture.Format.RGBA8
+        # light[0], light[1] (ping-pong feedback), the scene, then the bloom levels
+        self.tex = [r.newTexture(fmt, QSize(16, 16), 1, QRhiTexture.Flag.RenderTarget)
+                    for _ in range(3 + BLOOM_LEVELS)]
+        for t in self.tex:
+            t.create()
+        self.rt = [r.newTextureRenderTarget(QRhiTextureRenderTargetDescription(QRhiColorAttachment(t)))
+                   for t in self.tex]
+        self.rp = self.rt[0].newCompatibleRenderPassDescriptor()
+        for rt in self.rt:
+            rt.setRenderPassDescriptor(self.rp)
+            rt.create()
+        self.light, self.scene, self.bloom = self.tex[:2], self.tex[2], self.tex[3:]
+        st = QRhiShaderResourceBinding.StageFlag.FragmentStage
+        B = QRhiShaderResourceBinding
+
+        def srb(*textures):
+            o = r.newShaderResourceBindings()
+            o.setBindings([B.uniformBuffer(0, st, self.ubuf)] +
+                          [B.sampledTexture(i + 1, st, t, smp) for i, (t, smp) in enumerate(textures)])
+            o.create()
+            return o
+        look = lambda prev: srb((self.data_tex, self.smp), (self.hist_tex, self.hist_smp), (prev, self.smp))
+        self.srb_light = [look(self.light[1 - i]) for i in range(2)]      # reads the other light buffer
+        self.srb_comp = [look(self.light[i]) for i in range(2)]           # reads the one just drawn
+        self.srb_down = [srb((src, self.smp)) for src in [self.scene] + self.bloom[:-1]]
+        self.srb_final = srb(*[(t, self.smp) for t in [self.scene] + self.bloom + [self.title_tex]])
+        self.srbs = self.srb_light + self.srb_comp + self.srb_down + [self.srb_final]
+        self.p_light = self._pipeline(self.rp, fs["light"], self.srb_light[0])
+        self.p_comp = self._pipeline(self.rp, fs["composite"], self.srb_comp[0])
+        self.p_down = self._pipeline(self.rp, fs["down"], self.srb_down[0])
+        self.size = QSize()
+        self.light_size = QSize()
+        self.bloom_sizes = [QSize(16, 16)] * BLOOM_LEVELS
+        self.clear = True                 # start the feedback from black (new buffers, new look)
+        self._cur = 0
+        self._ver = self._title_ver = -1
+        self._hist_rows = 0
+        self._epoch = None
+
+    def _pipeline(self, rp, frag, srb):
+        p = self.rhi.newGraphicsPipeline()
+        p.setShaderStages([QRhiShaderStage(QRhiShaderStage.Type.Vertex, self.vs),
+                           QRhiShaderStage(QRhiShaderStage.Type.Fragment, frag)])
+        p.setVertexInputLayout(QRhiVertexInputLayout())
+        p.setShaderResourceBindings(srb)
+        p.setRenderPassDescriptor(rp)
+        if not p.create():
+            raise RuntimeError("pipeline")
+        return p
+
+    def final_pipeline(self, rp):
+        """The final pass for one kind of target (a swapchain's or a texture's render pass)."""
+        return self._pipeline(rp, self.fs_final, self.srb_final)
+
+    def ensure(self, size: QSize):
+        """Size the buffers for a w x h picture."""
+        if size == self.size:
+            return
+        self.size = QSize(size)
+        w, h = size.width(), size.height()
+        k = min(1.0, LIGHT_MAX / max(w, h, 1))
+        # the light buffer resizes in steps of 16 px: smooth window resizing doesn't rebuild it every frame
+        lw, lh = (max(16, int(w * k + 0.5)) + 15) // 16 * 16, (max(16, int(h * k + 0.5)) + 15) // 16 * 16
+        if QSize(lw, lh) != self.light_size:
+            self.light_size = QSize(lw, lh)
+            self.clear = True
+        sizes = [self.light_size, self.light_size, self.size]
+        self.bloom_sizes = [QSize(max(8, w >> (i + 1)), max(8, h >> (i + 1))) for i in range(BLOOM_LEVELS)]
+        for t, sz in zip(self.tex, sizes + self.bloom_sizes):
+            if t.pixelSize() != sz:
+                t.setPixelSize(sz)
+                t.create()
+        for o in self.rt + self.srbs:
+            o.create()
+
+    def _upload(self, u):
+        st = self.state
+        if self._ver != st.version:
+            self._ver = st.version
+            d = QRhiTextureSubresourceUploadDescription(st.data.tobytes())
+            u.uploadTexture(self.data_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+        if self._title_ver != st.title_ver:
+            self._title_ver = st.title_ver
+            d = QRhiTextureSubresourceUploadDescription(st.title_image())
+            u.uploadTexture(self.title_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+        new = st.rows - self._hist_rows
+        if new <= 0:
+            return
+        if new >= 24 or self._hist_rows == 0:
+            d = QRhiTextureSubresourceUploadDescription(st.hist.tobytes())
+            u.uploadTexture(self.hist_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+        else:
+            entries = []
+            for k in range(self._hist_rows, st.rows):
+                row = k % VisState.H
+                d = QRhiTextureSubresourceUploadDescription(st.hist[row].tobytes())
+                d.setSourceSize(QSize(VisState.W, 1))
+                d.setDestinationTopLeft(QPoint(0, row))
+                entries.append(QRhiTextureUploadEntry(0, 0, d))
+            desc = QRhiTextureUploadDescription()
+            desc.setEntries(entries)
+            u.uploadTexture(self.hist_tex, desc)
+        self._hist_rows = st.rows
+
+    def draw(self, cb, target, p_final, now: float, dt: float, look: int, fade: float = 1.0, epoch=None,
+             hdr: bool = False, white: float = 1.0, peak: float = 1.0, title: float = 0.0, after=None):
+        """Record one frame into `target` (already sized like the last ensure()). `after` is a
+        resource batch to run when the final pass ends (a readback)."""
+        r = self.rhi
+        size, ls = self.size, self.light_size
+        if epoch != self._epoch:              # another look: its trails don't belong in this one
+            self._epoch = epoch
+            self.clear = True
+        u = r.nextResourceUpdateBatch()
+        self._upload(u)
+        u.updateDynamicBuffer(self.ubuf, 0, self.state.uniforms(
+            now, dt, (size.width(), size.height()), (ls.width(), ls.height()), look, hdr, white, peak,
+            r.isYUpInFramebuffer(), fade, title))
+        cur = self._cur
+        self._cur ^= 1
+        black = QColor(0, 0, 0, 255)
+        ds = QRhiDepthStencilClearValue(1.0, 0)
+
+        def run(rt, pipeline, srb, sz, batch=None, end=None):
+            cb.beginPass(rt, black, ds, batch)
+            cb.setGraphicsPipeline(pipeline)
+            cb.setViewport(QRhiViewport(0, 0, sz.width(), sz.height()))
+            cb.setShaderResources(srb)
+            cb.draw(3)
+            if end is not None:
+                cb.endPass(end)
+            else:
+                cb.endPass()
+        if self.clear:
+            self.clear = False
+            cb.beginPass(self.rt[1 - cur], black, ds, u)
+            cb.endPass()
+            u = None
+        run(self.rt[cur], self.p_light, self.srb_light[cur], ls, u)
+        run(self.rt[2], self.p_comp, self.srb_comp[cur], size)
+        for i in range(BLOOM_LEVELS):
+            run(self.rt[3 + i], self.p_down, self.srb_down[i], self.bloom_sizes[i])
+        run(target, p_final, self.srb_final, size, end=after)
+
+    def release(self):
+        for name in ("p_light", "p_comp", "p_down", "srbs", "rt", "rp", "tex", "ubuf", "data_tex", "hist_tex",
+                     "title_tex", "smp", "hist_smp"):
+            obj = getattr(self, name, None)
+            for o in (obj if isinstance(obj, list) else [obj]):
+                try:
+                    o.destroy()
+                except Exception:
+                    pass
+            setattr(self, name, None)
+
+
+# =============================================================================== render window
 class VisWindow(QWindow):
     """Native window that renders the visualizer with Direct3D 11 through QRhi."""
     toggle_fullscreen = Signal()
@@ -287,6 +626,7 @@ class VisWindow(QWindow):
         self.setSurfaceType(QSurface.SurfaceType.Direct3DSurface)
         self.setFlag(Qt.WindowType.FramelessWindowHint, fullscreen)
         self.rhi = None
+        self.pipe: Pipeline | None = None
         self.sc = None
         self.error = ""
         self.active = True
@@ -296,10 +636,6 @@ class VisWindow(QWindow):
         self.white_nits = 80.0
         self.peak_nits = 0.0
         self._sc_dirty = False
-        self._light_size = QSize()
-        self._cur = 0
-        self._ver = [-1]
-        self._hist_rows = 0
         self._last = 0.0
         self._fps_n, self._fps_t = 0, time.perf_counter()
         self.fps = 0.0
@@ -326,41 +662,8 @@ class VisWindow(QWindow):
             self._fail("Direct3D 11 isn't available on this PC")
             return False
         try:
-            r = self.rhi
-            self.vs = _load_shader("fullscreen.vert")
-            self.fs1 = _load_shader("light.frag")
-            self.fs2 = _load_shader("composite.frag")
-            self.ubuf = r.newBuffer(QRhiBuffer.Type.Dynamic, QRhiBuffer.UsageFlag.UniformBuffer, UBUF_SIZE)
-            self.ubuf.create()
-            self.data_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, 4))
-            self.data_tex.create()
-            self.hist_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, VisState.H))
-            self.hist_tex.create()
-            clamp = QRhiSampler.AddressMode.ClampToEdge
-            lin_f, none_f = QRhiSampler.Filter.Linear, QRhiSampler.Filter.None_
-            self.smp = r.newSampler(lin_f, lin_f, none_f, clamp, clamp)
-            self.smp.create()
-            self.hist_smp = r.newSampler(lin_f, lin_f, none_f, clamp, QRhiSampler.AddressMode.Repeat)
-            self.hist_smp.create()
-            fmt = QRhiTexture.Format.RGBA16F
-            if not r.isTextureFormatSupported(fmt):
-                fmt = QRhiTexture.Format.RGBA8
-            self.light_fmt = fmt
-            self.light = [r.newTexture(fmt, QSize(16, 16), 1, QRhiTexture.Flag.RenderTarget) for _ in range(2)]
-            for t in self.light:
-                t.create()
-            self.rt = [r.newTextureRenderTarget(QRhiTextureRenderTargetDescription(QRhiColorAttachment(t)))
-                       for t in self.light]
-            self.rp1 = self.rt[0].newCompatibleRenderPassDescriptor()
-            for rt in self.rt:
-                rt.setRenderPassDescriptor(self.rp1)
-                rt.create()
-            self.srb1 = [self._srb(self.light[1 - i]) for i in range(2)]
-            self.srb2 = [self._srb(self.light[i]) for i in range(2)]
-            self.p1 = self._pipeline(self.rp1, self.fs1)
+            self.pipe = Pipeline(self.rhi, self.state)
             self._make_swapchain()
-            self._ver = [-1]
-            self._hist_rows = 0
             return True
         except Exception as e:                       # pragma: no cover - driver trouble
             self._fail(f"Couldn't start the GPU renderer: {e}")
@@ -370,27 +673,6 @@ class VisWindow(QWindow):
     def _fail(self, msg: str):
         self.error = msg
         self.failed.emit(msg)
-
-    def _srb(self, prev_tex):
-        st = QRhiShaderResourceBinding.StageFlag.FragmentStage
-        srb = self.rhi.newShaderResourceBindings()
-        srb.setBindings([QRhiShaderResourceBinding.uniformBuffer(0, st, self.ubuf),
-                         QRhiShaderResourceBinding.sampledTexture(1, st, self.data_tex, self.smp),
-                         QRhiShaderResourceBinding.sampledTexture(2, st, self.hist_tex, self.hist_smp),
-                         QRhiShaderResourceBinding.sampledTexture(3, st, prev_tex, self.smp)])
-        srb.create()
-        return srb
-
-    def _pipeline(self, rp, frag):
-        p = self.rhi.newGraphicsPipeline()
-        p.setShaderStages([QRhiShaderStage(QRhiShaderStage.Type.Vertex, self.vs),
-                           QRhiShaderStage(QRhiShaderStage.Type.Fragment, frag)])
-        p.setVertexInputLayout(QRhiVertexInputLayout())
-        p.setShaderResourceBindings(self.srb1[0])
-        p.setRenderPassDescriptor(rp)
-        if not p.create():
-            raise RuntimeError("pipeline")
-        return p
 
     def _display(self):
         o = output_for_window(int(self.winId())) or output_for_screen(self.screen())
@@ -419,7 +701,7 @@ class VisWindow(QWindow):
         self.white = self.white_nits / 80.0 if hdr_ok else 1.0
         self.peak = max(1.25, self.peak_nits / max(self.white_nits, 1.0)) if hdr_ok else 1.0
         self._sc_ok = sc.createOrResize()
-        self.p2 = self._pipeline(self.rp2, self.fs2)
+        self.p2 = self.pipe.final_pipeline(self.rp2)
         self._sc_dirty = False
 
     def _drop_swapchain(self):
@@ -433,67 +715,16 @@ class VisWindow(QWindow):
         """Display or HDR setting changed: new swapchain on the next frame."""
         self._mark_sc_dirty()
 
-    def _ensure_light(self, size: QSize):
-        w, h = size.width(), size.height()
-        s = min(1.0, LIGHT_MAX / max(w, h, 1))
-        lw, lh = max(16, int(w * s + 0.5)), max(16, int(h * s + 0.5))
-        # resize in steps of 16 px: smooth window resizing doesn't rebuild every frame
-        lw, lh = (lw + 15) // 16 * 16, (lh + 15) // 16 * 16
-        if self._light_size == QSize(lw, lh):
-            return
-        self._light_size = QSize(lw, lh)
-        for t in self.light:
-            t.setPixelSize(QSize(lw, lh))
-            t.create()
-        for rt in self.rt:
-            rt.create()
-        for srb in self.srb1 + self.srb2:
-            srb.create()
-        self._clear_light = True
-
     def release(self):
-        for name in ("p1", "p2", "srb1", "srb2", "rt", "rp1", "rp2", "light", "sc", "ubuf", "data_tex",
-                     "hist_tex", "smp", "hist_smp"):
-            obj = getattr(self, name, None)
-            if obj is None:
-                continue
-            for o in (obj if isinstance(obj, list) else [obj]):
-                try:
-                    o.destroy()
-                except Exception:
-                    pass
-            setattr(self, name, None)
+        self._drop_swapchain()
+        if self.pipe is not None:
+            self.pipe.release()
+            self.pipe = None
         self.rhi = None
-        self._light_size = QSize()
 
     # ------------------------------------------------------------------ frames
-    def _upload(self, u):
-        st = self.state
-        if self._ver[0] != st.version:
-            self._ver[0] = st.version
-            d = QRhiTextureSubresourceUploadDescription(st.data.tobytes())
-            u.uploadTexture(self.data_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
-        new = st.rows - self._hist_rows
-        if new <= 0:
-            return
-        if new >= 24 or self._hist_rows == 0:
-            d = QRhiTextureSubresourceUploadDescription(st.hist.tobytes())
-            u.uploadTexture(self.hist_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
-        else:
-            entries = []
-            for k in range(self._hist_rows, st.rows):
-                row = k % VisState.H
-                d = QRhiTextureSubresourceUploadDescription(st.hist[row].tobytes())
-                d.setSourceSize(QSize(VisState.W, 1))
-                d.setDestinationTopLeft(QPoint(0, row))
-                entries.append(QRhiTextureUploadEntry(0, 0, d))
-            desc = QRhiTextureUploadDescription()
-            desc.setEntries(entries)
-            u.uploadTexture(self.hist_tex, desc)
-        self._hist_rows = st.rows
-
     def render(self):
-        if self.rhi is None or not self.active or not self.isExposed():
+        if self.rhi is None or self.pipe is None or not self.active or not self.isExposed():
             return
         t_cpu = time.perf_counter()
         if self._sc_dirty or self.sc is None:
@@ -510,7 +741,7 @@ class VisWindow(QWindow):
         if size.isEmpty():
             return
         t_b = time.perf_counter()
-        self._ensure_light(size)
+        self.pipe.ensure(size)
         r = self.rhi
         t_c = time.perf_counter()
         res = r.beginFrame(sc)
@@ -533,35 +764,11 @@ class VisWindow(QWindow):
             self._fps_n, self._fps_t, self._cpu_acc = 0, now, 0.0
         dt = min(0.1, max(1e-4, now - self._last)) if self._last else 1.0 / 60
         self._last = now
-        cb = sc.currentFrameCommandBuffer()
-        u = r.nextResourceUpdateBatch()
         self.state.pull()
-        self._upload(u)
-        ls = self._light_size
-        u.updateDynamicBuffer(self.ubuf, 0, self.state.uniforms(
-            now, dt, (size.width(), size.height()), (ls.width(), ls.height()), self.page.look_index(),
-            self.hdr, self.white, self.peak, r.isYUpInFramebuffer()))
-        cur = self._cur
-        self._cur ^= 1
-        black = QColor(0, 0, 0, 255)
-        ds = QRhiDepthStencilClearValue(1.0, 0)
-        if getattr(self, "_clear_light", False):        # fresh buffers: start from black, not garbage
-            self._clear_light = False
-            cb.beginPass(self.rt[1 - cur], black, ds, u)
-            cb.endPass()
-            u = None
-        cb.beginPass(self.rt[cur], black, ds, u)
-        cb.setGraphicsPipeline(self.p1)
-        cb.setViewport(QRhiViewport(0, 0, ls.width(), ls.height()))
-        cb.setShaderResources(self.srb1[cur])
-        cb.draw(3)
-        cb.endPass()
-        cb.beginPass(sc.currentFrameRenderTarget(), black, ds)
-        cb.setGraphicsPipeline(self.p2)
-        cb.setViewport(QRhiViewport(0, 0, size.width(), size.height()))
-        cb.setShaderResources(self.srb2[cur])
-        cb.draw(3)
-        cb.endPass()
+        look, fade, epoch = self.page.look_state(now)
+        title = self.state.title_alpha(now) if (self.fullscreen and self.page.titles_wanted()) else 0.0
+        self.pipe.draw(sc.currentFrameCommandBuffer(), sc.currentFrameRenderTarget(), self.p2, now, dt, look,
+                       fade, epoch, self.hdr, self.white, self.peak, title)
         self._cpu_acc = getattr(self, "_cpu_acc", 0.0) + (time.perf_counter() - t_cpu)
         t_e = time.perf_counter()
         r.endFrame(sc)
@@ -611,8 +818,12 @@ class VisWindow(QWindow):
             self.step_look.emit(1)
         elif k in (Qt.Key.Key_Left, Qt.Key.Key_Up):
             self.step_look.emit(-1)
-        elif Qt.Key.Key_1 <= k <= Qt.Key.Key_8:
+        elif Qt.Key.Key_1 <= k <= Qt.Key.Key_9:
             self.step_look.emit(100 + k - Qt.Key.Key_1)
+        elif k == Qt.Key.Key_0:
+            self.step_look.emit(109)
+        elif k == Qt.Key.Key_A:
+            self.page.set_auto(not self.page.auto_wanted())
         else:
             super().keyPressEvent(e)
 
@@ -643,8 +854,13 @@ class VisualizerPage(QWidget):
         top.addStretch(1)
         self.looks = SegmentedWidget(self)
         for key, text in LOOKS:
-            self.looks.addItem(key, text, onClick=lambda *_, k=key: self.set_look(k))
+            self.looks.addItem(key, text, onClick=lambda *_, k=key: self.pick_look(k))
         self.looks.setCurrentItem(self.settings["vis_look"])
+        # the look on screen follows the chosen one through a short dip to black
+        self._shown, self._pending = self.settings["vis_look"], None
+        self._switch_t, self._in_t, self.look_epoch = 0.0, -1e9, 0
+        # Auto: a look per song, a new one on every drop and on a chorus now and then
+        self._a_song, self._a_drops, self._a_peaks, self._a_n, self._a_t = -1, 0, 0, 0, -1e9
         top.addWidget(self.looks)
         lay.addLayout(top)
 
@@ -657,6 +873,24 @@ class VisualizerPage(QWidget):
         self.display_combo.setMinimumWidth(300)
         self.display_combo.setToolTip("Where fullscreen opens")
         row.addWidget(self.display_combo)
+        row.addSpacing(6)
+        row.addWidget(BodyLabel("Auto", self))
+        self.auto_sw = SwitchButton(self)
+        self.auto_sw.setOnText("")
+        self.auto_sw.setOffText("")
+        self.auto_sw.setChecked(bool(self.settings.get("vis_auto", False)))
+        self.auto_sw.setToolTip("A look for every song; it changes on drops and big choruses")
+        self.auto_sw.checkedChanged.connect(self.set_auto)
+        row.addWidget(self.auto_sw)
+        row.addSpacing(6)
+        row.addWidget(BodyLabel("Titles", self))
+        self.title_sw = SwitchButton(self)
+        self.title_sw.setOnText("")
+        self.title_sw.setOffText("")
+        self.title_sw.setChecked(bool(self.settings.get("vis_titles", True)))
+        self.title_sw.setToolTip("Show the song title in fullscreen when a song starts")
+        self.title_sw.checkedChanged.connect(lambda on: self.settings.__setitem__("vis_titles", bool(on)))
+        row.addWidget(self.title_sw)
         row.addSpacing(6)
         row.addWidget(BodyLabel("HDR", self))
         self.hdr_sw = SwitchButton(self)
@@ -697,7 +931,7 @@ class VisualizerPage(QWidget):
         self.stack = cl
         lay.addWidget(self.card, 1)
         self.hint = CaptionLabel("Double-click the picture or press F11 for fullscreen  ·  Esc leaves fullscreen  ·  "
-                                 "← → or 1–8 switch looks", self)
+                                 "← → or 1–9, 0 switch looks  ·  A turns Auto on or off", self)
         lay.addWidget(self.hint)
 
         self._fill_displays()
@@ -718,11 +952,65 @@ class VisualizerPage(QWidget):
         self.settings["vis_look"] = key
         if self.looks.currentRouteKey() != key:
             self.looks.setCurrentItem(key)
+        if key != self._shown or self._pending is not None:
+            if self._pending is None:
+                self._switch_t = time.perf_counter()
+            self._pending = key
+
+    def pick_look(self, key: str):
+        """You chose a look yourself: Auto steps aside."""
+        self.set_auto(False)
+        self.set_look(key)
 
     def step_look(self, d: int):
         i = d - 100 if d >= 100 else (self.look_index() + d) % len(LOOKS)
         if 0 <= i < len(LOOKS):
-            self.set_look(LOOK_KEYS[i])
+            self.pick_look(LOOK_KEYS[i])
+
+    def auto_wanted(self) -> bool:
+        return bool(self.settings.get("vis_auto", False))
+
+    def titles_wanted(self) -> bool:
+        return bool(self.settings.get("vis_titles", True))
+
+    def set_auto(self, on):
+        self.settings["vis_auto"] = bool(on)
+        if self.auto_sw.isChecked() != bool(on):
+            self.auto_sw.blockSignals(True)
+            self.auto_sw.setChecked(bool(on))
+            self.auto_sw.blockSignals(False)
+        if on:
+            self._a_song = -1                         # choose for the song that is playing
+
+    def _auto(self, now: float):
+        st = self.state
+        go = False
+        if st.song_id != self._a_song:                # a new song: its own first look
+            self._a_song, self._a_n, go = st.song_id, 0, True
+        elif st.drops != self._a_drops:               # every drop
+            go = True
+        elif st.peaks != self._a_peaks and now - self._a_t > 24.0:   # a chorus, if the look has had its time
+            go = True
+        self._a_drops, self._a_peaks = st.drops, st.peaks
+        if go:
+            import random
+            pool = CALM_LOOKS if st.calm else LOOK_KEYS
+            order = random.Random(st.seed).sample(pool, len(pool))   # the same song, the same looks
+            self._a_n, self._a_t = self._a_n + 1, now
+            self.set_look(order[(self._a_n - 1) % len(order)])
+
+    def look_state(self, now: float):
+        """(look index, brightness 0..1, epoch) for this frame. A change of look dips to black,
+        swaps (the epoch steps, so the windows clear their trails) and comes back up."""
+        if self.auto_wanted() and self._pending is None:
+            self._auto(now)
+        if self._pending is not None:
+            a = (now - self._switch_t) / 0.16
+            if a < 1.0:
+                return LOOK_KEYS.index(self._shown), 1.0 - a, self.look_epoch
+            self._shown, self._pending, self._in_t = self._pending, None, now
+            self.look_epoch += 1
+        return LOOK_KEYS.index(self._shown), min(1.0, (now - self._in_t) / 0.3), self.look_epoch
 
     def hdr_wanted(self) -> bool:
         return bool(self.settings.get("vis_hdr", True))
