@@ -71,6 +71,10 @@ class Features:
     snare_in: float = -1.0
     part_n: int = 0             # learned song: this is the n-th chorus / drop of the song ...
     part_of: int = 0            # ... out of this many (0 = unknown)
+    part_left: float = -1.0     # learned song: seconds until this part of the song ends (-1 = unknown)
+    part_len: float = -1.0      # learned song: how long this part is in all
+    next_role: str = ""         # learned song: the part that comes next, and how long that one is
+    next_len: float = -1.0
     pan: float = 0.0            # stereo balance of this moment: -1 left .. 1 right (0 = centre / mono)
     # tonal
     chroma: np.ndarray = field(default_factory=lambda: np.zeros(12, np.float32))

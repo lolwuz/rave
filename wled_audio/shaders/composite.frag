@@ -29,7 +29,7 @@ vec3 wallSharp(vec2 uv) {
     vec2 g = vec2(uv.x * cols, (uv.y - 0.5) * rows);
     vec2 cell = floor(g) + 0.5;
     vec2 l = fract(g) - 0.5;
-    vec3 c = wallAt(cell.x / cols, abs(cell.y), rows);
+    vec3 c = wallTile(cell, cols, rows);
     float cellPx = max(res.x / cols, 1.0);
     float aa = 1.2 / cellPx;
     vec2 q = abs(l) - vec2(0.27);

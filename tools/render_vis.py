@@ -2,6 +2,7 @@
 
     python tools/render_vis.py                       # every look -> vis.png
     python tools/render_vis.py --looks scope,burst   # some looks
+    python tools/render_vis.py --looks wall --wall all   # the light wall, a row for each of its patterns
     python tools/render_vis.py --top --genre rock    # with a truss strip, another style
 
 Each row is one look at four moments of a synthetic song: verse, the end of the build-up,
@@ -32,7 +33,7 @@ from render_show import FPS, Song                                              #
 from wled_audio.director import Director                                       # noqa: E402
 from wled_audio.genre import GenreResult                                       # noqa: E402
 from wled_audio.theme import ThemeStore                                        # noqa: E402
-from wled_audio.visualizer import LOOK_KEYS, LOOKS, Pipeline, VisState         # noqa: E402
+from wled_audio.visualizer import LOOK_KEYS, LOOKS, WALL_KEYS, WALLS, Pipeline, VisState   # noqa: E402
 
 PARTS = [("verse", 2), ("build", 2), ("drop", 2), ("chorus", 4)]               # bars
 
@@ -76,7 +77,7 @@ class Renderer:
         self.pipe.ensure(self.size)
         self.p_final = self.pipe.final_pipeline(self.rp)
 
-    def frame(self, now: float, look: int, grab: bool = False, title: float = 0.0):
+    def frame(self, now: float, look: int, grab: bool = False, title: float = 0.0, wall: int = 0):
         r, sc = self.rhi, self.sc
         if r.beginFrame(sc) != QRhi.FrameOpResult.FrameOpSuccess:
             raise SystemExit("the GPU did not start a frame")
@@ -86,7 +87,7 @@ class Renderer:
             rb = QRhiReadbackResult()
             after = r.nextResourceUpdateBatch()
             after.readBackTexture(QRhiReadbackDescription(self.out), rb)
-        self.pipe.draw(cb, self.rt, self.p_final, now, 1.0 / FPS, look, title=title, after=after)
+        self.pipe.draw(cb, self.rt, self.p_final, now, 1.0 / FPS, look, title=title, after=after, wall=wall)
         cb.beginPass(sc.currentFrameRenderTarget(), QColor(0, 0, 0), QRhiDepthStencilClearValue(1.0, 0))
         cb.endPass()
         r.endFrame(sc)
@@ -108,7 +109,7 @@ def wave(t: float, f, rng) -> np.ndarray:
             + 0.15 * f.treble * rng.standard_normal(1536)).astype(np.float32)
 
 
-def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float) -> list:
+def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float, wall: int = 0) -> list:
     song = Song(bpm, PARTS)
     beat = song.beat
     marks = {"verse": 6 * beat, "build": 15.5 * beat, "drop": 16.6 * beat, "chorus": 30.3 * beat}
@@ -134,7 +135,8 @@ def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float)
         state.push(now, u8(img), u8(d.top_frame) if d.top_frame is not None else None, f, d.hit, dict(
             role=d.role, lift=d.lift, calm=False, seed=d.theme.seed, title=d.song_title, scene="Render scene",
             roles=d._current_palette().roles, wave=wave(t, f, rng)))
-        shot = rd.frame(now, LOOK_KEYS.index(look), grab=i in grabs, title=1.0 if grabs.get(i) == "verse" else 0.0)
+        shot = rd.frame(now, LOOK_KEYS.index(look), grab=i in grabs, title=1.0 if grabs.get(i) == "verse" else 0.0,
+                        wall=wall)
         if shot is not None:
             assert np.isfinite(shot).all()
             shots[grabs[i]] = shot
@@ -148,17 +150,25 @@ if __name__ == "__main__":
     ap.add_argument("--leds", type=int, default=60)
     ap.add_argument("--bpm", type=float, default=124.0)
     ap.add_argument("--top", action="store_true", help="with a truss strip above")
+    ap.add_argument("--wall", default="", help="light wall patterns, a row each: all, or some of " + ",".join(WALL_KEYS))
     ap.add_argument("--size", default="480x270")
     ap.add_argument("--out", default="vis.png")
     a = ap.parse_args()
     w, h = (int(v) for v in a.size.split("x"))
     rd = Renderer(w, h)
     rows = []
+    jobs = []
     for look in a.looks.split(","):
+        if look == "wall" and a.wall:
+            jobs += [(look, WALL_KEYS.index(k), "Wall: " + dict(WALLS)[k].lower())
+                     for k in (WALL_KEYS if a.wall == "all" else a.wall.split(","))]
+        else:
+            jobs.append((look, 0, dict(LOOKS)[look]))
+    for look, wall, name in jobs:
         t = time.time()
-        shots = run_look(rd, look, a.genre, a.leds, a.top, a.bpm)
+        shots = run_look(rd, look, a.genre, a.leds, a.top, a.bpm, wall)
         mean = [float(s.mean()) for s in shots]
-        print(f"{dict(LOOKS)[look]:12s} mean light {' '.join(f'{m:5.1f}' for m in mean)}   ({time.time() - t:.1f} s)")
+        print(f"{name:20s} mean light {' '.join(f'{m:5.1f}' for m in mean)}   ({time.time() - t:.1f} s)")
         rows.append(np.concatenate(shots, axis=1))
     from PIL import Image
     Image.fromarray(np.concatenate(rows, axis=0)).save(a.out)

@@ -29,7 +29,7 @@
 - **Pre-learns whole songs** (opt-in). It fetches the album version from YouTube Music (or, when you're watching YouTube, that very video), learns all of it in ~10 s and deletes the audio, so even the first play runs the full learned show.
 - **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
 - **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
-- **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 10 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ, hive, scope (the sound as a line of light) and sparks (kicks and snares throw bursts). It follows the song like the lights do, and **Auto** picks a look per song and changes it on drops.
+- **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 10 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ, hive, scope (the sound as a line of light) and sparks (kicks and snares throw bursts). It follows the song like the lights do, and **Auto** picks a look per song and changes it on drops. The **light wall** plays a show of its own: 16 tile patterns, lit by the strip's light on a dark wall, that return more intense through the song, wind up in a build-up and burst out on the drop.
 
 <p align="center">
   <img src="docs/visualizer.png" alt="GPU visualizer, stage haze look" width="49%">

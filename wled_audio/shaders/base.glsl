@@ -24,6 +24,11 @@ layout(std140, binding = 0) uniform U {
     vec4 keyCol;  // the palette's key, fill and accent colour (linear)
     vec4 fillCol;
     vec4 accCol;
+    vec4 beat;    // beats counted so far (whole; tm.z is the part after the point), beat in the bar 0..3, light wall pattern, music playing 0..1
+    vec4 peaks[6]; // the spectrum bands' peaks: they jump up with the band and sink slowly
+    vec4 wallfx;  // light wall hand-over: the pattern that is leaving, how far the hand-over is (0..1, 1 = done), its kind, how intense this turn is 0..1
+    vec4 wallfx2; // a second pattern over the first (0 = none), how strongly 0..1, free, how many of the show's colours are in play 0..1
+    vec4 wallfx3; // the patterns' own clock in beats: whole, the part after the point; the wall dips to black 0..1; free
 };
 
 const float PI = 3.14159265;

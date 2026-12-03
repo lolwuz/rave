@@ -479,6 +479,16 @@ class LearnedSong:
                 return r, t - a
         return "verse", 0.0
 
+    def part_at(self, t: float):
+        """(seconds left, length, next role, next length) of the part playing at t; -1 / "" where unknown."""
+        for i, (a, b, r) in enumerate(self.sections):
+            if a <= t < b:
+                if i + 1 < len(self.sections):
+                    na, nb, nr = self.sections[i + 1]
+                    return b - t, b - a, nr, nb - na
+                return b - t, b - a, "", -1.0
+        return -1.0, -1.0, "", -1.0
+
 
 def compute_movements(bands_u8, flags, inten_u8, env, downbeats_s) -> dict:
     """Split the song into movements and give similar movements the same colour group.
@@ -1146,6 +1156,7 @@ class SongLearner:
         f.section, f.section_age = section, age
         f.part, f.part_age = ("chorus" if role == "chorus" else "verse"), age
         f.role = role
+        f.part_left, f.part_len, f.next_role, f.next_len = sg.part_at(t)
         f.drop_in = float(nxt[0] - t) if len(nxt) else -1.0
         f.movement, f.movement_sharp = sg.movement_at(t)
         f.accent = bool(len(sg.accents) and np.any((sg.accents > tp) & (sg.accents <= t)))

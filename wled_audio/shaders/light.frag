@@ -83,7 +83,7 @@ vec3 wallLight(vec2 uv) {
     float cols = wallCols();
     float rows = cols / aspect();
     vec2 g = vec2(uv.x * cols, (uv.y - 0.5) * rows);
-    return wallAt(uv.x, abs(g.y), rows) * 0.9;
+    return wallTile(g, cols, rows) * 0.9;
 }
 
 vec3 tunnelLight(vec2 uv) {

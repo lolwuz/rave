@@ -49,9 +49,16 @@ LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), 
          ("curtain", "Curtain"), ("floor", "Light floor"), ("eq", "LED EQ"), ("hive", "Hive"),
          ("scope", "Scope"), ("burst", "Sparks"))
 LOOK_KEYS = [k for k, _ in LOOKS]
+# what the light wall plays: the strip's own history (the original), or a pattern of its own
+WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"), ("chevron", "Chevrons"),
+         ("spectrum", "Spectrum"), ("checker", "Checker"), ("scanner", "Scanner"), ("rain", "Rain"),
+         ("mirrorball", "Mirror ball"), ("plasma", "Plasma"), ("diamonds", "Diamonds"), ("chase", "Chase"),
+         ("pinwheel", "Pinwheel"), ("ribbons", "Ribbons"), ("pops", "Pops"), ("shutters", "Shutters"),
+         ("warp", "Warp"))
+WALL_KEYS = [k for k, _ in WALLS]
 CALM_LOOKS = ["stage", "liquid", "curtain", "floor", "scope"]     # Auto: looks that suit a quiet song
 LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
-UBUF_SIZE = 25 * 16       # see shaders/base.glsl
+UBUF_SIZE = 35 * 16       # see shaders/base.glsl
 BLOOM_LEVELS = 5
 TITLE_SIZE = (1024, 160)
 # how big each part of the song is for the picture (the lights use the same idea)
@@ -183,6 +190,18 @@ class VisState:
         self.bpm = 120.0
         self.phase = 0.0
         self.phase_t = self.t0
+        self._beats = 0                       # whole beats so far: with the phase, a beat position that never jumps back
+        self._bar0 = 0                        # the beat count of a bar's first beat (mod 4)
+        self._bars = 0                        # bars so far, counted on the song's own bar lines (a bar is not always four beats)
+        self._bar_pos = 0.0                   # the beat position of the last bar line
+        self._bar_len = 4                     # beats in a bar
+        self._down_pos = 0.0                  # the beat position of the last bar line that was heard
+        self._bar_ns: list = []               # the last few bars' lengths
+        # a learned song knows what comes: seconds left in this part, its length, the next part and its length
+        self.part_left = self.part_len = self.next_len = -1.0
+        self.next_role = ""
+        self.peaks = np.zeros(24, np.float32) # the bands' peaks: up at once, down slowly
+        self.live = self.live_to = 0.0        # music is playing (smoothed)
         self.audio = np.zeros(4, np.float32)
         self.bands = np.zeros(24, np.float32)
         self.avg = np.zeros(4, np.float32)
@@ -276,10 +295,37 @@ class VisState:
         self._beat_count = f.beat_count
         self.bpm = float(f.bpm) if f.bpm > 0 else 120.0
         self._tscale = float(np.clip(60.0 / max(40.0, self.bpm) / 0.5, 0.6, 1.6)) if f.beat_conf >= 0.2 else 1.0
-        self.phase, self.phase_t = float(f.beat_phase), t
+        ph = float(f.beat_phase)
+        if ph < self.phase - 0.5:                        # the phase wrapped: the next beat
+            self._beats += 1
+        elif ph > self.phase + 0.5:                      # ... or stepped back over the line
+            self._beats -= 1
+        if 0.25 < ph < 0.75:                             # mid-beat the engine's own count and bar position are settled
+            self._beats = int(f.beat_count)
+            self._bar0 = (self._beats - int(getattr(f, "bar_beat", 0))) % 4
+        self.phase, self.phase_t = ph, t
+        pos = self._beats + ph
+        if f.downbeat:
+            n = int(round(pos - self._down_pos))
+            self._down_pos = pos
+            if 2 <= n <= 12:                                  # a bar is as long as most of the last few were
+                self._bar_ns = (self._bar_ns + [n])[-5:]
+                self._bar_len = int(sorted(self._bar_ns)[len(self._bar_ns) // 2])
+            if pos - self._bar_pos > 1.5:
+                self._bars += 1
+            self._bar_pos = float(round(pos))
+        elif pos - self._bar_pos >= self._bar_len + 1.5:      # no bar line heard: count on
+            self._bars += 1
+            self._bar_pos += self._bar_len
+        elif pos < self._bar_pos - 1.0:                       # the beat count started over
+            self._bar_pos = float(np.floor(pos))
+        self.part_left, self.part_len = float(getattr(f, 'part_left', -1.0)), float(getattr(f, 'part_len', -1.0))
+        self.next_role, self.next_len = str(getattr(f, 'next_role', '')), float(getattr(f, 'next_len', -1.0))
         self.audio[:] = (f.bass, f.mid, f.treble, f.volume)
         b = np.asarray(f.bands, np.float32)
         self.bands[:min(24, len(b))] = b[:24]
+        self.peaks = np.maximum(self.bands, self.peaks - 0.7 / self.RATE)
+        self.live_to = 0.0 if f.silent else 1.0
         self.intensity = float(f.intensity)
         self.hit = float(hit)
         self.pan = float(getattr(f, "pan", 0.0))
@@ -351,6 +397,14 @@ class VisState:
         else:
             self.data[3, :, 0] = 128
 
+    def bar_at(self, now: float) -> float:
+        """Bars so far, with the part after the point: how far into this bar."""
+        return self._bars + float(np.clip((self.beat_at(now) - self._bar_pos) / self._bar_len, 0.0, 0.999))
+
+    def beat_at(self, now: float) -> float:
+        """Beats so far. It runs on between engine frames, but not far: without frames it waits."""
+        return self._beats + self.phase + min(now - self.phase_t, 0.25) * self.bpm / 60.0
+
     def head(self, now: float) -> float:
         """Newest history row as a float that moves smoothly between rows (one row behind)."""
         frac = 0.0 if self._hist_t is None else min(1.0, max(0.0, (now - self._hist_t) * self.RATE))
@@ -386,9 +440,13 @@ class VisState:
         qp.end()
         return bytes(img.constBits())[: w * h * 4]
 
-    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0) -> bytes:
+    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0, wall=0) -> bytes:
         u = np.zeros(UBUF_SIZE // 4, np.float32)
-        ph = (self.phase + (now - self.phase_t) * self.bpm / 60.0) % 1.0
+        pos = self.beat_at(now)
+        whole = int(np.floor(pos))
+        cur, prev, handover, kind, inten, layer, layer_amt, rich, clock, dip = wall if isinstance(wall, tuple) else (
+            wall, wall, 1.0, 0, 0.3 + 0.6 * self.level, 0, 0.0, 0.3 + 0.7 * self.level, pos, 0.0)
+        ph = pos - whole
         # the part's size glides; a build-up climbs and lets go at once when the drop lands
         self.level += (self.level_to - self.level) * min(1.0, dt * 3.0)
         self.build += (self.build_to - self.build) * min(1.0, dt * (6.0 if self.build_to > self.build else 14.0))
@@ -397,6 +455,7 @@ class VisState:
         u[4:8] = (now - self.t0, dt, ph, self.bpm)
         u[8:12] = (age(self.kick_t), age(self.beat_t), age(self.drop_t), age(self.onset_t))
         quiet = now - self.fed > 0.5                     # no data (page just opened, engine stalled)
+        self.live += ((0.0 if quiet else self.live_to) - self.live) * min(1.0, dt * 2.5)
         u[12:16] = self.audio * (0.0 if quiet else 1.0)
         u[16:20] = (self.hit, self.intensity, self.n, 1.0 if self.has_top else 0.0)
         u[20:24] = (look, 1.0 if hdr else 0.0, white, peak)
@@ -413,7 +472,226 @@ class VisState:
         u[80:84] = (0.0 if quiet else self.pan, fade, variation, (variation * 7.0 + self.parts * 0.381) % 1.0)
         u[84:88] = (self.flow[0], self.flow[1], title, self._tscale)
         u[88:91], u[92:95], u[96:99] = self.roles[0], self.roles[1], self.roles[2]
+        u[100:104] = (whole % 4096, (whole - self._bar0) % 4, cur, self.live)
+        u[104:128] = self.peaks
+        u[128:132] = (prev, handover, kind, inten)
+        u[132:136] = (layer, layer_amt, 0.0, rich)
+        cw = int(np.floor(clock))
+        u[136:140] = (cw % 4096, clock - cw, dip, 0.0)
         return u.tobytes()
+
+
+# the wall's cast: which patterns suit which part of a song. The quiet parts (and the start and
+# the end of a song) are the wall as it always was: the strip's own light and nothing else.
+WALL_CAST = {
+    "calm": ["history"],
+    "verse": ["blocks", "diamonds", "chase", "scanner", "checker", "ribbons", "rain", "shutters", "chevron"],
+    "chorus": ["rings", "blocks", "pinwheel", "checker", "spectrum", "chevron", "diamonds"],
+    "drop": ["warp", "rings", "pops", "pinwheel"],
+}
+WALL_SOFT = ["plasma", "mirrorball", "rain", "ribbons", "diamonds", "blocks"]      # a calm song's cast
+WALL_KIN = ({"blocks", "checker", "diamonds"}, {"rings", "pinwheel", "warp"})      # these change into each other tile by tile
+WALL_ROLE = {"intro": "calm", "breakdown": "calm", "idle": "calm", "verse": "verse", "": "verse", "build": "build",
+             "chorus": "chorus", "drop": "drop"}
+# where a part starts the first time it comes: how intense, how many of the colours, how fast the patterns step
+WALL_BASE = {"calm": 0.2, "verse": 0.35, "build": 0.5, "chorus": 0.55, "drop": 0.75}
+WALL_RICH = {"calm": 0.15, "verse": 0.3, "build": 0.5, "chorus": 0.7, "drop": 1.0}
+WALL_PACE = {"calm": 0.5, "verse": 1.0, "build": 1.0, "chorus": 1.0, "drop": 2.0}
+WALL_UP, WALL_LEVEL, WALL_DOWN, WALL_TILES = (0, 1, 2), (3, 4, 5), (6, 7), 8      # hand-over kinds (shaders/common.glsl, wallTile)
+
+
+class WallShow:
+    """What the light wall plays, as a show with an arc.
+
+    Every song gets a small cast: two patterns for its verses, two for its choruses and two for
+    its drops. A song opens on the strip's own light; the quiet parts go back to it.
+    - A part that returns brings its pattern back a step further: more intense (the patterns
+      themselves get denser, on top of brighter), with more of the show's colours. The last
+      choruses and the later drops play a second pattern over the first.
+    - Inside a part it grows too: it starts sparse and gains every eight bars. The last bar of
+      eight runs in double time, the last half beat of sixteen is dark, and after twenty-four
+      bars the part's second pattern takes over for eight.
+    - A build-up keeps the pattern that is playing and winds it up: twice, then four times as fast.
+    - A drop cuts straight in (the wall bursts out of the middle) and keeps its pattern for at
+      least eight bars; every other part change takes a beat, and changes inside a part start
+      two beats early so that they land on the one. Going up in the song a pattern opens from
+      the middle, going down it closes in or falls away.
+    - Phrases are counted in the song's own bars (not every bar is four beats).
+    - A learned song knows what comes: the next part's pattern starts a beat early and is there
+      on the one, and a part of under four bars gets no pattern of its own: the one that plays
+      steps up or down for that moment."""
+
+    def __init__(self):
+        self.cur = self.prev = 0
+        self.t, self.dur, self.kind = -1e9, 1.0, 0
+        self.intensity = self._i_to = 0.3
+        self.rich = self._rich_to = 0.3
+        self.layer, self.layer_amt, self._layer_to = 0, 0.0, 0.0
+        self.dip = 0.0
+        self.clock = 0.0                      # the patterns' own beat count
+        self._pace, self._off = 1.0, 0.0
+        self._it = 0.0
+        self._key = None                      # (song, calm): what the cast was made for
+        self._cast: dict = {}
+        self._visits: dict = {}
+        self._role, self._n = None, 0
+        self._base = self._rich0 = 0.3
+        self._drops = 0
+        self._beat0 = self._song0 = 0.0
+        self._bar0 = 0.0                      # the bar line this part started on
+        self._ahead = -1e9                    # until then the next part's pattern is already coming in (a learned song)
+
+    def go(self, idx: int, now: float, dur: float, up: int = 0):
+        """Hand over to pattern idx in dur seconds; up: the song goes up (1), down (-1) or stays level."""
+        if idx == self.cur:
+            return
+        a, b = WALL_KEYS[self.cur], WALL_KEYS[idx]
+        if any(a in kin and b in kin for kin in WALL_KIN):
+            self.kind = WALL_TILES
+        else:
+            kinds = WALL_UP if up > 0 else (WALL_DOWN if up < 0 else WALL_LEVEL)
+            self.kind = kinds[self._n % len(kinds)]
+        self.prev, self.cur, self.t, self.dur = self.cur, idx, now, max(dur, 1e-3)
+        self._n += 1
+
+    def solo(self, idx: int, st: VisState, now: float):
+        """One pattern only (you picked it): as big as the part of the song."""
+        self.go(idx, now, 120.0 / max(st.bpm, 40.0))
+        self.intensity = 0.3 + 0.6 * st.level
+        self.rich = 0.3 + 0.7 * st.level
+        self.layer_amt = self.dip = 0.0
+        self.clock = st.beat_at(now)
+        self._key = None
+
+    def _casting(self, st: VisState):
+        import random
+        rng = random.Random(st.seed)
+        used, cast = set(), {"calm": [0, 0]}
+        for role in ("drop", "chorus", "verse"):
+            pool = WALL_SOFT if st.calm else WALL_CAST[role]
+            fresh = [k for k in pool if k not in used] or pool
+            a = rng.choice(fresh)
+            used.add(a)
+            b = rng.choice([k for k in pool if k not in used] or [k for k in pool if k != a])
+            used.add(b)
+            cast[role] = [WALL_KEYS.index(a), WALL_KEYS.index(b)]
+        self._cast, self._visits = cast, {}
+
+    def _set_pace(self, pace: float, pos: float):
+        if pace != self._pace:                 # keep the clock running on from where it is, still on the beat
+            self._off = round(self.clock - pos * pace)
+            self._pace = pace
+
+    def _enter(self, role: str, st: VisState, now: float, pos: float, beat: float):
+        was = self._i_to
+        self._role = role
+        self._beat0 = pos
+        self._bar0 = float(round(st.bar_at(now)))                         # the bar line this part starts on
+        if role == "build":
+            # wind up what is playing; out of a quiet part the verse's pattern opens from the middle
+            self._base = max(self._i_to, WALL_BASE["build"])
+            self._rich0 = max(self._rich_to, WALL_RICH["build"])
+            self._layer_to = 0.0
+            if self.cur == 0:
+                self.go(self._cast["verse"][0], now, 4 * beat, 1)
+            return
+        self._visits[role] = n = self._visits.get(role, 0) + 1
+        self._base = min(1.0, WALL_BASE[role] + 0.1 * (n - 1) + 0.1 * st.lift)
+        self._rich0 = min(1.0, WALL_RICH[role] + 0.08 * (n - 1))
+        self._i_to = self._base - 0.05
+        up = 1 if self._i_to > was + 0.08 else (-1 if self._i_to < was - 0.08 else 0)
+        self.go(self._cast[role][0], now, 0.0 if role == "drop" else beat, up)
+        # the finale: the last choruses carry the drop's pattern on top, a later drop its own second one
+        self.layer, self._layer_to = 0, 0.0
+        if role == "chorus" and (n >= 3 or (n >= 2 and st.lift >= 1.0)):
+            self.layer, self._layer_to = self._cast["drop"][0], 0.6
+        elif role == "drop" and n >= 2:
+            self.layer, self._layer_to = self._cast["drop"][1], 0.5
+        if role == "drop":                     # a drop is there at once
+            self.intensity, self.rich, self.layer_amt = self._i_to, self._rich0, self._layer_to
+
+    def run(self, st: VisState, now: float):
+        beat = 60.0 / max(st.bpm, 40.0)
+        bar = st._bar_len * beat                                # seconds
+        pos = st.beat_at(now)
+        new_song = (st.song_id, st.calm) != self._key
+        if new_song:
+            self._key = (st.song_id, st.calm)
+            self._casting(st)
+            self._role, self._song0, self._ahead = None, pos, -1e9
+        if pos < self._beat0 - 8 or pos < self._song0:         # the beat count started over
+            self._beat0 = self._song0 = pos
+            self._bar0 = min(self._bar0, float(round(st.bar_at(now))))
+        role = WALL_ROLE.get(st.role, "verse")
+        if not st.role and pos - self._song0 < 32:             # a song opens on the strip's own light
+            role = "calm"
+        pbar = max(0.0, st.bar_at(now) - self._bar0)            # bars into this part
+        to_line = (1.0 - pbar % 1.0) * st._bar_len              # beats until the next bar line
+        aside = None
+        if now < self._ahead:
+            pass                                                # the next part is already coming in
+        elif role == "drop" and self._role == "drop" and st.drops != self._drops:
+            self._enter(role, st, now, pos, beat)               # the drop hits again: a step further
+            pbar = 0.0
+        elif role != self._role:
+            if (self._role is not None and not new_song and role not in ("drop", "build")
+                    and 0 < st.part_len < 4 * bar - 0.2):
+                # a part of under four bars (a learned song knows): no new pattern for that, the
+                # one that plays steps up or down for a moment
+                aside = role
+            elif self._role == "drop" and role == "chorus" and st.drops == self._drops and pbar < 8 - 1.0 / st._bar_len:
+                pass                                            # a drop keeps its pattern for eight bars
+            elif (new_song or self._role is None or role == "drop" or st.drops != self._drops
+                  or pos - self._beat0 >= 4):
+                self._enter(role, st, now, pos, beat)
+                pbar = max(0.0, st.bar_at(now) - self._bar0)
+        elif (0 < st.part_left < beat and st.next_role and st.next_len >= 4 * bar - 0.2):
+            # a learned song knows the next part: its pattern starts a beat early and is there on the one
+            nxt = WALL_ROLE.get(st.next_role, "verse")
+            if nxt not in (self._role, "drop"):
+                self._enter(nxt, st, now, pos, beat)
+                if self.t == now:                               # (a new pattern did start)
+                    self.dur = max(st.part_left, 1e-3)
+                self._ahead = now + st.part_left + 0.25
+                role, pbar = nxt, 0.0
+        self._drops = st.drops
+        mine = self._role or "calm"
+        pace, dip = WALL_PACE[mine] * (0.5 if st.calm and mine != "calm" else 1.0), 0.0
+        if mine == "build":
+            self._i_to = min(1.0, self._base + 0.25 * st.build)
+            self._rich_to = min(1.0, self._rich0 + 0.3 * st.build)
+            pace = 1.0 if st.build < 0.5 else (2.0 if st.build < 0.8 else 4.0)
+        else:
+            phrase, at = int(pbar // 8), pbar % 8
+            self._i_to = min(1.0, self._base - 0.05 + 0.05 * min(phrase, 3))
+            self._rich_to = min(1.0, self._rich0 + 0.05 * min(phrase, 2))
+            if aside:
+                self._i_to = min(1.0, max(0.12, self._i_to + 0.6 * (WALL_BASE[aside] - WALL_BASE[mine])))
+                self._rich_to = min(1.0, max(0.12, self._rich_to + 0.6 * (WALL_RICH[aside] - WALL_RICH[mine])))
+                if aside == "calm":
+                    pace *= 0.5
+            elif mine != "calm" and now >= self._ahead:
+                # the part's second pattern plays bars 25 to 32 (and every 32 bars after that); the
+                # change starts two beats before the bar line
+                self.go(self._cast[mine][1 if int((pbar + 2.0 / st._bar_len) // 8) % 4 == 3 else 0], now, 2 * beat)
+                if at >= 7 and pace <= 1.0:
+                    pace *= 2.0                                 # the last bar of eight: double time
+                if phrase % 4 == 1 and at >= 7 and now - self.t > self.dur:
+                    dip = min(1.0, max(0.0, (0.5 - to_line) / 0.12))     # the last half beat of sixteen bars: dark
+        self._set_pace(pace, pos)
+        self.clock = pos * self._pace + self._off
+        self.dip = dip
+        dt = min(0.1, max(0.0, now - self._it))
+        self._it = now
+        k = min(1.0, dt * 2.0)
+        self.intensity += (self._i_to - self.intensity) * k
+        self.rich += (self._rich_to - self.rich) * k
+        self.layer_amt += (self._layer_to - self.layer_amt) * k
+
+    def state(self, now: float) -> tuple:
+        return (self.cur, self.prev, float(min(1.0, max(0.0, (now - self.t) / self.dur))), self.kind,
+                float(self.intensity), self.layer, float(self.layer_amt), float(self.rich), float(self.clock),
+                float(self.dip))
 
 
 # =============================================================================== GPU passes
@@ -558,7 +836,8 @@ class Pipeline:
         self._hist_rows = st.rows
 
     def draw(self, cb, target, p_final, now: float, dt: float, look: int, fade: float = 1.0, epoch=None,
-             hdr: bool = False, white: float = 1.0, peak: float = 1.0, title: float = 0.0, after=None):
+             hdr: bool = False, white: float = 1.0, peak: float = 1.0, title: float = 0.0, after=None,
+             wall=0):
         """Record one frame into `target` (already sized like the last ensure()). `after` is a
         resource batch to run when the final pass ends (a readback)."""
         r = self.rhi
@@ -570,7 +849,7 @@ class Pipeline:
         self._upload(u)
         u.updateDynamicBuffer(self.ubuf, 0, self.state.uniforms(
             now, dt, (size.width(), size.height()), (ls.width(), ls.height()), look, hdr, white, peak,
-            r.isYUpInFramebuffer(), fade, title))
+            r.isYUpInFramebuffer(), fade, title, wall))
         cur = self._cur
         self._cur ^= 1
         black = QColor(0, 0, 0, 255)
@@ -768,7 +1047,7 @@ class VisWindow(QWindow):
         look, fade, epoch = self.page.look_state(now)
         title = self.state.title_alpha(now) if (self.fullscreen and self.page.titles_wanted()) else 0.0
         self.pipe.draw(sc.currentFrameCommandBuffer(), sc.currentFrameRenderTarget(), self.p2, now, dt, look,
-                       fade, epoch, self.hdr, self.white, self.peak, title)
+                       fade, epoch, self.hdr, self.white, self.peak, title, wall=self.page.wall_state(now))
         self._cpu_acc = getattr(self, "_cpu_acc", 0.0) + (time.perf_counter() - t_cpu)
         t_e = time.perf_counter()
         r.endFrame(sc)
@@ -824,6 +1103,8 @@ class VisWindow(QWindow):
             self.step_look.emit(109)
         elif k == Qt.Key.Key_A:
             self.page.set_auto(not self.page.auto_wanted())
+        elif k == Qt.Key.Key_W:
+            self.page.step_wall()
         else:
             super().keyPressEvent(e)
 
@@ -859,6 +1140,7 @@ class VisualizerPage(QWidget):
         # the look on screen follows the chosen one through a short dip to black
         self._shown, self._pending = self.settings["vis_look"], None
         self._switch_t, self._in_t, self.look_epoch = 0.0, -1e9, 0
+        self.wall_show = WallShow()                # what the light wall plays
         # Auto: a look per song, a new one on every drop and on a chorus now and then
         self._a_song, self._a_drops, self._a_peaks, self._a_n, self._a_t = -1, 0, 0, 0, -1e9
         top.addWidget(self.looks)
@@ -869,6 +1151,14 @@ class VisualizerPage(QWidget):
         self.info = CaptionLabel("Starting the GPU renderer…", self)
         self.info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.info, 1)
+        self.wall_combo = ComboBox(self)
+        self.wall_combo.addItems(["Wall: the show"] + [f"Wall: {name.lower()}" for _, name in WALLS])
+        self.wall_combo.setMaxVisibleItems(18)
+        self.wall_combo.setToolTip("What the light wall plays. The show: every pattern and the strip's own history, "
+                                   "one flowing into the next with the song. Or one pattern only")
+        self.wall_combo.setCurrentIndex((["auto"] + WALL_KEYS).index(self.wall_key()))
+        self.wall_combo.currentIndexChanged.connect(lambda i: self.set_wall((["auto"] + WALL_KEYS)[i]))
+        row.addWidget(self.wall_combo)
         self.display_combo = ComboBox(self)
         self.display_combo.setMinimumWidth(300)
         self.display_combo.setToolTip("Where fullscreen opens")
@@ -931,7 +1221,7 @@ class VisualizerPage(QWidget):
         self.stack = cl
         lay.addWidget(self.card, 1)
         self.hint = CaptionLabel("Double-click the picture or press F11 for fullscreen  ·  Esc leaves fullscreen  ·  "
-                                 "← → or 1–9, 0 switch looks  ·  A turns Auto on or off", self)
+                                 "← → or 1–9, 0 switch looks  ·  W steps through the wall's patterns  ·  A turns Auto on or off", self)
         lay.addWidget(self.hint)
 
         self._fill_displays()
@@ -969,6 +1259,40 @@ class VisualizerPage(QWidget):
 
     def auto_wanted(self) -> bool:
         return bool(self.settings.get("vis_auto", False))
+
+    # ---- the light wall's patterns
+    def wall_key(self) -> str:
+        k = self.settings.get("vis_wall", "auto")
+        return k if k == "auto" or k in WALL_KEYS else "auto"
+
+    def wall_state(self, now: float) -> tuple:
+        """The light wall for this frame: (pattern, the one that is leaving, how far the
+        hand-over is, its kind). The show picks for itself; a pattern you chose flows in too."""
+        k = self.wall_key()
+        if k == "auto":
+            self.wall_show.run(self.state, now)
+        else:
+            self.wall_show.solo(WALL_KEYS.index(k), self.state, now)
+        return self.wall_show.state(now)
+
+    def wall_index(self) -> int:
+        return self.wall_show.cur
+
+    def set_wall(self, key: str):
+        """You chose what the wall plays: show the wall."""
+        if key != "auto" and key not in WALL_KEYS:
+            return
+        self.settings["vis_wall"] = key
+        i = (["auto"] + WALL_KEYS).index(key)
+        if self.wall_combo.currentIndex() != i:
+            self.wall_combo.blockSignals(True)
+            self.wall_combo.setCurrentIndex(i)
+            self.wall_combo.blockSignals(False)
+        if self.settings.get("vis_look") != "wall" or self.auto_wanted():
+            self.pick_look("wall")
+
+    def step_wall(self):
+        self.set_wall(WALL_KEYS[(self.wall_index() + 1) % len(WALL_KEYS)])
 
     def titles_wanted(self) -> bool:
         return bool(self.settings.get("vis_titles", True))
