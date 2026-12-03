@@ -53,7 +53,10 @@ RETRY_DAYS = 14                     # a song not found is tried again after two 
 MISS_V = 2                          # misses from older searches (before video pages were understood) don't count
 MAX_SECONDS = 14 * 60               # the recorder holds 15 minutes
 DUR_TOL = 3.0                       # seconds of length difference allowed
-MATCH_R = 0.6                       # preview-in-full-song correlation needed
+MATCH_R = 0.6                       # preview-in-full-song correlation needed ...
+MATCH_NEAR, MATCH_OUT = 0.45, 0.15  # ... or this much, when the match stands out this far above every other place
+#                                     in the recording. (Dense, fast music matches its own preview at only 0.5 to 0.6;
+#                                     a wrong recording rarely reaches 0.4 and its best place stands out under 0.1.)
 
 _one = threading.Semaphore(1)       # one download + analysis at a time
 _miss_lock = threading.Lock()
@@ -164,7 +167,7 @@ def _search(url: str, **kw) -> list[dict]:
 
 def _same_video(video: tuple[str, str], duration: float, e: dict) -> bool:
     """Is this search result the video that is playing (YouTube in a browser)?
-    Same title, same channel and the length the player reports."""
+    Same title, same channel and, when duration is given, that length."""
     channel, vtitle = video
     if not _norm(vtitle) or _norm(e.get("title", "")) != _norm(vtitle):
         return False
@@ -192,7 +195,7 @@ def _candidates(artist: str, title: str, video: tuple[str, str] | None = None,
         searches.insert(0, ("exact", f"ytsearch6:{video[0]} {video[1]}"))
     with ThreadPoolExecutor(len(searches)) as ex:
         jobs = [(kind, ex.submit(_search, url, playlistend=6)) for kind, url in searches]
-    out, seen, errors = [], set(), []
+    out, seen, errors, exact = [], set(), [], False
     for kind, job in jobs:
         try:
             entries = job.result()[:6]
@@ -204,7 +207,14 @@ def _candidates(artist: str, title: str, video: tuple[str, str] | None = None,
             if not e.get("id") or e["id"] in seen:
                 continue
             if kind == "exact":
-                ok = _same_video(video, duration, e)
+                # the length the player reports is not to be trusted here: right after the title
+                # changes a browser can still give the previous video's (or an advert's). So the
+                # title and the channel decide; the length only picks between two such uploads.
+                ok = _same_video(video, 0.0, e) and not exact
+                if ok and not _same_video(video, duration, e):
+                    later = [x for x in entries if x is not e and _same_video(video, duration, x)]
+                    ok = not later
+                exact = exact or ok
             else:
                 ok = _title_ok(title, t) and _version_ok(title, t)
             if ok:
@@ -286,12 +296,14 @@ def fetch_full(artist: str, title: str, duration: float, official: bool | None =
     for vid, kind, dur in cands:
         if official and kind == "web":
             continue
-        if dur > 0 and duration > 0 and abs(dur - duration) > DUR_TOL + 1:
+        if kind != "exact" and dur > 0 and duration > 0 and abs(dur - duration) > DUR_TOL + 1:
             continue                                  # the search already tells the length
         tmp = tempfile.mkdtemp(prefix="rave_full_")
         try:
             # the video that is playing is what to learn, whatever its title says (live, remix)
-            info, _ = _download(vid, tmp, length_ok if kind == "exact" else check)
+            # (nor does its length have to be what the player said: see _candidates)
+            info, _ = _download(vid, tmp, (lambda i: 0 < float(i.get("duration") or 0) <= MAX_SECONDS)
+                                if kind == "exact" else check)
             if info is None:
                 continue
             files = [f for f in os.listdir(tmp) if not f.endswith(".part")]
@@ -336,16 +348,29 @@ def preview_env(preview48: np.ndarray) -> np.ndarray:
 
 
 def preview_match(full_env: np.ndarray, preview48: np.ndarray | None = None,
-                  pe: np.ndarray | None = None) -> tuple[float, float]:
-    """(correlation, seconds into the full song) of the Deezer preview inside the full recording.
+                  pe: np.ndarray | None = None) -> tuple[float, float, float]:
+    """(correlation, seconds into the full song, how far it stands out) of the Deezer preview
+    inside the full recording. Stands out: the correlation at the best place minus that of
+    nearly every other place (more than two seconds away) in the recording.
     pe: preview_env() of the preview, when it was worked out already."""
-    from .learn import _match
+    from .learn import _ncc
     if pe is None:
         pe = preview_env(preview48)
     if len(pe) < 10 * HOP_RATE or len(full_env) < len(pe):
-        return 0.0, 0.0
-    off, r = _match(full_env, pe)
-    return r, off / HOP_RATE + 2.0
+        return 0.0, 0.0, 0.0
+    c = _ncc(full_env, pe)
+    if not len(c):
+        return 0.0, 0.0, 0.0
+    off = int(np.argmax(c))
+    r = float(c[off])
+    rest = c[np.abs(np.arange(len(c)) - off) > 2 * HOP_RATE]
+    out = r - float(np.percentile(rest, 99.9)) if len(rest) > 10 * HOP_RATE else 0.0
+    return r, off / HOP_RATE + 2.0, out
+
+
+def preview_ok(r: float, out: float) -> bool:
+    """Does the recording contain the preview? A clear match, or a fair one in one clear place."""
+    return r >= MATCH_R or (r >= MATCH_NEAR and out >= MATCH_OUT)
 
 
 def _genre_checks(audio48: np.ndarray, classifier) -> list:
@@ -378,9 +403,10 @@ def learn_full(key: str, title: str, audio48: np.ndarray, duration: float, class
         checks = ex.submit(_genre_checks, audio48, classifier)
         an, rec = _run_analyzer(audio48, key, title, duration or len(audio48) / SR)
         if preview_pe is not None or (preview48 is not None and len(preview48) > SR * 12):
-            r, at = preview_match(_env(rec), preview48, preview_pe)
-            if r < MATCH_R:
-                return None, f"the YouTube recording doesn't contain the official preview (match {r:.2f})"
+            r, at, out = preview_match(_env(rec), preview48, preview_pe)
+            if not preview_ok(r, out):
+                return None, (f"the YouTube recording doesn't contain the official preview "
+                              f"(match {r:.2f}, stands out {out:.2f})")
         genre_results = checks.result()
     res = analyze(rec, an.bass_idx, an.treble_idx, genre_results, online)
     res["meta"]["source"] = "prelearn"
@@ -442,6 +468,7 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
         status("learning the whole song")
         if info.get("exact"):                       # the playing video itself: nothing to check
             preview, pe = None, None
+            dur = float(info.get("yt_duration") or 0) or dur
         res, why = learn_full(key, display, audio, dur, clf.result(), online_fn(), preview,
                               pe.result() if pe is not None else None)
     finally:
