@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+import traceback
 from collections import deque
 from ctypes import wintypes
 
@@ -45,6 +46,8 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, Prima
                             SimpleCardWidget, SubtitleLabel, SwitchButton, TitleLabel)
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
+# a frame that fails is written here (the app has no console), and the picture carries on
+ERROR_LOG = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "visualizer.log")
 LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), ("liquid", "Liquid"),
          ("curtain", "Curtain"), ("floor", "Light floor"), ("eq", "LED EQ"), ("hive", "Hive"),
          ("scope", "Scope"), ("burst", "Sparks"))
@@ -220,7 +223,7 @@ class VisState:
         self.title, self.scene = "", ""
         self.title_ver = 0
         self.calm = False
-        self.song_id = self.parts = self.peaks = self.drops = 0     # counters the Auto look follows
+        self.song_id = self.parts = self.peak_parts = self.drops = 0     # counters the Auto look follows
         self.roles = np.full((3, 3), 0.2, np.float32)               # key / fill / accent, linear
         self.flow = np.zeros(2, np.float32)   # which way the light moves on the left / right half
         self._cent = [None, None]
@@ -362,14 +365,14 @@ class VisState:
             self.seed, self.title = seed, title
             self.song_id += 1
             self.song_t = t
-            self.parts = self.peaks = 0
+            self.parts = self.peak_parts = 0
             self.title_ver += 1
         if show.get("scene", "") != self.scene:
             self.scene = show.get("scene", "")
             self.title_ver += 1
         if role != self.role:
             if role in PEAKS and self.role not in PEAKS:
-                self.peaks += 1
+                self.peak_parts += 1
             self.role = role
             self.parts += 1
             self.part_t = t
@@ -1003,8 +1006,35 @@ class VisWindow(QWindow):
 
     # ------------------------------------------------------------------ frames
     def render(self):
+        """One frame, then ask for the next. The loop lives on requestUpdate(), so a frame that
+        raises must still ask: otherwise the picture stands still until a resize or a move
+        happens to ask for one."""
         if self.rhi is None or self.pipe is None or not self.active or not self.isExposed():
             return
+        try:
+            self._render()
+        except Exception:
+            self._log_error()
+        if self.active:
+            self.requestUpdate()
+
+    _logged: set = set()
+
+    @classmethod
+    def _log_error(cls):
+        """Write the traceback to ERROR_LOG, each distinct one once per run."""
+        tb = traceback.format_exc()
+        if tb in cls._logged:
+            return
+        cls._logged.add(tb)
+        try:
+            os.makedirs(os.path.dirname(ERROR_LOG), exist_ok=True)
+            with open(ERROR_LOG, "a", encoding="utf-8") as fh:
+                fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + tb + "\n")
+        except OSError:
+            pass
+
+    def _render(self):
         t_cpu = time.perf_counter()
         if self._sc_dirty or self.sc is None:
             self._drop_swapchain()
@@ -1014,7 +1044,6 @@ class VisWindow(QWindow):
         if sc.currentPixelSize() != sc.surfacePixelSize() or not self._sc_ok:
             self._sc_ok = sc.createOrResize()
             if not self._sc_ok:
-                self.requestUpdate()
                 return
         size = sc.currentPixelSize()
         if size.isEmpty():
@@ -1033,24 +1062,24 @@ class VisWindow(QWindow):
         if res == QRhi.FrameOpResult.FrameOpDeviceLost:
             self.release()
             self._init()
-            self.requestUpdate()
             return
         if res != QRhi.FrameOpResult.FrameOpSuccess:
-            self.requestUpdate()
             return
-        now = time.perf_counter()
-        if now - self._last > 0.5:                       # resumed after a pause: fresh fps count
-            self._fps_n, self._fps_t, self._cpu_acc = 0, now, 0.0
-        dt = min(0.1, max(1e-4, now - self._last)) if self._last else 1.0 / 60
-        self._last = now
-        self.state.pull()
-        look, fade, epoch = self.page.look_state(now)
-        title = self.state.title_alpha(now) if (self.fullscreen and self.page.titles_wanted()) else 0.0
-        self.pipe.draw(sc.currentFrameCommandBuffer(), sc.currentFrameRenderTarget(), self.p2, now, dt, look,
-                       fade, epoch, self.hdr, self.white, self.peak, title, wall=self.page.wall_state(now))
-        self._cpu_acc = getattr(self, "_cpu_acc", 0.0) + (time.perf_counter() - t_cpu)
-        t_e = time.perf_counter()
-        r.endFrame(sc)
+        try:
+            now = time.perf_counter()
+            if now - self._last > 0.5:                   # resumed after a pause: fresh fps count
+                self._fps_n, self._fps_t, self._cpu_acc = 0, now, 0.0
+            dt = min(0.1, max(1e-4, now - self._last)) if self._last else 1.0 / 60
+            self._last = now
+            self.state.pull()
+            look, fade, epoch = self.page.look_state(now)
+            title = self.state.title_alpha(now) if (self.fullscreen and self.page.titles_wanted()) else 0.0
+            self.pipe.draw(sc.currentFrameCommandBuffer(), sc.currentFrameRenderTarget(), self.p2, now, dt, look,
+                           fade, epoch, self.hdr, self.white, self.peak, title, wall=self.page.wall_state(now))
+            self._cpu_acc = getattr(self, "_cpu_acc", 0.0) + (time.perf_counter() - t_cpu)
+        finally:
+            t_e = time.perf_counter()
+            r.endFrame(sc)                               # a begun frame is always ended, or the next can't begin
         if self.profile is not None:
             self.profile.append((t_a, (t_b - t_a) * 1e3, (t_c - t_b) * 1e3, (t_d - t_c) * 1e3,
                                  (time.perf_counter() - t_e) * 1e3, (t_e - t_cpu) * 1e3))
@@ -1059,7 +1088,6 @@ class VisWindow(QWindow):
             self.fps = self._fps_n / (now - self._fps_t)
             self.cpu_ms = self._cpu_acc / self._fps_n * 1000.0
             self._fps_n, self._fps_t, self._cpu_acc = 0, now, 0.0
-        self.requestUpdate()
 
     # ------------------------------------------------------------------ events
     def event(self, e):
@@ -1313,9 +1341,9 @@ class VisualizerPage(QWidget):
             self._a_song, self._a_n, go = st.song_id, 0, True
         elif st.drops != self._a_drops:               # every drop
             go = True
-        elif st.peaks != self._a_peaks and now - self._a_t > 24.0:   # a chorus, if the look has had its time
+        elif st.peak_parts != self._a_peaks and now - self._a_t > 24.0:   # a chorus, if the look has had its time
             go = True
-        self._a_drops, self._a_peaks = st.drops, st.peaks
+        self._a_drops, self._a_peaks = st.drops, st.peak_parts
         if go:
             import random
             pool = CALM_LOOKS if st.calm else LOOK_KEYS
