@@ -40,6 +40,12 @@ DEFAULTS = dict(
     pc_lights="follow",          # PC RGB through OpenRGB: follow | off | leave
     pc_lights_autostart=True,     # start OpenRGB (hidden, SDK server) when it isn't running
     pc_lights_brightness=1.0,
+    ha_lights="follow",           # Home Assistant lights around the house: follow | off | leave
+    ha_url="",                    # Home Assistant address ("" = http://homeassistant.local:8123)
+    ha_token="",                  # long-lived access token (Home Assistant profile -> Security)
+    ha_entities=None,             # the lights that join, in strip order (None = not chosen yet)
+    ha_pace="smooth",             # smooth (Zigbee, Hue: ~10 commands/s) | fast (Wi-Fi bulbs)
+    ha_brightness=1.0,
     close_to_tray=True,           # the window's X hides RAVE to the tray; Quit is in the tray menu
     sensitivity=1.0,
     speed=1.0,
@@ -114,6 +120,8 @@ class Engine(threading.Thread):
         self.screen = ScreenWorker(self)
         from .pcrgb import PCLights
         self.pclights = PCLights(self.s)
+        from .homeassistant import HomeLights
+        self.homelights = HomeLights(self.s)
         self.learner = SongLearner()
         self.online = GenreLookup()
         self._online_event = None
@@ -329,6 +337,7 @@ class Engine(threading.Thread):
         self.nowplaying.start()
         self.screen.start()
         self.pclights.start()
+        self.homelights.start()
         period = 1.0 / self.FPS
         last = time.perf_counter()
         next_t = last
@@ -506,6 +515,7 @@ class Engine(threading.Thread):
         handback = idle_look and mode == "handback" and silent_for > 3.0
         self.sending = bool(self.s["streaming"]) and not handback
         self.pclights.push(img, self.sending)       # PC RGB plays along (or goes dark)
+        self.homelights.push(img, self.sending)     # so do the lights around the house
         if self.sending:
             for t in self.targets:
                 fr, half = frame["main"], len(frame["main"]) // 2
@@ -569,6 +579,7 @@ class Engine(threading.Thread):
         self.nowplaying.running = False
         self.screen.stop()
         self.pclights.stop()
+        self.homelights.stop()
         from . import fullsong
         fullsong.stop_all()
         a = self.analyzer

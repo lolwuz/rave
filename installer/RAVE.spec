@@ -18,7 +18,7 @@ if os.path.exists(beat):
 
 binaries = []
 hiddenimports = collect_submodules("wled_audio") + collect_submodules("winrt")
-for pkg in ("qfluentwidgets", "yt_dlp", "soundfile", "pyaudiowpatch", "openrgb"):
+for pkg in ("qfluentwidgets", "yt_dlp", "soundfile", "pyaudiowpatch", "openrgb", "websockets"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

@@ -10,10 +10,12 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient)
-from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
+from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget
 from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, ExpandLayout, FluentIcon, FluentWindow, InfoBar,
-                            InfoBarPosition, LineEdit, MessageBox, NavigationItemPosition, PrimaryPushButton,
+                            InfoBarPosition, LineEdit, MessageBox, MessageBoxBase, NavigationItemPosition,
+                            PasswordLineEdit, PrimaryPushButton,
                             ProgressBar, PushButton, ScrollArea, SegmentedWidget, SettingCard, SettingCardGroup,
                             SimpleCardWidget, Slider, StrongBodyLabel, SubtitleLabel, SwitchButton, Theme,
                             TitleLabel, ToolButton, isDarkTheme, setTheme, setThemeColor, themeColor)
@@ -55,6 +57,11 @@ def accent_color() -> QColor:
         return QColor(v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
     except Exception:
         return QColor("#0078d4")
+
+
+def set_text_card(card, text: str):
+    if card.contentLabel.text() != text:
+        card.setContent(text)
 
 
 def set_text(label, text: str):
@@ -541,6 +548,64 @@ def card_with(icon_name, title, content, *widgets, parent=None) -> SettingCard:
     return c
 
 
+class LightPicker(MessageBoxBase):
+    """Tick the Home Assistant lights that join the show, room by room. The order here is the
+    order they take along the strip, so a room's lights get neighbouring colours."""
+
+    def __init__(self, lights: list[dict], chosen: list[str] | None, parent=None):
+        super().__init__(parent)
+        from .homeassistant import default_pick
+        picked = set(default_pick(lights) if chosen is None else chosen)
+        self.viewLayout.addWidget(heading(SubtitleLabel("Lights that join the show", self)))
+        self.viewLayout.addWidget(CaptionLabel("Each light takes the colour of its own part of the strip. "
+                                               "Afterwards they get back what they were doing.", self))
+        area = ScrollArea(self)
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.enableTransparentBackground()
+        box = QWidget(area)
+        box.setObjectName("box")
+        box.setStyleSheet("QWidget#box{background: transparent}")
+        col = QVBoxLayout(box)
+        col.setContentsMargins(0, 4, 8, 4)
+        col.setSpacing(6)
+        self.boxes = []
+        room = None
+        for x in lights:
+            if x["area"] != room:
+                room = x["area"]
+                col.addSpacing(6)
+                col.addWidget(StrongBodyLabel(room or "No room", box))
+            notes = [n for n, on in (("RAVE drives it over WLED already", x["wled"]),
+                                     ("group: its lights would get everything twice", x["group"]),
+                                     ("brightness only", not x["color"]),
+                                     ("unavailable", x["state"] == "unavailable")) if on]
+            cb = CheckBox(x["name"] + (f"  ·  {', '.join(notes)}" if notes else ""), box)
+            cb.setToolTip(x["entity_id"])
+            cb.setChecked(x["entity_id"] in picked)
+            col.addWidget(cb)
+            self.boxes.append((x["entity_id"], cb))
+        if not lights:
+            col.addWidget(BodyLabel("Home Assistant has no lights for this token.", box))
+        col.addStretch(1)
+        area.setWidget(box)
+        area.setMinimumHeight(min(420, 60 + 34 * len(lights)))
+        self.viewLayout.addWidget(area)
+        row = QHBoxLayout()
+        for text, fn in (("All", lambda: True), ("None", lambda: False)):
+            b = PushButton(text, self)
+            b.clicked.connect(lambda *_, f=fn: [cb.setChecked(f()) for _, cb in self.boxes])
+            row.addWidget(b)
+        row.addStretch(1)
+        self.viewLayout.addLayout(row)
+        self.yesButton.setText("Use these lights")
+        self.cancelButton.setText("Cancel")
+        self.widget.setMinimumWidth(520)
+
+    def chosen(self) -> list[str]:
+        return [e for e, cb in self.boxes if cb.isChecked()]
+
+
 # =============================================================================== window
 class MainWindow(FluentWindow):
     def __init__(self):
@@ -997,6 +1062,89 @@ class MainWindow(FluentWindow):
         self.pc_auto_sw.checkedChanged.connect(lambda c: self._set_value("pc_lights_autostart", bool(c)))
         g.addSettingCard(card_with("POWER_BUTTON", "Start OpenRGB automatically",
                                    "Runs OpenRGB hidden in server mode when it isn't open", self.pc_auto_sw))
+
+        # the lights around the house (Hue, IKEA, WiZ...) through Home Assistant
+        g = pg.group("Home Assistant")
+        self.ha_url_edit = LineEdit(pg.view)
+        self.ha_url_edit.setText(self.settings.get("ha_url", ""))
+        self.ha_url_edit.setPlaceholderText("http://homeassistant.local:8123")
+        self.ha_url_edit.setMinimumWidth(300)
+        self.ha_url_edit.returnPressed.connect(self._ha_connect)
+        g.addSettingCard(card_with("HOME", "Home Assistant", "Its address; port 8123 unless you give another",
+                                   self.ha_url_edit))
+        self.ha_token_edit = PasswordLineEdit(pg.view)
+        self.ha_token_edit.setText(self.settings.get("ha_token", ""))
+        self.ha_token_edit.setPlaceholderText("Long-lived access token")
+        self.ha_token_edit.setMinimumWidth(300)
+        self.ha_token_edit.returnPressed.connect(self._ha_connect)
+        get_tok = PushButton(FluentIcon.LINK, "Get one", pg.view)
+        get_tok.setToolTip("Opens your Home Assistant profile: Security → Long-lived access tokens → Create token")
+        get_tok.clicked.connect(self._ha_token_page)
+        con = PrimaryPushButton("Connect", pg.view)
+        con.clicked.connect(self._ha_connect)
+        g.addSettingCard(card_with("FINGERPRINT", "Access token",
+                                   "Create one in Home Assistant under your profile → Security",
+                                   self.ha_token_edit, get_tok, con))
+        self.ha_keys = ["follow", "off", "leave"]
+        self.ha_combo = ComboBox(pg.view)
+        self.ha_combo.addItems(["Follow the show", "Dark while RAVE runs", "Leave alone"])
+        self.ha_combo.setMinimumWidth(230)
+        cur = self.settings.get("ha_lights", "follow")
+        self.ha_combo.setCurrentIndex(self.ha_keys.index(cur) if cur in self.ha_keys else 0)
+        self.ha_combo.currentIndexChanged.connect(lambda i: self._set_value("ha_lights", self.ha_keys[i]))
+        pick = PushButton(FluentIcon.CHECKBOX, "Choose lights", pg.view)
+        pick.clicked.connect(self._ha_choose)
+        self.ha_card = card_with("CONSTRACT", "House lights", "Not set up", self.ha_combo, pick)
+        g.addSettingCard(self.ha_card)
+        self.ha_pace_keys = ["smooth", "fast"]
+        self.ha_pace_combo = ComboBox(pg.view)
+        self.ha_pace_combo.addItems(["Smooth · Zigbee, Hue, Z-Wave", "Fast · Wi-Fi bulbs"])
+        self.ha_pace_combo.setMinimumWidth(230)
+        cur = self.settings.get("ha_pace", "smooth")
+        self.ha_pace_combo.setCurrentIndex(self.ha_pace_keys.index(cur) if cur in self.ha_pace_keys else 0)
+        self.ha_pace_combo.currentIndexChanged.connect(lambda i: self._set_value("ha_pace", self.ha_pace_keys[i]))
+        g.addSettingCard(card_with("SPEED_HIGH", "Pace",
+                                   "How often each light gets a new colour. Room lights glide with the song; "
+                                   "they can't keep up with the beat", self.ha_pace_combo))
+        g.addSettingCard(self._slider_card(pg.view, "BRIGHTNESS", "House lights brightness",
+                                           "How bright the lights around the house play along", "ha_brightness",
+                                           10, 100, 0.01, "{:.0%}")[0])
+        self._ha_pick_wait = None          # lights_seq the picker waits to pass (it opens when they arrive)
+        self._ha_asked = False             # Connect opened the picker by itself once this session
+
+    # ---- Home Assistant
+    def _ha_connect(self):
+        self.settings["ha_url"] = self.ha_url_edit.text().strip()
+        self.settings["ha_token"] = self.ha_token_edit.text().strip()
+        save_settings(self.settings)
+        self.engine.homelights.refresh_lights()     # (re)connect and read its lights
+        if self.settings["ha_token"] and self.settings.get("ha_entities") is None and not self._ha_asked:
+            self._ha_asked = True          # the first time: choose the lights as soon as we're in
+            self._ha_pick_wait = -1
+
+    def _ha_token_page(self):
+        from .homeassistant import http_url
+        QDesktopServices.openUrl(QUrl(http_url(self.ha_url_edit.text()) + "/profile/security"))
+
+    def _ha_choose(self):
+        hl = self.engine.homelights
+        if not self.settings.get("ha_token"):
+            InfoBar.warning("Home Assistant", "Enter its address and an access token, then Connect", parent=self,
+                            position=InfoBarPosition.TOP_RIGHT, duration=3000)
+            return
+        self._ha_pick_wait = hl.lights_seq       # open once a fresh list of lights is in
+        hl.refresh_lights()
+
+    def _ha_poll(self):
+        hl = self.engine.homelights
+        set_text_card(self.ha_card, hl.status.replace("Home Assistant: ", "").capitalize())
+        if self._ha_pick_wait is None or hl.lights is None or hl.lights_seq <= self._ha_pick_wait:
+            return
+        self._ha_pick_wait = None
+        dlg = LightPicker(hl.lights, self.settings.get("ha_entities"), self)
+        if dlg.exec():
+            self.settings["ha_entities"] = dlg.chosen()
+            save_settings(self.settings)
 
     def _slider_card(self, parent, icon_name, title, content, key, lo, hi, scale, fmt):
         s = Slider(Qt.Horizontal, parent)
@@ -1708,6 +1856,8 @@ class MainWindow(FluentWindow):
             self._apply_discovery()
         if self._tick_n % 30 == 0 and hasattr(self, "pc_card"):
             self.pc_card.setContent(e.pclights.status.replace("PC lighting: ", "").capitalize())
+        if self._tick_n % 15 == 0 and hasattr(self, "ha_card"):
+            self._ha_poll()
         if self._tick_n % 60 == 0:
             self._update_strip_cards()
         c = e.genre.classifier
