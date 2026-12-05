@@ -20,7 +20,7 @@ import numpy as np
 from .analysis import Features
 from .effects import EFFECTS, RNG, Effect, fbm
 from .genre import GenreResult
-from .palettes import PALETTES, Palette, resolve
+from .palettes import PALETTES, Palette, is_cover, resolve
 from .theme import ROLE_LEVEL, SongTheme, ThemeStore, group_palettes, make_theme, pick_effects, pick_palette
 
 
@@ -190,6 +190,8 @@ class Director:
         self.lock_genre = "edm"
         self.lock_effect = "Spectrum"
         self.lock_palette: str | None = None
+        self.use_cover = True              # a song takes the colours of its album cover
+        self.cover: str | None = None      # this song's cover palette, once the cover is in
         self.strobe_ok = True
         self.calm = False                  # a calm / sad song (mood models): no strobes in its show
         self.genre = "none"
@@ -383,6 +385,7 @@ class Director:
         self.song_key, self.song_title = key, title
         self.song_start = time.time()
         self.song_groups = {}
+        self.cover = None
         self.calm = False
         self.cur_group = -1
         self.role_idx = {}
@@ -393,6 +396,10 @@ class Director:
         self.bars_in_role, self.var_target, self.var_cur = 0, 0.0, 0.0
         stored = self.store.get(key) if (key and self.mode != "genre") else None
         self.scene = (stored.scene or None) if stored else None
+        if stored and is_cover(stored.palette) and not self.use_cover:
+            # cover colours were switched off: back to a palette of the song's style
+            stored.palette = pick_palette(random.Random(stored.seed), self.profile(stored.genre), stored.valence)
+            stored.group_palettes = {}
         if stored:
             self.theme = stored
             self.genre = stored.genre
@@ -419,6 +426,8 @@ class Director:
                                 seed=t.seed if t else None, avoid_palette=(),
                                 strobe_ok=self._strobe, title=self.song_title)
         self.theme.scene = self.scene or ""
+        if self.cover and self.use_cover:
+            self.theme.palette = self.cover
         self.theme.group_palettes = {}
         self._ensure_group_palettes()
         self.genre = genre
@@ -437,6 +446,21 @@ class Director:
             self._rebuild(genre, energy, valence, reason=reason)
         self.committed = True
         self.commits += 1
+
+    def set_cover(self, spec: str | None):
+        """The song's album cover is in: its colours become the song's palette (and stay with
+        the song), unless the user picked colours for this song."""
+        self.cover = spec or None
+        t = self.theme
+        if not self.cover or not self.use_cover or t is None or t.recoloured or t.palette == self.cover:
+            return
+        t.palette = self.cover
+        t.group_palettes = {}
+        self._ensure_group_palettes()
+        if t.key and t.confirmed:
+            self.store.put(t)
+        if not self.lock_palette and not self.relook:
+            self._set_palette(self._wanted_palette(), 1.0)
 
     def set_song_groups(self, groups: dict):
         """A learned song's movement groups: give each its colour (kept with the theme)."""
@@ -582,12 +606,12 @@ class Director:
             name = random.choice([p for p in PALETTES if p != name])
         if self.cur_group >= 0 and str(self.cur_group) in self.theme.group_palettes:
             self.theme.group_palettes[str(self.cur_group)] = name      # just this movement's colour
-            self.theme.edited = True
+            self.theme.edited = self.theme.recoloured = True
             self.store.put(self.theme)
             self._set_palette(name, 0.6)
             return
         self.theme.palette = name
-        self.theme.edited = True
+        self.theme.edited = self.theme.recoloured = True
         self.store.put(self.theme)
         if not self.lock_palette:
             self._set_palette(name, 0.6)
@@ -600,7 +624,7 @@ class Director:
                                 seed=random.getrandbits(31), avoid_palette=(self.theme.palette,),
                                 strobe_ok=self._strobe, title=self.song_title)
         self.theme.scene = self.scene or ""
-        self.theme.confirmed = self.theme.edited = True
+        self.theme.confirmed = self.theme.edited = self.theme.recoloured = True
         self.store.put(self.theme)
         self.role = ""
         if not self.lock_palette:

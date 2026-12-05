@@ -24,6 +24,7 @@
 - **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
 - **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
 - **Learns songs.** After one listen it knows the beat grid, bar lines, structure and colour movements (beats and bars by the **Beat This!** model), and plays them **ahead of time**, so drops land on the beat.
+- **Wears the album cover.** A song's lights take the colours of its cover art, so the room matches what's on screen.
 - **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
 - **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
 - **Pre-learns whole songs** (opt-in). It fetches the album version from YouTube Music (or, when you're watching YouTube, that very video), learns all of it in ~10 s and deletes the audio, so even the first play runs the full learned show.

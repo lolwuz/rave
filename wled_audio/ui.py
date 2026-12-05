@@ -27,7 +27,7 @@ from .engine import Engine, load_settings, save_settings
 from .genre import GENRE_NAMES, GENRES, MODEL_SIZE_MB
 from .fonts import heading, load_fonts, numbers
 from .icons import StatusPill, app_icon, icon_pixmap
-from .palettes import PALETTES
+from .palettes import PALETTES, label as palette_label
 from .songmap import SongMap, fmt_time
 from .theme import ROLE_NAMES
 from .visualizer import VisualizerPage
@@ -1225,6 +1225,13 @@ class MainWindow(FluentWindow):
         self.pre_sw = SwitchButton(pg.view)
         self.pre_sw.setChecked(bool(self.settings.get("prelisten", True)))
         self.pre_sw.checkedChanged.connect(lambda c: self._set_value("prelisten", bool(c)))
+        self.cover_sw = SwitchButton(pg.view)
+        self.cover_sw.setChecked(bool(self.settings.get("cover_colours", True)))
+        self.cover_sw.checkedChanged.connect(lambda c: self._set_flag("cover_colours", c))
+        g.addSettingCard(card_with("PALETTE", "Colours from the album cover",
+                                   "A song's lights take the colours of its cover art, unless you picked "
+                                   "colours for it yourself. Covers without colour keep the style's palette",
+                                   self.cover_sw))
         g.addSettingCard(card_with("HEADPHONE", "Pre-listen to song previews",
                                    "New songs: RAVE analyses the official 30 s preview (Deezer) right away for "
                                    "style, tempo and colours, and plays that part in sync when it comes up",
@@ -1792,8 +1799,8 @@ class MainWindow(FluentWindow):
         pn = d.pal_name
         if pn.startswith("blend:"):                     # colour-journey step
             _, pa, pb, pt = pn.split(":")
-            pn = f"{pa} → {pb} ({float(pt):.0%} of the way)"
-        set_text(self.pal_lbl, f"Palette: {pn.replace('_', ' ')}" + ("  (locked)" if d.lock_palette else "")
+            pn = f"{palette_label(pa)} → {palette_label(pb)} ({float(pt):.0%} of the way)"
+        set_text(self.pal_lbl, f"Palette: {palette_label(pn)}" + ("  (locked)" if d.lock_palette else "")
                  + (f"   ·   {d.reason}" if d.reason else ""))
         self.int_bar.set_value(f.intensity)
         t = d.theme

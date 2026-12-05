@@ -225,13 +225,132 @@ def chroma_color(pc: int) -> np.ndarray:
 CHROMA_COLORS = np.stack([chroma_color(i) for i in range(12)])
 
 
+# ---- album covers: a song's own palette, taken from its cover art.
+# A cover palette is a spec like the names above: 'cover-ff0030-0030ff-ffd0a0' (its stops).
+COVER = "cover-"
+_covers: dict[str, Palette] = {}
+
+
+def is_cover(spec: str) -> bool:
+    return (spec or "").startswith(COVER)
+
+
+def _to_hex(rgb) -> str:
+    return "".join(f"{int(round(float(v) * 255)):02x}" for v in np.clip(rgb, 0, 1))
+
+
+def cover_stops(spec: str) -> list[str]:
+    return [s for s in spec[len(COVER):].split("-") if len(s) == 6]
+
+
+def _hsv(h: float, s: float, v: float = 1.0) -> str:
+    return _to_hex(colorsys.hsv_to_rgb(h % 1.0, min(1.0, max(0.0, s)), v))
+
+
+def _family(hex_: str) -> list[str]:
+    """One colour as a palette of its own: the colour, its two neighbours and a pale tint."""
+    h, s, _ = colorsys.rgb_to_hsv(*_hex(hex_))
+    return [_hsv(h, s), _hsv(h + 0.07, s), _hsv(h, s * 0.45), _hsv(h - 0.07, s)]
+
+
+def cover_variants(spec: str) -> list[str]:
+    """Palettes for a song's other movements that stay with its cover: one per cover colour
+    after the first. A cover of one colour has none."""
+    stops = cover_stops(spec)
+    hues = [colorsys.rgb_to_hsv(*_hex(s)) for s in stops]
+    out = []
+    for s, (h, sat, _) in zip(stops[1:], hues[1:]):
+        d = abs(h - hues[0][0])
+        if sat >= 0.5 and min(d, 1 - d) >= 0.08:
+            out.append(COVER + "-".join(_family(s)))
+    return out
+
+
+def from_cover(img) -> str | None:
+    """The palette of an album cover (H x W x 3, 0..255 or 0..1), or None when the cover has
+    no colour to speak of (black and white, grey). The hues are the cover's, most used first;
+    they are made as vivid as LEDs want them, and a pastel cover stays a little pastel."""
+    px = np.asarray(img, np.float32).reshape(-1, 3)
+    if px.size == 0:
+        return None
+    if px.max() > 1.5:
+        px = px / 255.0
+    if len(px) > 8192:
+        px = px[:: len(px) // 4096]
+    mx, mn = px.max(1), px.min(1)
+    sat = (mx - mn) / (mx + 1e-6)
+    chroma = mx - mn
+    # a colour counts by how much of it there is and how vivid it is; near-black doesn't count
+    w = chroma ** 1.5 * np.clip((mx - 0.12) / 0.25, 0, 1)
+    if (chroma > 0.15).mean() < 0.04 or w.sum() <= 1e-6:
+        return None
+    d = np.where(chroma > 1e-6, chroma, 1.0)
+    r, g, b = px[:, 0], px[:, 1], px[:, 2]
+    hue_ = np.where(mx == r, ((g - b) / d) % 6, np.where(mx == g, (b - r) / d + 2, (r - g) / d + 4)) / 6.0
+    bins = 48
+    idx = (hue_ * bins).astype(int) % bins
+    hist = np.bincount(idx, w, bins)
+    sm = sum(np.roll(hist, k) * c for k, c in ((-2, 0.1), (-1, 0.25), (0, 0.3), (1, 0.25), (2, 0.1)))
+    picks = []
+    for _ in range(4):
+        i = int(np.argmax(sm))
+        if sm[i] <= 0 or (picks and sm[i] < 0.07 * picks[0][1]):
+            break
+        near = np.abs((idx - i + bins // 2) % bins - bins // 2) <= 3
+        ww = w * near
+        ang = hue_ * 2 * np.pi
+        h = float(np.arctan2((np.sin(ang) * ww).sum(), (np.cos(ang) * ww).sum()) / (2 * np.pi)) % 1.0
+        s = float((sat * ww).sum() / (ww.sum() + 1e-9))
+        picks.append((h, float(sm[i]), s))
+        sm[(np.arange(-6, 7) + i) % bins] = 0          # the next colour is at least 45 degrees away
+    cols = [_hsv(h, 0.55 + 0.6 * s) for h, _, s in picks]
+    if len(cols) == 1:
+        cols = _family(cols[0])
+    elif len(cols) == 2:
+        h, _, s = picks[0]
+        cols.append(_hsv(h, (0.55 + 0.6 * s) * 0.45))
+    return COVER + "-".join(cols)
+
+
+def cover_palette(data: bytes) -> str | None:
+    """from_cover for an image file's bytes (JPEG, PNG), as a player hands out its cover art."""
+    try:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+        img = QImage.fromData(data)
+        if img.isNull():
+            return None
+        img = img.scaled(64, 64, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB888)
+        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+        px = np.frombuffer(bytes(img.constBits()), np.uint8).reshape(h, bpl)[:, :w * 3].reshape(h, w, 3)
+        return from_cover(px)
+    except Exception:
+        return None
+
+
+def label(spec: str) -> str:
+    """A palette's name for the screen."""
+    return "album cover" if is_cover(spec) else spec.replace("_", " ")
+
+
 def resolve(spec: str) -> Palette:
-    """A palette name, or 'blend:a:b:t' (a blended step of a colour journey)."""
+    """A palette name, 'cover-rrggbb-...' (an album cover's colours) or 'blend:a:b:t'
+    (a blended step of a colour journey)."""
     if spec in PALETTES:
         return PALETTES[spec]
+    if spec in _covers:
+        return _covers[spec]
+    if is_cover(spec):
+        stops = cover_stops(spec)
+        if len(stops) < 2:
+            raise KeyError(spec)
+        if len(_covers) > 200:
+            _covers.clear()
+        pal = _covers[spec] = Palette(spec, stops)
+        return pal
     if spec.startswith("blend:"):
         _, a, b, t = spec.split(":")
-        pal = PALETTES[a].blend(PALETTES[b], float(t))
+        pal = resolve(a).blend(resolve(b), float(t))
         pal.name = spec
         return pal
     raise KeyError(spec)
@@ -246,7 +365,7 @@ def valid(spec: str) -> bool:
 
 
 def brightness(name: str) -> float:
-    lut = PALETTES[name].lut
+    lut = resolve(name).lut
     lum = lut @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     sat = (lut.max(axis=1) - lut.min(axis=1)) / (lut.max(axis=1) + 1e-6)
     return float(0.7 * lum.mean() + 0.3 * sat.mean())
@@ -254,7 +373,7 @@ def brightness(name: str) -> float:
 
 def hue(name: str) -> float:
     """Average hue (0..1) of a palette, weighted by saturation."""
-    lut = PALETTES[name].lut
+    lut = resolve(name).lut
     hs = np.array([colorsys.rgb_to_hsv(*c) for c in lut[::8]])
     w = hs[:, 1] * hs[:, 2] + 1e-6
     ang = hs[:, 0] * 2 * np.pi

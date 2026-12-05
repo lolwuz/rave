@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 from qfluentwidgets import isDarkTheme, themeColor
 
 from .fonts import num_font
-from .palettes import resolve
+from .palettes import label, resolve
 from .theme import ROLE_NAMES
 
 ROLE_COLORS = {"intro": "#8f9bb3", "verse": "#5b9dff", "chorus": "#b47cff", "breakdown": "#2fbfc9",
@@ -341,9 +341,9 @@ class SongMap(QWidget):
             spec = self.specs.get(str(mv[0])) or self.fallback
             if spec.startswith("blend:"):
                 _, pa, pb, f = spec.split(":")
-                col = f"{pa.replace('_', ' ')} → {pb.replace('_', ' ')} ({float(f):.0%})"
+                col = f"{label(pa)} → {label(pb)} ({float(f):.0%})"
             else:
-                col = spec.replace("_", " ")
+                col = label(spec)
             lines.append(f"Movement {mv[0]}  ·  {col}")
         px = (self._span()[1] - self._span()[0]) / max(1, self.width())     # seconds per pixel
         if len(s.drops) and np.min(np.abs(np.asarray(s.drops, np.float64) - t)) < 6 * px:

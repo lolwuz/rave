@@ -1,6 +1,6 @@
 """Now-playing info from Windows (Spotify, browsers, media players) via the
-System Media Transport Controls: title, artist, playing state and, where the
-player reports it (Spotify does), the position in the song.
+System Media Transport Controls: title, artist, playing state, the position in the
+song where the player reports it (Spotify does) and the cover art.
 Optional: needs the winrt packages."""
 from __future__ import annotations
 
@@ -14,6 +14,10 @@ try:
         GlobalSystemMediaTransportControlsSessionManager as _Manager
 except Exception:  # pragma: no cover
     _Manager = None
+try:
+    from winrt.windows.storage.streams import Buffer as _Buffer, InputStreamOptions as _ReadOptions
+except Exception:  # pragma: no cover
+    _Buffer = None
 
 PLAYING = 4
 
@@ -58,9 +62,16 @@ def song_identity(artist: str, title: str, album: str = "") -> tuple[str, str, b
 
 
 class NowPlaying(threading.Thread):
-    def __init__(self, on_change=None, interval: float = 0.5):
+    COVER_WAIT = 8.0        # how long after a song starts its cover may still arrive (s)
+    COVER_STALE = 1.5       # a cover equal to the last song's is trusted after this long (s)
+
+    def __init__(self, on_change=None, interval: float = 0.5, on_cover=None):
         super().__init__(daemon=True)
         self.on_change = on_change
+        self.on_cover = on_cover    # on_cover(self, image bytes): the song's cover art arrived
+        self._cover = b""           # the cover last reported
+        self._cover_prev = b""      # the cover of the song before this one
+        self._song_t = 0.0
         self.interval = interval
         self.title = ""
         self.artist = ""
@@ -100,6 +111,36 @@ class NowPlaying(threading.Thread):
             pass
         return best or mgr.get_current_session()
 
+    async def _read_cover(self, props) -> bytes:
+        ref = props.thumbnail
+        if ref is None or _Buffer is None:
+            return b""
+        stream = await ref.open_read_async()
+        try:
+            size = int(stream.size)
+            if not 0 < size <= 8_000_000:
+                return b""
+            buf = _Buffer(size)
+            await stream.read_async(buf, size, _ReadOptions.READ_AHEAD)
+            return bytes(memoryview(buf)[:buf.length])
+        finally:
+            stream.close()
+
+    async def _check_cover(self, props):
+        """Players set the cover a moment after the title, and until then the thumbnail is
+        still the last song's. So look for a few seconds, report each new picture, and trust
+        one that equals the last song's (same album) only when it is still there after a while."""
+        age = time.time() - self._song_t
+        if age > self.COVER_WAIT:
+            return
+        data = await self._read_cover(props)
+        if not data or data == self._cover:
+            return
+        if data == self._cover_prev and age < self.COVER_STALE:
+            return
+        self._cover = data
+        self.on_cover(self, data)
+
     async def _poll(self):
         mgr = await _Manager.request_async()
         while self.running:
@@ -125,8 +166,15 @@ class NowPlaying(threading.Thread):
                     self._pos = None
                 changed = (title, artist) != (self.title, self.artist)
                 self.title, self.artist, self.album, self.app, self.playing = title, artist, album, app, playing
+                if changed:
+                    self._cover_prev, self._cover, self._song_t = self._cover or self._cover_prev, b"", time.time()
                 if changed and title and self.on_change:
                     self.on_change(self)
+                if s is not None and title and self.on_cover:
+                    try:
+                        await self._check_cover(p)
+                    except Exception:
+                        pass
             except Exception:
                 pass
             await asyncio.sleep(self.interval)

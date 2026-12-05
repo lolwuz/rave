@@ -61,6 +61,7 @@ DEFAULTS = dict(
     learn_songs=True,             # learn each song on first play, predict it on the next
     genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | ast (legacy)
     online_genres=True,
+    cover_colours=True,           # a song's palette comes from its album cover (Windows now-playing art)
     prelisten=True,               # analyse the song's 30 s preview (Deezer) when a new song starts
     prelearn_full=False,          # opt-in: fetch the whole song (YouTube Music, yt-dlp) and learn it right away
     use_ai=True,
@@ -116,7 +117,9 @@ class Engine(threading.Thread):
         self.director = Director(self.n)
         self.genre = GenreWorker(self, interval=4.5)
         self.genre.use_ai = settings.get("use_ai", True)
-        self.nowplaying = NowPlaying(on_change=self._on_song)
+        self.nowplaying = NowPlaying(on_change=self._on_song, on_cover=self._on_cover)
+        self._cover_event = None
+        self._cover_last = ("", None)
         self.screen = ScreenWorker(self)
         from .pcrgb import PCLights
         self.pclights = PCLights(self.s)
@@ -161,6 +164,7 @@ class Engine(threading.Thread):
         d.lock_genre = s["lock_genre"]
         d.lock_effect = s["lock_effect"]
         d.lock_palette = s["lock_palette"] or None
+        d.use_cover = bool(s.get("cover_colours", True))
         d.strobe_ok = s["strobe"]
         d.layers = bool(s.get("layers", True))
         d.smooth = float(s.get("smoothness", 0.5))
@@ -232,6 +236,13 @@ class Engine(threading.Thread):
         self._song_event = (np_.text.lower().strip(), np_.text, artist, song,
                             (np_.artist, np_.title) if video else None)
 
+    def _on_cover(self, np_: NowPlaying, data: bytes):
+        # now-playing thread: work out the cover's palette here, hand it to the engine thread
+        if not self.s.get("cover_colours", True):
+            return
+        from .palettes import cover_palette
+        self._cover_event = (np_.text.lower().strip(), cover_palette(data))
+
     def _start_song(self, key: str, title: str, artist: str = "", song_title: str = "", video=None):
         a = self.analyzer
         tr = self.genre.tracker
@@ -241,6 +252,8 @@ class Engine(threading.Thread):
         self._song_key = key
         self.genre.tracker.song_changed()
         self.director.new_song(key, title)
+        if key and self._cover_last[0] == key:          # the same song again: its cover is known
+            self.director.set_cover(self._cover_last[1])
         if a:
             np_ = self.nowplaying
             pos = np_.position()
@@ -382,6 +395,10 @@ class Engine(threading.Thread):
         if ev:
             self._song_event = None
             self._start_song(*ev)
+        if self._cover_event and self._cover_event[0] == self._song_key:
+            self._cover_last = self._cover_event
+            self._cover_event = None
+            self.director.set_cover(self._cover_last[1])      # None: a cover without colour
         if self._online_event:
             self._apply_online()
         if self._preview_event:

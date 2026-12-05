@@ -23,7 +23,7 @@ import zlib
 from dataclasses import asdict, dataclass, field
 
 from .effects import EFFECTS
-from .palettes import PALETTE_MOOD, PALETTES, brightness, hue_dist, valid
+from .palettes import PALETTE_MOOD, PALETTES, brightness, cover_variants, hue_dist, is_cover, valid
 
 STORE_FILE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "themes.json")
 
@@ -51,6 +51,7 @@ class SongTheme:
     plays: int = 1
     scene: str = ""             # concert scene key (scenes.py)
     group_palettes: dict = field(default_factory=dict)   # learned song: colour per movement group
+    recoloured: bool = False    # the user picked the colours (New colours / New theme): they stay
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -144,12 +145,21 @@ def group_palettes(groups: dict, primary: str, profile, valence: float, seed: in
     near = sorted(PALETTES, key=lambda p: (abs(PALETTE_MOOD.get(p, 0.0) - valence), rng.random()))[:8]
     pool = [p for p in dict.fromkeys(list(profile.palettes) + near) if p != primary and p != "rainbow"]
     pool.sort(key=brightness)
+    # a song in its cover's colours keeps to the cover: the other movements each get the
+    # family of another cover colour, and stock palettes only when the cover runs out
+    own = cover_variants(primary) if is_cover(primary) else []
     out = {dom: primary}
     used = {primary}
     loud_dom = base[dom]["loud"]
     for g in sorted((g for g in base if g != dom), key=lambda g: base[g]["loud"]):
         rel = 0.5 + (base[g]["loud"] - loud_dom)          # quieter than the main part -> darker end
         target = min(1.0, max(0.0, rel)) * (len(pool) - 1)
+        mine = [p for p in own if p not in used]
+        if mine:
+            best = max(mine, key=lambda p: min(hue_dist(p, u) for u in used))
+            out[g] = best
+            used.add(best)
+            continue
         free = [p for p in pool if p not in used] or pool
 
         def score(p):   # clearly different hue from the colours already used + brightness that fits
@@ -188,13 +198,14 @@ class ThemeStore:
             return None
         try:
             roles = {r: [e for e in d["roles"].get(r, []) if e in EFFECTS] for r in ROLES}
-            if not all(roles.values()) or d.get("palette") not in PALETTES:
+            if not all(roles.values()) or not valid(d.get("palette") or ""):
                 return None
             return SongTheme(key=key, genre=d["genre"], palette=d["palette"], roles=roles, seed=d["seed"],
                              title=d.get("title", ""), energy=d.get("energy", 0.0), valence=d.get("valence", 0.0),
                              confirmed=True, stored=True, edited=d.get("edited", False),
                              plays=d.get("plays", 1) + 1, scene=d.get("scene", ""),
-                             group_palettes={k: v for k, v in d.get("group_palettes", {}).items() if valid(v)})
+                             group_palettes={k: v for k, v in d.get("group_palettes", {}).items() if valid(v)},
+                             recoloured=d.get("recoloured", d.get("edited", False)))
         except Exception:
             return None
 
