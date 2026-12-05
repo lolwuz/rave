@@ -411,7 +411,7 @@ class Engine(threading.Thread):
         media_pos = np_.position() if same else None
         playing = np_.playing if same else not f.silent
         self.learner.check_recording(media_pos, playing)
-        self.learner.tick(now, a.oenv, media_pos, playing, a.raw_ring)
+        self.learner.tick(now, a.oenv, media_pos, playing, a.raw_ring, a.silent_count)
         lead = self.compute_lead()
         a.lead_s = max(0.0, lead)
         if self.s.get("source", "music") != "screen":

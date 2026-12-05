@@ -651,6 +651,15 @@ def _ncc(stored: np.ndarray, live: np.ndarray) -> np.ndarray:
     return c / (L * np.sqrt(var))
 
 
+def _smooth(x: np.ndarray) -> np.ndarray:
+    """The onset curve blurred over ~50 ms for matching. The live analyzer's 10 ms frames never
+    fall where the stored song's did, and in loud, dense music (distorted guitars, a wall of
+    drums) a few ms of offset decorrelates the spiky raw curves: the right place matched at only
+    0.4 to 0.5. Blurred, it matches at 0.65 or more at any offset."""
+    w = np.hanning(7)[1:-1]
+    return np.convolve(np.asarray(x, np.float64), w / w.sum(), mode="same")
+
+
 def _match(stored: np.ndarray, live: np.ndarray):
     """(offset, correlation) of the best place of live in stored."""
     r = _ncc(stored, live)
@@ -674,9 +683,13 @@ class SongSync:
     WIN = 500          # 5 s of live onset curve
     NEAR = 12          # +-0.12 s around the clock: "where we are", not a jump
     MARGIN = 0.06      # how much better a match elsewhere must be than the clock's own spot
+    NEED_HERE = 0.4    # correlation that confirms the clock's own spot
+    HOLD = 0.15        # how much better a match elsewhere must be than a confirmed clock spot
 
-    def __init__(self, song: LearnedSong):
+    def __init__(self, song: LearnedSong, started: float | None = None):
         self.song = song
+        self.env = _smooth(song.env)   # what the live curve is matched against (see _smooth)
+        self.started = started         # when this song started playing (None: at the first update)
         self.media = None              # (player position, perf time) of the latest sample
         self.playing = True
         self.offset = 0.0              # song time minus player position
@@ -685,13 +698,15 @@ class SongSync:
         self.anchor_wall = 0.0
         self.conf = 0.0
         self.err_ms = None
-        self.lost = 0
         self.last_try = 0.0
         self.pending = None
         self.pending_n = 0
-        self.global_next = False
+        self.pending_r = 0.0
         self.first = None              # first audio-only lock candidate (t, wall) awaiting confirmation
         self.n_updates = 0
+        self._stall = False
+        vol = getattr(song, "vol", None)
+        self._vol_quiet = max(8.0, 0.3 * float(np.median(vol))) if vol is not None and len(vol) else 1e9
 
     def set_media(self, now: float, media_pos, playing: bool):
         self.playing = playing
@@ -717,31 +732,64 @@ class SongSync:
             self.anchor_t = self.anchor_t + (now - self.anchor_wall) if self.playing else self.anchor_t
             self.anchor_wall = now
 
+    def stalled(self, now: float, quiet: float) -> bool:
+        """Audio-only clock: silence where the song isn't quiet means the player stalls (a browser
+        buffering, or paused without saying so): the clock goes back to where the silence began
+        and waits there. A real break in the song is quiet in the learned song too."""
+        if quiet < 0.15 or self.anchor_t is None:
+            self._stall = False
+            return False
+        if self._stall:
+            return True
+        t0 = self.time(now) - quiet                    # where the silence began
+        i = int((t0 - self.song.pos0) * HOP_RATE)
+        v = self.song.vol[max(0, i - 20):max(0, i + 30)]
+        if not len(v) or float(v.mean()) < self._vol_quiet:
+            return False
+        self.anchor_t, self.anchor_wall, self._stall = t0, now, True
+        return True
+
     def update(self, now: float, live_env: np.ndarray, media_pos=None):
         if now - self.last_try < 0.5:
             return
         self.last_try = now
+        if self.started is None:
+            self.started = now
+        if now - self.started < self.WIN / HOP_RATE + 0.3:
+            return                     # the live window still holds the previous song (or the ad before this one)
         L = self.WIN
-        live = live_env[-L:].astype(np.float64)
-        if live.std() < 1e-3 or np.count_nonzero(live) < 300:   # need >= 3 s of real audio
+        raw = live_env[-L:]
+        if raw.std() < 1e-3 or np.count_nonzero(raw) < 300:     # need >= 3 s of real audio
             return
+        live = _smooth(live_env[-(L + 4):])[-L:]
         self.n_updates += 1
-        st = self.song.env
+        st = self.env
         cur = self.time(now)
-        # audio-only clock: every ~5 s also check the whole song, in case we sit on a wrong repeat
-        if cur is not None and self.media is None and self.n_updates % 4 == 0:
-            goff, gr = _match(st, live)
-            g_end = self.song.pos0 + (goff + L) / HOP_RATE
-            if gr >= 0.62 and abs(g_end - cur) >= 0.25:
-                self._propose(g_end - cur, cur, now)
-        if cur is not None and not self.global_next:      # local search around the clock
-            span = 60 if self.conf >= 0.6 else 150         # +-0.6 s once settled, +-1.5 s before
-            centre = int(round((cur - self.song.pos0) * HOP_RATE)) - L
-            a = max(0, centre - span)
-            b = min(len(st), centre + span + L)
-            if b - a < L + 10:
+        if cur is None:                                    # first lock, audio only: two agreeing matches
+            # a video plays from its start: near "time since the title changed" is where to look first
+            # (a song that loops one bar matches every repeat about as well)
+            prior = None
+            if self.started is not None and self.started > -1e8:
+                prior = int(round((now - self.started - self.song.pos0) * HOP_RATE)) - L
+            off, r, need = self._far(st, live, None, prior=prior)
+            if r < need:
                 self._miss()
                 return
+            t_end = self.song.pos0 + (off + L) / HOP_RATE
+            if self.first is not None and abs(t_end - (self.first[0] + (now - self.first[1]))) < 0.1:
+                self.anchor_t, self.anchor_wall = t_end, now
+                self.conf = min(1.0, r + 0.2)
+                self.first = None
+            else:
+                self.first = (t_end, now)
+            return
+        # local search around the clock
+        span = 60 if self.conf >= 0.6 else 150             # +-0.6 s once settled, +-1.5 s before
+        centre = int(round((cur - self.song.pos0) * HOP_RATE)) - L
+        a = max(0, centre - span)
+        b = min(len(st), centre + span + L)
+        off, r, at_clock = centre, 0.0, False
+        if b - a >= L + 10:                                # (else the clock is outside the song)
             rc = _ncc(st[a:b], live)
             i = int(np.argmax(rc))
             off, r = i + a, float(rc[i])
@@ -752,36 +800,30 @@ class SongSync:
             lo, hi = max(0, ci - self.NEAR), min(len(rc), ci + self.NEAR + 1)
             if lo < hi:
                 j = lo + int(np.argmax(rc[lo:hi]))
-                if rc[j] >= 0.5 and rc[j] >= r - self.MARGIN:
+                if rc[j] >= self.NEED_HERE and rc[j] >= r - self.MARGIN:
                     off, r = j + a, float(rc[j])
-            need = 0.5
-            if r >= need and abs(off - centre) > self.NEAR:
-                # a jump: the window may only hold a beat / bar repeat of a farther spot (after a
-                # buffering stall or with a recording that starts differently): look at all of it
-                goff, gr = _match(st, live)
-                if gr > r + self.MARGIN:
-                    off, r = goff, gr
-        else:                                              # global search
-            off, r, need = self._far(st, live, cur)
+            at_clock = abs(off - centre) <= self.NEAR
+        # right where the clock says is believable on less: loud, dense music (distorted guitars,
+        # a wall of drums) matches its own recording at only 0.4 to 0.5 in places
+        need = self.NEED_HERE if at_clock else 0.5
+        # the whole song: without a player position every time (a wrong repeat, an ad or a
+        # buffering stall leaves the clock somewhere else), with one when the clock's spot fails
+        if self.media is None or r < need or not at_clock:
+            # in sync, leaving needs a strong match, not only one that stands out: for a moment the
+            # right place can match poorly while a part that comes back later matches fairly
+            goff, gr, gneed = self._far(st, live, cur, strict=self.conf >= 0.5)
+            g_end = self.song.pos0 + (goff + L) / HOP_RATE
+            # over a fair match at the clock only when clearly better (a chorus comes back)
+            better = gr > r + (self.HOLD if r >= need and at_clock else self.MARGIN)
+            if gr >= gneed and abs(g_end - cur) >= 0.25 and better:
+                self._propose(g_end - cur, cur, now, gr)
+                if r < need:
+                    self._miss()
+                return
         if r < need:
-            if cur is not None:                            # maybe we sit on the wrong spot: look everywhere
-                goff, gr, gneed = self._far(st, live, cur)  # (with a player position too, at once: a
-                if gr >= gneed:                            # stall shouldn't wait 3 s per try)
-                    self._propose(self.song.pos0 + (goff + L) / HOP_RATE - cur, cur, now)
-                    return
             self._miss()
             return
-        self.global_next = False
         t_end = self.song.pos0 + (off + L) / HOP_RATE
-        if cur is None:                                    # first lock, audio only: needs two agreeing matches
-            if self.first is not None and abs(t_end - (self.first[0] + (now - self.first[1]))) < 0.1:
-                self.anchor_t, self.anchor_wall = t_end, now
-                self.conf = min(1.0, r + 0.2)
-                self.first = None
-            else:
-                self.first = (t_end, now)
-            self.lost = 0
-            return
         d = t_end - cur
         if abs(d) < 0.25:                                  # agrees: fine-tune smoothly
             if self.media is not None:
@@ -790,27 +832,43 @@ class SongSync:
             else:
                 self.anchor_t, self.anchor_wall = cur + 0.25 * d, now
             self.err_ms = d * 1000
-            self.pending, self.pending_n = None, 0
+            # a jump waiting for its third agreeing match is only called off by an at least
+            # as good match here (a weak one at a wrong repeat must not keep the clock there)
+            if self.pending is None or r >= self.pending_r - self.MARGIN:
+                self.pending, self.pending_n = None, 0
         else:                                              # big disagreement: wait for agreement
-            self._propose(d, cur, now)
+            self._propose(d, cur, now, r)
         self.conf = 0.7 * self.conf + 0.3 * min(1.0, r + 0.2)
-        self.lost = 0
 
-    def _far(self, st: np.ndarray, live: np.ndarray, cur):
+    def _far(self, st: np.ndarray, live: np.ndarray, cur, strict: bool = False, prior: int | None = None):
         """(offset, correlation, correlation needed) of the best place of live in the whole song.
-        Anywhere in the song a match needs strong evidence (a riff or chorus comes back); with a
-        player position, a spot within a few seconds of it is believable on less (a browser's
-        position runs on through a buffering stall; a recording may start a bit differently)."""
+        Anywhere in the song a match needs strong evidence: a high correlation, or a fair one in a
+        place that stands out from every other (dense music never matches high, but its right
+        place is still unique; a repeating riff or chorus matches well in several places).
+        With a player position, a spot within a few seconds of it is believable on less (a
+        browser's position runs on through a buffering stall; a recording may start a bit
+        differently).
+        strict: only a high correlation will do. prior: the offset where we probably are; a match
+        within 1.5 s of it is taken when about as good as the best one anywhere."""
         rc = _ncc(st, live)
         if not len(rc):
             return 0, 0.0, 1.0
         i = int(np.argmax(rc))
-        if rc[i] >= 0.62 or cur is None or self.media is None:
-            return i, float(rc[i]), 0.62
+        rest = rc[np.abs(np.arange(len(rc)) - i) > 2 * HOP_RATE]
+        out = float(rc[i] - np.percentile(rest, 99.9)) if len(rest) > 10 * HOP_RATE else 0.0
+        need = 0.45 if out >= 0.15 and not strict else 0.62
+        if prior is not None:
+            lo, hi = max(0, prior - 150), min(len(rc), prior + 151)
+            if lo < hi:
+                j = lo + int(np.argmax(rc[lo:hi]))
+                if rc[j] >= max(0.45, rc[i] - 0.1):
+                    return j, float(rc[j]), 0.45
+        if rc[i] >= need or cur is None or self.media is None:
+            return i, float(rc[i]), need
         centre = int(round((cur - self.song.pos0) * HOP_RATE)) - self.WIN
         lo, hi = max(0, centre - 5 * HOP_RATE), min(len(rc), centre + 5 * HOP_RATE + 1)
         if lo >= hi:
-            return i, float(rc[i]), 0.62
+            return i, float(rc[i]), need
         j = lo + int(np.argmax(rc[lo:hi]))
         # ...but a bar repeat sits there too: only when it is clearly better than the clock's own
         # spot (in a quieter passage the right spot can dip under the bar for a moment)
@@ -818,13 +876,14 @@ class SongSync:
         here = float(rc[c0:c1].max()) if c0 < c1 else -1.0
         return j, float(rc[j]), max(0.5, here + 0.15)
 
-    def _propose(self, d: float, cur: float, now: float):
+    def _propose(self, d: float, cur: float, now: float, r: float = 0.0):
         """A jump of d seconds is accepted only when three matches in a row agree on it."""
         if self.pending is not None and abs(d - self.pending) < 0.1:
             self.pending_n += 1
             self.pending = 0.5 * (self.pending + d)
+            self.pending_r = min(self.pending_r, r)
         else:
-            self.pending, self.pending_n = d, 1
+            self.pending, self.pending_n, self.pending_r = d, 1, r
         if self.pending_n >= 3:
             if self.media is not None:
                 self.offset += self.pending
@@ -832,15 +891,12 @@ class SongSync:
                 self.offsets.append(self.offset)
             else:
                 self.anchor_t, self.anchor_wall = cur + self.pending, now
+                self.conf = max(self.conf, min(1.0, self.pending_r + 0.2))
             self.err_ms = None
             self.pending, self.pending_n = None, 0
 
     def _miss(self):
-        self.lost += 1
         self.conf *= 0.85
-        if self.lost >= 6:                 # keep the clock running, but search the whole song next time
-            self.global_next = True
-            self.lost = 0
 
 
 # ============================================================================= engine facade
@@ -909,7 +965,7 @@ class SongLearner:
         sg = self.load(key)
         if sg is None:
             return False
-        self.song, self.sync = sg, SongSync(sg)
+        self.song, self.sync = sg, SongSync(sg, self._song_t0)
         self.preview, self.preview_sync, self._pv_cand = None, None, None
         self.rec, self._learn_ctx = None, None
         if analyzer is not None:
@@ -1023,12 +1079,18 @@ class SongLearner:
             return
         self._pv_try = now
         L = SongSync.WIN
-        live = live_env[-L:].astype(np.float64)
-        if live.std() < 1e-3 or np.count_nonzero(live) < 300:
+        raw_env = live_env[-L:]
+        if raw_env.std() < 1e-3 or np.count_nonzero(raw_env) < 300:
             return
+        # blurred, like SongSync: raw, the right place matched at 0.7 in only half the windows
+        # (the live frames never fall where the preview's did); blurred in 9 out of 10, while
+        # other songs stay under 0.65
+        if getattr(pv, "env_s", None) is None:
+            pv.env_s = _smooth(pv.env)
+        live = _smooth(live_env[-(L + 4):])[-L:]
         # repeating loops match in many places; only a matched window that spans one of the
         # preview's landmarks (a real change in the music) tells us where we are
-        off, r = _match(pv.env, live)
+        off, r = _match(pv.env_s, live)
         if r < 0.7:
             return
         lm = getattr(pv, "landmarks", np.array([], int))
@@ -1061,14 +1123,15 @@ class SongLearner:
         if self._pv_cand is not None and abs(p0 - self._pv_cand) < 0.12:
             self._pv_cand = None
             pv.set_pos0(p0)
-            sy = SongSync(pv)
+            sy = SongSync(pv, started=-1e9)
             if media_pos is None:
                 sy.anchor_t, sy.anchor_wall, sy.conf = song_now, now, 1.0
             self.preview_sync = sy
         else:
             self._pv_cand = p0
 
-    def tick(self, now, live_env, media_pos, playing, raw=None):
+    def tick(self, now, live_env, media_pos, playing, raw=None, quiet_hops: int = 0):
+        """quiet_hops: how long the live audio has been silent (analyzer hops)."""
         if self._song_t0 is None:
             self._song_t0 = now - (media_pos or 0.0)
         if self.sync is None and self.preview is not None:
@@ -1088,8 +1151,9 @@ class SongLearner:
             return
         if self.sync is None:
             return
-        self.sync.set_media(now, media_pos, playing)
-        if not playing:
+        stalled = playing and media_pos is None and self.sync.stalled(now, quiet_hops / HOP_RATE)
+        self.sync.set_media(now, media_pos, playing and not stalled)
+        if not playing or stalled:
             self.sync.freeze(now)
             return
         self.sync.update(now, live_env, media_pos)

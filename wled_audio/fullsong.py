@@ -53,10 +53,13 @@ RETRY_DAYS = 14                     # a song not found is tried again after two 
 MISS_V = 2                          # misses from older searches (before video pages were understood) don't count
 MAX_SECONDS = 14 * 60               # the recorder holds 15 minutes
 DUR_TOL = 3.0                       # seconds of length difference allowed
-MATCH_R = 0.6                       # preview-in-full-song correlation needed ...
-MATCH_NEAR, MATCH_OUT = 0.45, 0.15  # ... or this much, when the match stands out this far above every other place
-#                                     in the recording. (Dense, fast music matches its own preview at only 0.5 to 0.6;
-#                                     a wrong recording rarely reaches 0.4 and its best place stands out under 0.1.)
+MATCH_R = 0.62                      # preview-in-full-song correlation needed (blurred curves, see preview_match) ...
+MATCH_NEAR, MATCH_OUT = 0.5, 0.2    # ... or this much, when the match stands out this far above every other place
+#                                     in the recording. Measured on 26 songs (rock, punk, metal, EDM, hip-hop, pop,
+#                                     psych): the right recording matched its preview at 0.74 to 0.99; a preview
+#                                     against 702 other songs' recordings at most 0.50 (standing out at most 0.14);
+#                                     live takes of the same song at 0.19 to 0.32 (one near-identical backing-track
+#                                     show at 0.70).
 
 _one = threading.Semaphore(1)       # one download + analysis at a time
 _miss_lock = threading.Lock()
@@ -352,13 +355,16 @@ def preview_match(full_env: np.ndarray, preview48: np.ndarray | None = None,
     """(correlation, seconds into the full song, how far it stands out) of the Deezer preview
     inside the full recording. Stands out: the correlation at the best place minus that of
     nearly every other place (more than two seconds away) in the recording.
-    pe: preview_env() of the preview, when it was worked out already."""
-    from .learn import _ncc
+    pe: preview_env() of the preview, when it was worked out already.
+    Both curves are blurred first (learn._smooth): the preview's 10 ms analysis frames fall
+    anywhere against the recording's, and the raw curves of the very same audio then match
+    anywhere from 0.6 to 0.99 depending on that offset alone."""
+    from .learn import _ncc, _smooth
     if pe is None:
         pe = preview_env(preview48)
     if len(pe) < 10 * HOP_RATE or len(full_env) < len(pe):
         return 0.0, 0.0, 0.0
-    c = _ncc(full_env, pe)
+    c = _ncc(_smooth(full_env), _smooth(pe))
     if not len(c):
         return 0.0, 0.0, 0.0
     off = int(np.argmax(c))

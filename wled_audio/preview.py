@@ -38,17 +38,22 @@ def _get(url: str, binary=False):
 
 def fetch_preview(artist: str, title: str) -> tuple[np.ndarray, dict] | None:
     """(mono float32 audio at 48 kHz, info) for the song's 30 s preview, cached."""
+    from .fullsong import _version_ok
     key = f"{artist}|{title}".lower()
     base = os.path.join(CACHE, f"{zlib.crc32(key.encode('utf-8')):08x}")
     if os.path.exists(base + ".npy") and os.path.exists(base + ".json"):
         info = json.load(open(base + ".json", encoding="utf-8"))
-        return (np.load(base + ".npy") if info.get("ok") else None), info
+        # (a preview cached before live / remix versions were skipped is fetched again)
+        if not info.get("ok") or _version_ok(title, info.get("title") or ""):
+            return (np.load(base + ".npy") if info.get("ok") else None), info
+    # the song as released: not a live take, remix or cover the title doesn't ask for (Deezer's
+    # first hit for "Rammstein Zeig dich" was "Zeig dich (Live in Mexico City)", and the album
+    # recording was then rejected for not containing that preview)
+    pick = lambda res: [d for d in (res.get("data") or []) if _version_ok(title, d.get("title") or "")]
     q = urllib.parse.quote(f'artist:"{artist}" track:"{title}"')
-    res = _get(f"https://api.deezer.com/search?q={q}")
-    data = res.get("data") or []
+    data = pick(_get(f"https://api.deezer.com/search?q={q}"))
     if not data:                                     # looser search as a fallback
-        res = _get("https://api.deezer.com/search?q=" + urllib.parse.quote(f"{artist} {title}"))
-        data = res.get("data") or []
+        data = pick(_get("https://api.deezer.com/search?q=" + urllib.parse.quote(f"{artist} {title}")))
     info = {"ok": False}
     audio = None
     if data:
