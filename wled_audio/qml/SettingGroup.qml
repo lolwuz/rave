@@ -12,8 +12,10 @@ ColumnLayout {
         text: root.title
         color: Theme.text
         font.family: Theme.headFont
-        font.pixelSize: 20
+        font.pixelSize: Theme.fs(20)
         font.weight: Font.DemiBold
+        Accessible.role: Accessible.Heading
+        Accessible.name: text
     }
     ColumnLayout { id: inner; Layout.fillWidth: true; spacing: 3 }
 }

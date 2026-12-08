@@ -12,6 +12,8 @@ Rectangle {
     readonly property color dotColor: dot === "accent" ? Theme.accent : (dot === "" ? "transparent" : dot)
 
     visible: text !== ""
+    Accessible.role: Accessible.StaticText
+    Accessible.name: text
     implicitHeight: 22
     implicitWidth: Math.min(420, label.implicitWidth + 20 + (dot !== "" ? 12 : 0))
     radius: 11
@@ -32,7 +34,7 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         text: root.text
         elide: Text.ElideRight
-        font.pixelSize: 12
+        font.pixelSize: Theme.fs(12)
         color: Qt.rgba(1, 1, 1, 0.8)
     }
     HoverHandler { id: hover }

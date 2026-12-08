@@ -48,6 +48,10 @@ MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 EXTRA_DEFAULTS = {"vis_look": "stage", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
                   "vis_display": ""}
 _MISSING = object()
+# what drives the lights: the title bar and the tray menu
+POWER = (("music", "Music"), ("screen", "Screen"), ("both", "Screen + music"), ("midi", "MIDI"), ("off", "Off"))
+
+
 
 
 def _opts(pairs) -> list:
@@ -63,12 +67,12 @@ def constants() -> dict:
     same = lambda names: _opts((n, n) for n in names)
     return {
         "version": __version__,
-        "power": _opts((("screen", "Screen"), ("music", "Music"), ("midi", "MIDI"), ("off", "Off"))),
+        "power": _opts(POWER),
         "powerTips": {"screen": "Ambient light from the bottom of your screen",
+                      "both": "Screen colours that move with the music",
                       "music": "Music light show",
                       "midi": "A dark stage that only your MIDI controller lights: pads, keys, wheels and knobs",
                       "off": "Stop sending; WLED goes back to its own state"},
-        "sources": _opts((("music", "Music"), ("screen", "Screen"), ("both", "Both"))),
         "modes": _opts((("auto", "Auto"), ("genre", "Style"), ("effect", "Effect"))),
         "modeHints": {"auto": "Recognises the song and runs its own show: colours, effects and cues per song part.",
                       "genre": "You pick the style; the show still follows each song.",
@@ -106,7 +110,7 @@ class Backend(QObject):
         super().__init__(parent)
         self.run = run
         self.settings = load_settings()
-        # RAVE starts with the screen ambient light on (keeps "Both" if that was chosen)
+        # RAVE starts with the screen ambient light on (keeps "Screen + music" if that was chosen)
         self.settings["streaming"] = True
         if self.settings.get("source") != "both":
             self.settings["source"] = "screen"
@@ -140,6 +144,11 @@ class Backend(QObject):
         for k, v in LIVE_DEFAULTS.items():
             self.live(k, v)
         self.K = constants()
+        self.K["textScale"] = style.text_scale()
+        # the defaults of what the pages set, for the folds' "changed" dot and Reset
+        self.K["defaults"] = {k: v for k, v in {**DEFAULTS, **EXTRA_DEFAULTS}.items()
+                              if isinstance(v, (bool, int, float, str))}
+        self.K["defaults"]["game_sound"] = "auto"           # "" only means "not chosen yet"; the page shows Auto
 
         items.backend = self
         from .vis_controller import VisController
@@ -239,6 +248,15 @@ class Backend(QObject):
         else:
             self.engine.apply_settings()
 
+    @Slot("QVariantList")
+    def resetSettings(self, keys):
+        """A fold's Reset: its settings back to their defaults."""
+        for key in keys:
+            if key in self.K["defaults"]:
+                value = self.K["defaults"][key]
+                self._from_qml(key, value)
+                self.put(key, value)
+
     def save(self):
         if self.run:
             save_settings(self.settings)
@@ -251,25 +269,21 @@ class Backend(QObject):
             self.game.load_songs()
         self._tick_n = (self._tick_n // 30) * 30 + 29      # its texts are fresh on the next tick
 
-    # ---- title-bar selector: Screen / Music / MIDI / Off
+    # ---- title-bar selector: Music / Screen / Screen + music / MIDI / Off
     @Slot(str)
     def setPower(self, key: str):
         if key == "off":
             self.put("streaming", False)
         else:
             self.put("streaming", True)
-            src = self.settings.get("source", "screen")
-            if key in ("music", "midi"):
-                self.put("source", key)
-            elif src not in ("screen", "both"):
-                self.put("source", "screen")
+            self.put("source", key)
         self._sync_power()
 
     def _power(self) -> str:
         if not self.settings.get("streaming", True):
             return "off"
         src = self.settings.get("source")
-        return src if src in ("music", "midi") else "screen"
+        return src if src in ("music", "midi", "both") else "screen"
 
     def _sync_power(self):
         self.live("power", self._power())
@@ -312,7 +326,7 @@ class Backend(QObject):
             self.engine.apply_settings()
 
     def strip_moved(self, host, edge, a, b, mirror):
-        """A strip was dragged in the layout editor (Screen page)."""
+        """A strip was dragged in the layout editor (Setup › Screen)."""
         st = self.settings
         st.setdefault("edges", {})[host] = edge
         st.setdefault("spans", {})[host] = [round(a, 4), round(b, 4)]
@@ -588,7 +602,7 @@ class Backend(QObject):
         menu.addSeparator()
         self.tray_modes = {}
         grp = QActionGroup(menu)
-        for key, text in (("screen", "Screen"), ("music", "Music"), ("midi", "MIDI"), ("off", "Off")):
+        for key, text in POWER:
             a = QAction(text, menu, checkable=True)
             a.triggered.connect(lambda _=False, k=key: self.setPower(k))
             grp.addAction(a)
@@ -704,7 +718,7 @@ class Backend(QObject):
         maps = items.each("songmap")
         if self.settings.get("source", "music") in ("screen", "midi"):
             for m in maps:
-                m.set_placeholder("Song map", "Switch to Music or Both to see the light map of the song that's playing")
+                m.set_placeholder("Song map", "Switch to Music or Screen + music to see the light map of the song that's playing")
             self.live("h_map", "")
             return
         if song is None:
@@ -802,7 +816,7 @@ class Backend(QObject):
             badge = ("music", pal.lut)
             name = "MIDI controller"
             L("h_fx", "Played by hand")
-            L("h_fx_desc", "The stage is dark until you play: pads, keys, wheels and knobs (Controller page)")
+            L("h_fx_desc", "The stage is dark until you play: pads, keys, wheels and knobs (Play › Controller)")
         elif src != "music":
             badge = ("screen" if src == "screen" else "ambient", pal.lut)
             name = "Ambient light" if src == "screen" else "Ambient light + music"

@@ -31,8 +31,8 @@
 - **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
 - **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
 - **The whole house joins in.** Hue, IKEA, WiZ and every other light in **Home Assistant** take the show's colours room by room and swell with the song (or go dark), and get their own state back afterwards.
-- **Play the lights yourself.** A MIDI controller (made for the Akai MPK mini Plus) plays on top of the show: pads play effects made for the hand (blinders, strobes, CO2 jets, fireworks, a shockwave, a riser you wind up and let go) or pick a look, knobs turn brightness, hue and more, the keys are a light piano, and the hits you record come back by themselves the next time the song plays. The **Controller** page shows what every pad, knob and key does.
-- **Play the song on the pads.** The **Pad game** page turns a learned song into a game: its kicks, snares and hi-hats fall as notes over the light wall, four lanes for four pads, with long notes to hold where the music rings on and double notes on its biggest hits. Hit them on time for score, runs and a grade; the strip flashes with every hit, a good run fills a meter that fires *show time* (double points, the lights turned up), and the wall plays along with how you play. You hear what you play (the tune's own notes on keys, guitar, synth or bass, drum hits as drums), and the music itself dips when you miss. Also as a drum kit, on the keys, or two players against each other.
+- **Play the lights yourself.** A MIDI controller (made for the Akai MPK mini Plus) plays on top of the show: pads play effects made for the hand (blinders, strobes, CO2 jets, fireworks, a shockwave, a riser you wind up and let go) or pick a look, knobs turn brightness, hue and more, the keys are a light piano, and the hits you record come back by themselves the next time the song plays. **Play › Controller** shows what every pad, knob and key does.
+- **Play the song on the pads.** **Play › Pad game** turns a learned song into a game: its kicks, snares and hi-hats fall as notes over the light wall, four lanes for four pads, with long notes to hold where the music rings on and double notes on its biggest hits. Hit them on time for score, runs and a grade; the strip flashes with every hit, a good run fills a meter that fires *show time* (double points, the lights turned up), and the wall plays along with how you play. You hear what you play (the tune's own notes on keys, guitar, synth or bass, drum hits as drums), and the music itself dips when you miss. Also as a drum kit, on the keys, or two players against each other.
 - **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 10 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ, hive, scope (the sound as a line of light) and sparks (kicks and snares throw bursts). It follows the song like the lights do, and **Auto** picks a look per song and changes it on drops. The **light wall** plays a show of its own: 16 tile patterns, lit by the strip's light on a dark wall, that return more intense through the song, wind up in a build-up and burst out on the drop.
 
 <p align="center">
@@ -51,6 +51,17 @@ A dark app that stays out of the way of the light it makes: the Stage look.
 - **Type.** Segoe UI Variable for text, **Space Grotesk** for headings and BPM, **Geist Mono** for live numbers so they don't jitter. Both fonts ship with the app.
 - **Icon.** The R of RAVE as one glowing LED strip, drawn for every size from the tray (16 px) up.
 
+## Simple and accessible
+
+- **Six pages.** Now playing, Visualizer, Show, Play (Controller, Pad game) and Setup (Strips & audio, Screen, PC & house lights) as tabs, and Settings.
+- **One place for each choice.** The title bar picks what drives the lights (Music, Screen, Screen + music, MIDI, Off). Now playing picks Auto, a style or one effect.
+- **Fine-tune folds.** Settings you rarely touch sit in a fold. A **Changed** mark shows when something in it differs from the default, and **Reset** puts it back.
+- **Short texts.** One line per setting. The **(i)** button next to it opens the longer explanation.
+- **Keyboard.** Tab moves through the menu, the title bar and the page; arrow keys change a choice; Enter and Space press. A white ring shows where you are, and tooltips also open on keyboard focus.
+- **Narrator.** Every control has a name and a role, icon-only buttons included.
+- **Windows text size.** The app follows *Settings → Accessibility → Text size*.
+- **Never colour alone.** A chosen option or a changed fold also has a lamp, a shape or a word.
+
 ## Install
 
 Download **RAVE-Setup-&lt;version&gt;.exe** from the [latest release](https://github.com/lolwuz/rave/releases/latest) and run it. No Python and no admin rights needed: RAVE installs for your user, with a Start menu shortcut and an uninstaller. Tick **OpenRGB** in the setup to also install it (asks for admin), so your PC's RGB can join the show.
@@ -59,8 +70,8 @@ Windows may show a SmartScreen warning because the installer isn't code-signed: 
 
 Then:
 
-1. **Devices:** pick your audio output and press **Find WLEDs**.
-2. Choose **Screen**, **Music**, **MIDI** or **Off** in the title bar.
+1. **Setup › Strips & audio:** pick your audio output and press **Find WLEDs**.
+2. Choose what drives the lights in the title bar: **Music**, **Screen**, **Screen + music**, **MIDI** or **Off**.
 3. The genre model downloads from **Settings → Genre model** (18 MB) if it isn't there yet.
 
 Needs Windows 10/11 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).

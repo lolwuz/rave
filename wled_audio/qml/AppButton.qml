@@ -1,4 +1,5 @@
 // A push button, with an optional icon. `primary` fills it with the accent colour and lets it glow.
+// Keyboard: Tab to it, Space or Enter presses it. An icon-only button is named by its `tip`.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Effects
@@ -10,10 +11,16 @@ T.Button {
     property string glyph: ""
     property string tip: ""
 
-    implicitHeight: 34
-    implicitWidth: Math.max(row.implicitWidth + 24, 56)
+    implicitHeight: Math.max(34, label.implicitHeight + 14)
+    implicitWidth: Math.max(row.implicitWidth + 24, implicitHeight + 22)
     hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
     opacity: enabled ? 1 : 0.45
+
+    Accessible.name: text !== "" ? text : tip
+    Accessible.description: text !== "" ? tip : ""
+    Keys.onReturnPressed: clicked()
+    Keys.onEnterPressed: clicked()
 
     readonly property color ink: primary ? Theme.accentInk : Theme.text
 
@@ -34,6 +41,7 @@ T.Button {
             border.width: b.primary ? 0 : 1
             border.color: Qt.rgba(1, 1, 1, 0.08)
         }
+        FocusRing { target: b }
     }
     contentItem: Item {
         Row {
@@ -49,9 +57,10 @@ T.Button {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
+                id: label
                 visible: b.text !== ""
                 text: b.text
-                font.pixelSize: 14
+                font.pixelSize: Theme.fs(14)
                 font.weight: b.primary ? Font.DemiBold : Font.Normal
                 color: b.ink
                 opacity: b.down ? 0.75 : 1
@@ -59,7 +68,7 @@ T.Button {
             }
         }
     }
-    ToolTip.visible: hovered && tip !== ""
+    ToolTip.visible: (hovered || visualFocus) && tip !== ""
     ToolTip.text: tip
-    ToolTip.delay: 500
+    ToolTip.delay: visualFocus ? 0 : 500
 }

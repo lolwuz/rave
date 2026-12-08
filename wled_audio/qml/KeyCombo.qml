@@ -9,6 +9,8 @@ ComboBox {
     property var options: []
     property var value: key !== "" ? S[key] : undefined
     property int fallback: 0
+    property string label: ""             // what it sets, for screen readers
+    Accessible.name: label
     signal chosen(var key)
 
     model: options

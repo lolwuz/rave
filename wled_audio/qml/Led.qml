@@ -9,6 +9,7 @@ Item {
     property color color: Theme.accent
     property real radius: Math.min(width, height) / 2
     implicitWidth: 6
+    Accessible.ignored: true
     implicitHeight: 6
 
     RectangularShadow {

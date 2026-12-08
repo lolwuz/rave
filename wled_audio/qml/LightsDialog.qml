@@ -61,7 +61,8 @@ Dialog {
                 required checked
                 width: view.width - 12
                 onToggled: lights.setProperty(index, "checked", checked)
-                ToolTip.visible: hovered
+                Accessible.description: eid
+                ToolTip.visible: hovered || visualFocus
                 ToolTip.text: eid
                 ToolTip.delay: 600
             }

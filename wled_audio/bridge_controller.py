@@ -250,7 +250,7 @@ class ControllerCtl(QObject):
                        "next part)") + rows(pads[8:])
                 + head("Knobs") + rows(knobs)
                 + head("Keys, wheels and buttons") + rows(rest)
-                + head("Pad game (the Pad game page)")
+                + head("Pad game (Play › Pad game)")
                 + rows([("Pads A1 – A4", "The four lanes", "While the game is on, bank A plays it instead of its "
                          "effects: hit a lane's pad when its note reaches the line, and keep it down for a note with a tail."),
                         ("Pads A5 – A8", "The same lanes", "A second row for the other hand: pad 5 is lane 1, "

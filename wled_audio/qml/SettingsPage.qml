@@ -1,4 +1,4 @@
-// Settings: song recognition, behaviour, what RAVE has learned.
+// Settings: song recognition (on this PC, and what uses the internet), learning, behaviour.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -8,31 +8,11 @@ PageView {
     title: "Settings"
 
     SettingGroup {
-        title: "Song recognition"
-        SwitchCard { glyph: "robot"; title: "AI genre model"; content: "Runs locally on this PC"; key: "use_ai" }
-        SwitchCard {
-            glyph: "color"; title: "Colours from the album cover"
-            content: "A song's lights take the colours of its cover art, unless you picked colours for it yourself. Covers without colour keep the style's palette"
-            key: "cover_colours"
-        }
-        SwitchCard {
-            glyph: "headphone"; title: "Pre-listen to song previews"
-            content: "New songs: RAVE analyses the official 30 s preview (Deezer) right away for style, tempo and colours, and plays that part in sync when it comes up"
-            key: "prelisten"
-        }
-        SwitchCard {
-            glyph: "download"; title: "Pre-learn whole songs (YouTube)"
-            content: "New songs: RAVE fetches the album version from YouTube Music, learns all of it in ~10 s and deletes the audio, so the first play is already in sync. Checked against the official preview. Uses yt-dlp; downloading is against YouTube's terms, so it's off by default"
-            key: "prelearn_full"
-        }
-        SwitchCard {
-            glyph: "globe"; title: "Look up genres online"
-            content: "Asks MusicBrainz (and Deezer as backup) what the artist plays. Only artist and title are sent, once per artist, then cached"
-            key: "online_genres"
-        }
+        title: "Song recognition on this PC"
+        SwitchCard { glyph: "robot"; title: "AI genre model"; content: "Recognises the style; runs on this PC"; key: "use_ai" }
         SettingCard {
             glyph: "download"; title: "Genre model"; content: L.st_model
-            ProgressBar { visible: L.st_dl_bar; from: 0; to: 100; value: L.st_dl_value; implicitWidth: 140 }
+            ProgressBar { visible: L.st_dl_bar; from: 0; to: 100; value: L.st_dl_value; implicitWidth: 140; Accessible.name: "Download" }
             AppButton {
                 visible: L.st_dl_show
                 primary: true; glyph: "download"
@@ -41,6 +21,31 @@ PageView {
                 onClicked: backend.downloadModel()
             }
             KeyCombo { key: "genre_model"; options: K.models; implicitWidth: 320 }
+        }
+        SwitchCard {
+            glyph: "color"; title: "Colours from the album cover"; content: "A song's lights take the colours of its cover"
+            info: "Not when you picked colours for the song yourself. Covers without colour keep the style's palette. The cover comes from Windows' media controls, so nothing is sent anywhere."
+            key: "cover_colours"
+        }
+    }
+
+    // everything here sends something to another service: off-switches in one place
+    SettingGroup {
+        title: "Song recognition that uses the internet"
+        SwitchCard {
+            glyph: "headphone"; title: "Pre-listen to song previews"; content: "New songs: in sync from the start, from the 30 s preview"
+            info: "RAVE fetches the official 30-second preview from Deezer and analyses it right away for style, tempo and colours, then plays that part of the song in sync when it comes up. Only artist and title are sent."
+            key: "prelisten"
+        }
+        SwitchCard {
+            glyph: "download"; title: "Pre-learn whole songs (YouTube)"; content: "New songs: the whole first play in sync"
+            info: "RAVE fetches the album version from YouTube Music, learns all of it in about 10 seconds and deletes the audio. It is checked against the official preview. Uses yt-dlp. Downloading is against YouTube's terms, so this is off by default."
+            key: "prelearn_full"
+        }
+        SwitchCard {
+            glyph: "globe"; title: "Look up genres online"; content: "Asks MusicBrainz what the artist plays"
+            info: "Deezer is the backup. Only artist and title are sent, once per artist, and the answer is kept."
+            key: "online_genres"
         }
     }
 
@@ -52,12 +57,13 @@ PageView {
         }
         SettingCard {
             glyph: "power"; title: "Start with Windows"; content: "RAVE starts quietly in the system tray when you sign in"
-            Caption { text: L.st_autostart ? "On" : "Off"; color: Theme.text2 }
-            Switch { checked: L.st_autostart; onToggled: backend.setAutostart(checked) }
+            Caption { text: L.st_autostart ? "On" : "Off"; Accessible.ignored: true }
+            Switch { checked: L.st_autostart; onToggled: backend.setAutostart(checked); Accessible.name: "Start with Windows" }
         }
         SwitchCard {
             glyph: "minimize"; title: "Close to the tray"
-            content: "The window's close button keeps the lights running in the tray; quit from the tray icon's menu"
+            content: "The close button keeps the lights running in the tray"
+            info: "Quit RAVE from the tray icon's menu."
             key: "close_to_tray"
         }
     }
@@ -66,12 +72,14 @@ PageView {
         title: "Song learning"
         SwitchCard {
             glyph: "education"; title: "Learn songs"
-            content: "First play: RAVE studies the song. Next plays: style known instantly and the show runs ahead of time, exactly on beats and drops"
+            content: "Next plays: the show lands exactly on beats and drops"
+            info: "The first time a song plays, RAVE studies it. The next times, the style is known at once and the show runs ahead of time, so it lands exactly on the beats and drops."
             key: "learn_songs"
         }
         SliderCard {
             glyph: "sync"; title: "Light timing"
-            content: "0 = automatic lag compensation. + = lights later (slow speakers), - = even earlier"
+            content: "0 = automatic. + = lights later, − = earlier"
+            info: "RAVE already makes up for its own delay. Move this to + when the speakers are slow (Bluetooth, a TV), to − when the lights still come late."
             key: "sync_ms"; lo: -150; hi: 300; scale: 1; fmt: "sms"
         }
         SettingCard {

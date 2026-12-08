@@ -41,6 +41,7 @@ PageView {
                 Head { text: L.h_bpm; Layout.alignment: Qt.AlignRight }
                 Row {                               // the beat in the bar: one lamp per beat
                     spacing: 6
+                    Accessible.ignored: true
                     Layout.alignment: Qt.AlignRight
                     Layout.topMargin: 2
                     Layout.bottomMargin: 2
@@ -70,15 +71,30 @@ PageView {
         }
         RowLayout {
             spacing: 14
+            // what drives the show; Style and Effect each bring their own list
             Segmented {
                 visible: L.h_music
+                label: "What drives the show"
                 options: K.modes
+                tips: K.modeHints
                 current: S.mode
                 onPicked: function(key) { S.mode = key }
+            }
+            KeyCombo {
+                visible: L.h_music && S.mode === "genre"
+                key: "lock_genre"; options: K.genres; label: "Style"
+                implicitWidth: 220
+            }
+            KeyCombo {
+                visible: L.h_music && S.mode === "effect"
+                key: "lock_effect"; options: K.effects; label: "Effect"
+                implicitWidth: 220
             }
             Item { Layout.fillWidth: true; implicitHeight: 36 }
             Body { text: "Brightness" }
             AppSlider {
+                label: "Brightness"
+                valueText: Math.round(value) + "%"
                 from: 5; to: 100; stepSize: 1
                 Layout.preferredWidth: 200
                 value: Math.round(S.brightness * 100)
@@ -111,7 +127,7 @@ PageView {
             title: "Now showing"
             spacing: 6
             Layout.fillHeight: true
-            Head { text: L.h_fx; font.pixelSize: 20 }
+            Head { text: L.h_fx; font.pixelSize: Theme.fs(20) }
             Body { text: L.h_fx_desc; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             PaletteBar { Layout.fillWidth: true }
             Caption { text: L.h_pal; wrapMode: Text.WordWrap; Layout.fillWidth: true }

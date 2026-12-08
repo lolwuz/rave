@@ -7,6 +7,11 @@ T.Slider {
     implicitWidth: 200
     implicitHeight: 32
     hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
+    property string label: ""              // what it sets, for screen readers
+    property string valueText: ""          // how its value reads ("40 %"), for screen readers
+    Accessible.name: label
+    Accessible.description: valueText
 
     background: Item {
         Rectangle {                                 // the rail
@@ -35,6 +40,7 @@ T.Slider {
         border.width: 1
         border.color: Qt.rgba(1, 1, 1, 0.12)
         opacity: control.enabled ? 1 : 0.5
+        FocusRing { target: control; inner: 10 }
         Led {
             anchors.centerIn: parent
             property real d: control.pressed ? 8 : (control.hovered ? 11 : 9)

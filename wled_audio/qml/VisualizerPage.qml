@@ -31,7 +31,7 @@ Item {
             AppButton {
                 glyph: "game"
                 text: L.g_on ? "Stop game" : "Play pads"
-                tip: "Pad game: a learned song's drums fall as notes over the light wall; hit them on pads 1 – 4 of the controller (or D F J K). G starts and stops it in fullscreen"
+                tip: "Pad game (settings on Play › Pad game): a learned song's drums fall as notes over the light wall; hit them on pads 1 – 4 of the controller (or D F J K). G starts and stops it in fullscreen"
                 onClicked: vis.toggle_game()
             }
             AppButton {
@@ -42,6 +42,7 @@ Item {
             }
         }
         Segmented {
+            label: "Look"
             options: K.looks
             current: S.vis_look
             wrap: true
@@ -58,7 +59,9 @@ Item {
                 width: 190
                 popup.popupType: Popup.Window          // (an in-window popup would sit behind the picture)
                 onChosen: function(key) { vis.set_wall(key) }
-                ToolTip.visible: hovered && !popup.visible
+                label: "What the light wall plays"
+                Accessible.description: ToolTip.text
+                ToolTip.visible: (hovered || visualFocus) && !popup.visible
                 ToolTip.text: "What the light wall plays. The show: every pattern and the strip's own history, one flowing into the next with the song. Or one pattern only"
                 ToolTip.delay: 500
             }
@@ -68,59 +71,36 @@ Item {
                 currentIndex: L.v_display_index
                 popup.popupType: Popup.Window
                 onActivated: function(index) { vis.pick_display(index) }
-                ToolTip.visible: hovered && !popup.visible
+                Accessible.name: "Fullscreen display"
+                ToolTip.visible: (hovered || visualFocus) && !popup.visible
                 ToolTip.text: "Where fullscreen opens"
                 ToolTip.delay: 500
             }
-            Row {
-                spacing: 8
-                leftPadding: 4
-                height: 32
-                Body { text: "Auto"; anchors.verticalCenter: parent.verticalCenter }
-                Switch {
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: !!S.vis_auto
-                    onToggled: S.vis_auto = checked
-                    ToolTip.visible: hovered
-                    ToolTip.text: "A look for every song; it changes on drops and big choruses"
-                    ToolTip.delay: 500
-                }
+            Switch {
+                text: "Auto"
+                checked: !!S.vis_auto
+                onToggled: S.vis_auto = checked
+                Accessible.description: ToolTip.text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: "A look for every song; it changes on drops and big choruses"
+                ToolTip.delay: 500
             }
-            Row {
-                spacing: 8
-                height: 32
-                Body { text: "Titles"; anchors.verticalCenter: parent.verticalCenter }
-                Switch {
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: !!S.vis_titles
-                    onToggled: S.vis_titles = checked
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Show the song title in fullscreen when a song starts"
-                    ToolTip.delay: 500
-                }
+            Switch {
+                text: "Titles"
+                checked: !!S.vis_titles
+                onToggled: S.vis_titles = checked
+                Accessible.description: ToolTip.text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: "Show the song title in fullscreen when a song starts"
+                ToolTip.delay: 500
             }
-            Row {
-                spacing: 8
-                height: 32
-                Body { text: "HDR"; anchors.verticalCenter: parent.verticalCenter }
-                Switch {
-                    anchors.verticalCenter: parent.verticalCenter
-                    checked: !!S.vis_hdr
-                    onToggled: S.vis_hdr = checked
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Brighter-than-white lamps and flashes on displays with HDR turned on"
-                    ToolTip.delay: 500
-                }
-            }
-            KeyCombo {
-                options: K.diffs
-                value: S.game_diff
-                fallback: 1
-                width: 110
-                popup.popupType: Popup.Window
-                onChosen: function(key) { game.setDiff(key) }
-                ToolTip.visible: hovered && !popup.visible
-                ToolTip.text: "Pad game: how many notes"
+            Switch {
+                text: "HDR"
+                checked: !!S.vis_hdr
+                onToggled: S.vis_hdr = checked
+                Accessible.description: ToolTip.text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: "Brighter-than-white lamps and flashes on displays with HDR turned on"
                 ToolTip.delay: 500
             }
         }
@@ -143,7 +123,7 @@ Item {
                 anchors.centerIn: parent
                 width: parent.width - 80
                 spacing: 6
-                Head { text: "The visualizer can't run here"; font.pixelSize: 20; Layout.alignment: Qt.AlignHCenter }
+                Head { text: "The visualizer can't run here"; font.pixelSize: Theme.fs(20); Layout.alignment: Qt.AlignHCenter }
                 Body {
                     text: L.v_fail_text
                     wrapMode: Text.WordWrap

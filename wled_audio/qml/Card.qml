@@ -11,6 +11,8 @@ Item {
     implicitHeight: col.implicitHeight + 36
     implicitWidth: col.implicitWidth + 44
     Layout.fillWidth: true
+    Accessible.role: Accessible.Grouping
+    Accessible.name: title
 
     Rectangle {
         anchors.fill: parent

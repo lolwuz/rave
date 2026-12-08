@@ -11,6 +11,9 @@ QtObject {
     property string iconFont: "Segoe Fluent Icons"
     readonly property string headFont: "Space Grotesk"
     readonly property string numFont: "Geist Mono"
+    // Windows' text size (Settings > Accessibility > Text size); Main.qml sets it from K.textScale
+    property real textScale: 1.0
+    function fs(px) { return Math.round(px * textScale) }
 
     readonly property color accentFill: accent
     readonly property color accentInk: "#0c0610"

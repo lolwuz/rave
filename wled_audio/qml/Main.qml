@@ -1,5 +1,6 @@
-// The RAVE window: a navigation column, the Screen / Music / MIDI / Off selector, and the pages.
-// A page is built the first time it is opened.
+// The RAVE window: a navigation column, the selector for what drives the lights, and the pages.
+// A page is built the first time it is opened. Play and Setup are pages with tabs: a tab has
+// its own key (controller, game / devices, screen, house), and show() takes either kind.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -22,22 +23,31 @@ ApplicationWindow {
     readonly property var pages: [
         { key: "home", glyph: "home", text: "Now playing", file: "HomePage.qml" },
         { key: "visualizer", glyph: "view", text: "Visualizer", file: "VisualizerPage.qml" },
-        { key: "lights", glyph: "color", text: "Lights", file: "LightsPage.qml" },
-        { key: "controller", glyph: "game", text: "Controller", file: "ControllerPage.qml" },
-        { key: "game", glyph: "play", text: "Pad game", file: "GamePage.qml" },
-        { key: "screen", glyph: "video", text: "Screen", file: "ScreenPage.qml" },
-        { key: "devices", glyph: "speakers", text: "Devices", file: "DevicesPage.qml" },
+        { key: "show", glyph: "color", text: "Show", file: "ShowPage.qml" },
+        { key: "play", glyph: "game", text: "Play", file: "PlayPage.qml" },
+        { key: "setup", glyph: "speakers", text: "Setup", file: "SetupPage.qml" },
         { key: "settings", glyph: "setting", text: "Settings", file: "SettingsPage.qml" }
     ]
+    readonly property var tabParent: ({ controller: "play", game: "play", devices: "setup", screen: "setup", house: "setup" })
+    property var tabOf: ({ play: "controller", setup: "devices" })      // the open tab of each tabbed page
 
     function show(key) {
-        page = key
-        backend.setPage(key)
+        var top = tabParent[key] || key
+        if (tabParent[key]) {
+            var t = Object.assign({}, tabOf)
+            t[top] = key
+            tabOf = t
+        }
+        page = top
+        backend.setPage(tabOf[top] || top)       // the bridge only paints what the open tab shows
     }
     function confirm(title, text, action) { confirmDialog.ask(title, text, action) }
 
     onClosing: function(close) { close.accepted = backend.closing() }
-    Component.onCompleted: Theme.iconFont = K.iconFont
+    Component.onCompleted: {
+        Theme.iconFont = K.iconFont
+        Theme.textScale = K.textScale
+    }
     Binding { target: Theme; property: "accent"; value: L.accent || K.accent }
 
     Connections {
@@ -55,12 +65,12 @@ ApplicationWindow {
         clip: true
         Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
-        NavItem { y: 6; glyph: "menu"; text: ""; onClicked: win.navOpen = !win.navOpen }
+        NavItem { y: 6; glyph: "menu"; label: win.navOpen ? "Close the navigation" : "Open the navigation"; onClicked: win.navOpen = !win.navOpen }
         Column {
             y: 52
             width: parent.width
             Repeater {
-                model: win.pages.slice(0, 7)
+                model: win.pages.slice(0, 5)
                 delegate: NavItem {
                     required property var modelData
                     glyph: modelData.glyph
@@ -85,10 +95,12 @@ ApplicationWindow {
     // ---- the selector above the pages
     Item {
         id: bar
-        height: 52
+        height: Math.max(52, power.implicitHeight + 16)
         anchors { left: nav.right; right: parent.right; top: parent.top }
         Segmented {
+            id: power
             x: 4
+            label: "What drives the lights"
             anchors.verticalCenter: parent.verticalCenter
             options: K.power
             tips: K.powerTips

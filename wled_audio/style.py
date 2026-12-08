@@ -40,6 +40,17 @@ def accent_from_lut(lut) -> QColor:
     return QColor.fromHslF(h, max(0.75, best.hslSaturationF()), 0.62)
 
 
+def text_scale() -> float:
+    """Windows' text size (Settings > Accessibility > Text size), 1.0 to 2.25."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Accessibility") as k:
+            v, _ = winreg.QueryValueEx(k, "TextScaleFactor")
+        return max(1.0, min(2.25, int(v) / 100))
+    except Exception:
+        return 1.0
+
+
 def ui_font(px: float, bold: bool = False) -> QFont:
     """The body font (Segoe UI) at a pixel size, for painted text."""
     f = QFont()

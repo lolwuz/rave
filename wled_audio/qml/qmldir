@@ -15,7 +15,6 @@ HomePage 1.0 HomePage.qml
 KeyCombo 1.0 KeyCombo.qml
 Led 1.0 Led.qml
 LightsDialog 1.0 LightsDialog.qml
-LightsPage 1.0 LightsPage.qml
 MiniBar 1.0 MiniBar.qml
 NavItem 1.0 NavItem.qml
 Num 1.0 Num.qml
@@ -31,3 +30,12 @@ Strong 1.0 Strong.qml
 SwitchCard 1.0 SwitchCard.qml
 Toasts 1.0 Toasts.qml
 VisualizerPage 1.0 VisualizerPage.qml
+FocusRing 1.0 FocusRing.qml
+Fold 1.0 Fold.qml
+HousePage 1.0 HousePage.qml
+InfoButton 1.0 InfoButton.qml
+MoreText 1.0 MoreText.qml
+PlayPage 1.0 PlayPage.qml
+SetupPage 1.0 SetupPage.qml
+ShowPage 1.0 ShowPage.qml
+TabPage 1.0 TabPage.qml

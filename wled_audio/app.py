@@ -50,7 +50,7 @@ def setup(app: QApplication):
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)       # the Stage look is always dark
     f = QFont()
     f.setFamilies(style.UI_FAMILIES)
-    f.setPixelSize(14)
+    f.setPixelSize(round(14 * style.text_scale()))        # Windows' text size
     app.setFont(f)
     app.setWindowIcon(app_icon())
     QQuickStyle.setStyle("FluentWinUI3")
@@ -82,7 +82,8 @@ def load(app: QApplication, backend) -> tuple:
     return engine, window
 
 
-PAGES = ("home", "visualizer", "lights", "controller", "game", "screen", "devices", "settings")
+# every page and every tab (Play: controller, game; Setup: devices, screen, house)
+PAGES = ("home", "visualizer", "show", "controller", "game", "devices", "screen", "house", "settings")
 
 
 def selftest(app: QApplication) -> int:

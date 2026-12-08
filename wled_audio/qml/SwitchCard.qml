@@ -5,10 +5,11 @@ import QtQuick.Controls
 SettingCard {
     id: root
     property string key: ""
-    Caption { text: sw.checked ? "On" : "Off"; color: Theme.text2 }
+    Caption { text: sw.checked ? "On" : "Off"; Accessible.ignored: true }
     Switch {
         id: sw
         checked: !!S[root.key]
         onToggled: S[root.key] = checked
+        Accessible.name: root.title
     }
 }
