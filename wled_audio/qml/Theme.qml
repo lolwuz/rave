@@ -1,33 +1,36 @@
-// Colours, fonts and number formats for every page. Light / dark follows Windows; the
-// accent colour is the one from Windows' settings (Main.qml sets it from Python).
+// Colours, fonts and number formats for every page: the Stage look.
+// The window stays near-black, like a stage at night; colour comes only from the light. The
+// accent follows the song's palette (Main.qml binds it to L.accent) and glides to a new song.
 pragma Singleton
 import QtQuick
 
 QtObject {
-    property bool dark: Qt.styleHints.colorScheme !== Qt.Light
-    property color accent: "#0078d4"
+    readonly property bool dark: true
+    property color accent: "#ff4f9a"
+    Behavior on accent { ColorAnimation { duration: 700 } }
     property string iconFont: "Segoe Fluent Icons"
     readonly property string headFont: "Space Grotesk"
     readonly property string numFont: "Geist Mono"
 
-    // the accent as a button fill: lighter on a dark window, the way Windows does it
-    readonly property color accentFill: dark
-        ? Qt.hsla(accent.hslHue, accent.hslSaturation * 0.92, Math.max(accent.hslLightness, 0.66), 1) : accent
-    readonly property color onAccent: dark ? "#000000" : "#ffffff"
+    readonly property color accentFill: accent
+    readonly property color accentInk: "#0c0610"
+    function glow(a) { return Qt.rgba(accent.r, accent.g, accent.b, a) }
 
-    readonly property color bg: dark ? "#202020" : "#f3f3f3"            // window, navigation
-    readonly property color panel: dark ? "#272727" : "#f9f9f9"         // the page area
-    readonly property color panelEdge: dark ? Qt.rgba(0, 0, 0, 0.35) : Qt.rgba(0, 0, 0, 0.07)
-    readonly property color text: dark ? "#ffffff" : Qt.rgba(0, 0, 0, 0.9)
-    readonly property color text2: dark ? "#d0d0d0" : "#606060"
-    readonly property color text3: dark ? Qt.rgba(1, 1, 1, 0.47) : Qt.rgba(0, 0, 0, 0.47)
-    readonly property color line: dark ? Qt.rgba(1, 1, 1, 0.09) : Qt.rgba(0, 0, 0, 0.08)
-    readonly property color cardFill: dark ? Qt.rgba(1, 1, 1, 0.051) : Qt.rgba(1, 1, 1, 0.67)
-    readonly property color cardEdge: dark ? Qt.rgba(0, 0, 0, 0.2) : Qt.rgba(0, 0, 0, 0.075)
-    readonly property color hover: dark ? Qt.rgba(1, 1, 1, 0.06) : Qt.rgba(0, 0, 0, 0.04)
-    readonly property color pressed: dark ? Qt.rgba(1, 1, 1, 0.03) : Qt.rgba(0, 0, 0, 0.025)
+    readonly property color bg: "#08080b"                 // window, navigation
+    readonly property color panel: "#0b0b0f"              // the page area
+    readonly property color panelEdge: Qt.rgba(1, 1, 1, 0.04)
+    readonly property color text: "#f2f2f5"
+    readonly property color text2: "#a8a8b3"
+    readonly property color text3: "#8b8b96"              // labels; still 4.5:1 on a card
+    readonly property color line: Qt.rgba(1, 1, 1, 0.07)
+    readonly property color cardFill: "#111116"
+    readonly property color cardEdge: Qt.rgba(1, 1, 1, 0.06)
+    readonly property color raised: "#1a1a21"             // buttons, tiles on a card
+    readonly property color ledOff: "#1d1d24"             // an LED segment that is not lit
+    readonly property color hover: Qt.rgba(1, 1, 1, 0.05)
+    readonly property color pressed: Qt.rgba(1, 1, 1, 0.025)
 
-    function ink(a) { return dark ? Qt.rgba(1, 1, 1, a) : Qt.rgba(0, 0, 0, a) }
+    function ink(a) { return Qt.rgba(1, 1, 1, a) }
 
     // how a slider's value reads
     function fmt(kind, v) {

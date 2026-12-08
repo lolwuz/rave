@@ -12,6 +12,10 @@ ApplicationWindow {
     minimumHeight: 660
     title: "RAVE"
     color: Theme.bg
+    // the Fluent controls (switches, lists, tooltips) take the song's colour too
+    palette.accent: Theme.accent
+    palette.highlight: Theme.accent
+    palette.highlightedText: Theme.accentInk
 
     property string page: "home"
     property bool navOpen: false
@@ -33,10 +37,8 @@ ApplicationWindow {
     function confirm(title, text, action) { confirmDialog.ask(title, text, action) }
 
     onClosing: function(close) { close.accepted = backend.closing() }
-    Component.onCompleted: {
-        Theme.accent = K.accent
-        Theme.iconFont = K.iconFont
-    }
+    Component.onCompleted: Theme.iconFont = K.iconFont
+    Binding { target: Theme; property: "accent"; value: L.accent || K.accent }
 
     Connections {
         target: backend

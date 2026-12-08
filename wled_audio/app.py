@@ -47,6 +47,7 @@ def tint_title_bar(window, dark: bool, colour: QColor):
 def setup(app: QApplication):
     """What has to be set before the QML loads: fonts, the control style, the painted items."""
     load_fonts()
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)       # the Stage look is always dark
     f = QFont()
     f.setFamilies(style.UI_FAMILIES)
     f.setPixelSize(14)
@@ -77,20 +78,7 @@ def load(app: QApplication, backend) -> tuple:
     window.setIcon(app_icon())
     backend.window = window
 
-    def repaint():
-        for kind in ("strip", "spectrum", "palette", "band", "badge", "glass", "songmap", "layout", "controller"):
-            for it in items.each(kind):
-                it.update()
-
-    def restyle(*_):
-        """Windows switched between light and dark."""
-        dark = style.is_dark()
-        tint_title_bar(window, dark, QColor("#202020" if dark else "#f3f3f3"))
-        repaint()
-        QTimer.singleShot(250, repaint)        # once more when the pages have taken their new colours
-
-    restyle()
-    app.styleHints().colorSchemeChanged.connect(restyle)
+    tint_title_bar(window, True, QColor("#08080b"))
     return engine, window
 
 

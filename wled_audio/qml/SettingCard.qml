@@ -12,7 +12,7 @@ Rectangle {
 
     Layout.fillWidth: true
     implicitHeight: Math.max(content !== "" ? 70 : 50, texts.implicitHeight + 26, ctl.implicitHeight + 20)
-    radius: 6
+    radius: 10
     color: Theme.cardFill
     border.width: 1
     border.color: Theme.cardEdge

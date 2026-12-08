@@ -39,7 +39,22 @@ PageView {
             ColumnLayout {
                 spacing: 2
                 Head { text: L.h_bpm; Layout.alignment: Qt.AlignRight }
-                Caption { text: L.h_sec; Layout.alignment: Qt.AlignRight }
+                Row {                               // the beat in the bar: one lamp per beat
+                    spacing: 6
+                    Layout.alignment: Qt.AlignRight
+                    Layout.topMargin: 2
+                    Layout.bottomMargin: 2
+                    Repeater {
+                        model: 4
+                        delegate: Led {
+                            required property int index
+                            width: 8
+                            height: 8
+                            on: L.h_bar === index
+                        }
+                    }
+                }
+                Caption { text: L.h_sec; color: Theme.text2; Layout.alignment: Qt.AlignRight }
             }
         }
         Rectangle {
@@ -81,9 +96,9 @@ PageView {
     // ---- song map: the learned light show of this song
     Card {
         RowLayout {
-            Strong { text: "Song map" }
+            Eyebrow { text: "Song map" }
             Item { Layout.fillWidth: true }
-            Num { text: L.h_map }
+            Num { text: L.h_map; color: Theme.text3 }
         }
         SongMap { Layout.fillWidth: true }
     }
@@ -170,9 +185,9 @@ PageView {
         Layout.fillHeight: true
         Layout.minimumHeight: 220
         RowLayout {
-            Strong { text: "Spectrum" }
+            Eyebrow { text: "Spectrum" }
             Item { Layout.fillWidth: true }
-            Num { text: L.h_levels }
+            Num { text: L.h_levels; color: Theme.text3 }
         }
         Spectrum { Layout.fillWidth: true; Layout.fillHeight: true }
     }

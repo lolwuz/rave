@@ -1,22 +1,27 @@
-// A thin progress bar. `muted` draws it grey (runners-up), so the leading value stands out.
+// A level as a row of LED segments. `muted` lights them grey (runners-up), so the leading
+// value stands out.
 import QtQuick
 
 Item {
     id: root
     property real value: 0
     property bool muted: false
-    implicitHeight: 6
-    Rectangle { y: 2; width: parent.width; height: 2; radius: 1; color: Theme.ink(0.086) }
-    Rectangle {
-        visible: root.value > 0
-        width: Math.max(height, parent.width * Math.max(0, Math.min(1, root.value)))
-        height: parent.height
-        radius: height / 2
-        Behavior on width { NumberAnimation { duration: 120 } }
-        gradient: Gradient {
-            orientation: Gradient.Horizontal
-            GradientStop { position: 0; color: root.muted ? Theme.ink(0.3) : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.59) }
-            GradientStop { position: 1; color: root.muted ? Theme.ink(0.3) : Theme.accent }
+    property int segments: 20
+    implicitHeight: 8
+    readonly property int lit: Math.round(segments * Math.max(0, Math.min(1, value)))
+
+    Row {
+        anchors.fill: parent
+        spacing: 2
+        Repeater {
+            model: root.segments
+            delegate: Rectangle {
+                required property int index
+                width: (root.width - (root.segments - 1) * 2) / root.segments
+                height: root.height
+                radius: 2
+                color: index < root.lit ? (root.muted ? "#5c5c68" : Theme.accent) : Theme.ledOff
+            }
         }
     }
 }

@@ -26,7 +26,7 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices
 from PySide6.QtQml import QQmlPropertyMap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import __version__, items
+from . import __version__, items, style
 from .audio import AudioCapture
 from .effects import EFFECTS
 from .engine import DEFAULTS, Engine, load_settings, save_settings
@@ -136,6 +136,7 @@ class Backend(QObject):
         self.S.valueChanged.connect(self._from_qml)
         self.L = QQmlPropertyMap(self)
         self._l_cache: dict = {}
+        self._accent_lut = None              # the palette the accent was taken from
         for k, v in LIVE_DEFAULTS.items():
             self.live(k, v)
         self.K = constants()
@@ -662,6 +663,8 @@ class Backend(QObject):
                     it.set_data(f.bands, colors, f.beat, f.kick)
             if n % 6 == 0:                       # song map at ~10 Hz (only the playhead repaints)
                 self._refresh_map(f)
+            steady = not f.silent and (f.beat_lock if f.beat_lock is not None else f.beat_conf > 0.15)
+            self.live("h_bar", f.bar_beat % 4 if steady else -1)      # the lit beat dot under the BPM
         if self.vis.wants_data():                # GPU visualizer: frames come from the engine itself
             self.vis.set_style(pal.lut, self.settings.get("brightness", 1.0))
         if page == "screen" and n % 2 == 0:
@@ -743,8 +746,19 @@ class Backend(QObject):
         where = f"{fmt_time(pos)} / {fmt_time(song.end)}" if pos is not None else "finding the position…"
         self.live("h_map", f"{info} · {where}")
 
+    def _refresh_accent(self, pal):
+        """The UI's accent follows the show: the clearest colour of the current palette."""
+        lut = pal.lut
+        if self._accent_lut is not None and np.array_equal(lut, self._accent_lut):
+            return
+        self._accent_lut = lut.copy()
+        c = style.accent_from_lut(lut)
+        style.set_accent(c)
+        self.live("accent", c.name())
+
     def _refresh_text(self, f, pal):
         e = self.engine
+        self._refresh_accent(pal)
         d = e.director
         L = self.live
         self._sync_settings()
@@ -913,7 +927,7 @@ LIVE_DEFAULTS = {
     "h_music": False, "h_name": "Waiting for music…", "h_sub": "", "h_scene": "", "h_learn": "",
     "h_learn_state": "info", "h_bpm": "— BPM", "h_sec": "", "h_levels": "", "h_fx": "", "h_fx_desc": "",
     "h_pal": "", "h_theme": "", "h_intensity": 0.0, "h_foot": "", "h_scores": [], "h_mood": "", "h_tags": "",
-    "h_map": "",
+    "h_map": "", "h_bar": -1, "accent": style.STAGE_ACCENT,
     "s_status": "Off", "s_monitors": [], "s_monitor_index": 0,
     "d_devices": [], "d_device_index": 0, "d_audio": "What the lights listen to", "d_wled": "Connecting…",
     "d_strips": [], "d_finding": False, "d_pc": "Graphics card, motherboard, fans and RAM via OpenRGB",

@@ -1,46 +1,43 @@
-"""Light / dark and the accent colour, for everything that is painted in Python.
+"""The Stage look's colours, for everything that is painted in Python.
 
-The QML side has the same two values in Theme.qml; both follow Windows."""
+RAVE is always dark (a stage at night): the window is near-black and colour comes only from
+the light. The accent follows the song: the bridge sets it from the current palette, so
+buttons, sliders and the lit dots carry the colour of the show. Theme.qml has the same values."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication
+from PySide6.QtGui import QColor, QFont
 
-_accent: QColor | None = None
+STAGE_ACCENT = "#ff4f9a"            # before the first song, and for palettes without a clear colour
+_accent = QColor(STAGE_ACCENT)
 UI_FAMILIES = ["Segoe UI Variable Text", "Segoe UI"]
 
 
 def is_dark() -> bool:
-    app = QGuiApplication.instance()
-    if app is None:
-        return True
-    try:
-        return app.styleHints().colorScheme() != Qt.ColorScheme.Light
-    except Exception:
-        return True
-
-
-def system_accent() -> QColor:
-    """The Windows accent colour (Settings > Personalisation > Colours)."""
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM") as k:
-            v, _ = winreg.QueryValueEx(k, "AccentColor")       # 0xAABBGGRR
-        return QColor(v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
-    except Exception:
-        return QColor("#0078d4")
+    return True
 
 
 def accent() -> QColor:
-    global _accent
-    if _accent is None:
-        _accent = system_accent()
     return QColor(_accent)
 
 
-def refresh_accent():
+def set_accent(colour: QColor):
     global _accent
-    _accent = None
+    _accent = QColor(colour)
+
+
+def accent_from_lut(lut) -> QColor:
+    """The palette's clearest colour, brought to one brightness so text on it stays readable.
+    A palette without a clear colour (white, greys) gives the stage pink."""
+    best, score = None, 0.0
+    for c in lut[::8]:
+        q = QColor.fromRgbF(float(c[0]), float(c[1]), float(c[2]))
+        s = q.hsvSaturationF() * q.valueF()
+        if s > score:
+            best, score = q, s
+    if best is None or best.hsvSaturationF() < 0.3:
+        return QColor(STAGE_ACCENT)
+    h = max(0.0, best.hslHueF())
+    return QColor.fromHslF(h, max(0.75, best.hslSaturationF()), 0.62)
 
 
 def ui_font(px: float, bold: bool = False) -> QFont:

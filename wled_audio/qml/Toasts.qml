@@ -27,8 +27,8 @@ Column {
             readonly property var look: root.kinds[kind] || root.kinds.info
             width: root.width
             height: body.implicitHeight + 24
-            radius: 7
-            color: Theme.dark ? "#2e2e2e" : "#fbfbfb"
+            radius: 10
+            color: "#16161c"
             border.width: 1
             border.color: Theme.line
             opacity: 0

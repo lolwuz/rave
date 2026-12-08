@@ -64,7 +64,7 @@ a = Analysis(
     noarchive=False,
 )
 # Qt Quick: PyInstaller takes every QML module that PySide6 ships (3D, web engine, charts ...).
-# RAVE's pages use QtQuick, its Controls (FluentWinUI3 style) and Layouts only; the rest goes.
+# RAVE's pages use QtQuick, its Controls (FluentWinUI3 style), Layouts and Effects (the glows) only; the rest goes.
 _QML_DROP = {"Qt3D", "Qt5Compat", "QtCharts", "QtDataVisualization", "QtGraphs", "QtLocation", "QtMultimedia",
              "QtPositioning", "QtQuick3D", "QtRemoteObjects", "QtScxml", "QtSensors", "QtTest", "QtTextToSpeech",
              "QtWebChannel", "QtWebEngine", "QtWebSockets", "QtWebView"}

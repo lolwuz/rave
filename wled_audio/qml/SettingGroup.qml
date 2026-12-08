@@ -11,6 +11,7 @@ ColumnLayout {
     Text {
         text: root.title
         color: Theme.text
+        font.family: Theme.headFont
         font.pixelSize: 20
         font.weight: Font.DemiBold
     }

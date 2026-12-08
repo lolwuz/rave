@@ -7,11 +7,13 @@ Card 1.0 Card.qml
 ConfirmDialog 1.0 ConfirmDialog.qml
 ControllerPage 1.0 ControllerPage.qml
 DevicesPage 1.0 DevicesPage.qml
+Eyebrow 1.0 Eyebrow.qml
 GamePage 1.0 GamePage.qml
 Glyph 1.0 Glyph.qml
 Head 1.0 Head.qml
 HomePage 1.0 HomePage.qml
 KeyCombo 1.0 KeyCombo.qml
+Led 1.0 Led.qml
 LightsDialog 1.0 LightsDialog.qml
 LightsPage 1.0 LightsPage.qml
 MiniBar 1.0 MiniBar.qml

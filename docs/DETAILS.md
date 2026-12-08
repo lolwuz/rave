@@ -73,4 +73,4 @@ The AI model (`models/ast_audioset_q8.onnx`, 87 MB) comes from Hugging Face (`Xe
 - `wled_audio/output.py`: WLED UDP
 - `wled_audio/nowplaying.py`: Windows media session (song title, song changes)
 - `wled_audio/engine.py`: main loop
-- `wled_audio/app.py`, `bridge.py` and `qml/`: the Windows 11 style UI. The pages are Qt Quick (QML, drawn on the GPU, with Qt's own FluentWinUI3 controls: accent colour, light/dark); `bridge.py` hands them the settings and the live values; `vis_controller.py` runs the visualizer window that the Visualizer page embeds
+- `wled_audio/app.py`, `bridge.py` and `qml/`: the UI in the Stage look (always dark; the accent follows the song's palette, `style.accent_from_lut`). The pages are Qt Quick (QML, drawn on the GPU, with Qt's own FluentWinUI3 controls in the dark scheme and the live accent); `bridge.py` hands them the settings and the live values; `vis_controller.py` runs the visualizer window that the Visualizer page embeds

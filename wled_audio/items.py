@@ -5,11 +5,10 @@ Each one is a QQuickPaintedItem that QML places and sizes (`import Rave`); the b
 timer. Everything else on the pages is plain QML.
 
   LedStrip      the strip as glowing LEDs in a frosted channel
-  Spectrum      frequency bands as glass bars, with beat / kick lamps
+  Spectrum      frequency bands as an LED dot matrix, with beat / kick lamps
   PaletteBar    the current palette as a thin gradient
   BandPreview   what the screen capture sees, and the LED colours it gives
   Badge         the header tile: palette gradient with a genre icon
-  Glass         the frosted glass panel behind a card
   SongMap       the learned light show of the song as a timeline
   StripLayout   where the strips hang around the screen (drag them)
   ControllerView  the picture of the MIDI controller
@@ -197,10 +196,14 @@ class LedStrip(Painted):
 
 # =============================================================================== spectrum
 class Spectrum(Painted):
-    """Frequency bands as glass bars: full colour at the top fading towards the base, a
-    slowly falling peak cap per band, and two soft beat / kick lamps."""
+    """Frequency bands as an LED dot matrix: each band lights a column of dots from the bottom
+    up in its palette colour, the top dot glows, a dim dot marks the slowly falling peak, and
+    two lamps on the right flash on the beat and the kick. The unlit grid is drawn once per size."""
     KIND = "spectrum"
     RIGHT = 54
+    CELL, GAP = 9.0, 3.0            # target dot height and the space between dots (px)
+    OFF = QColor("#17171d")
+    CARD = QColor("#111116")        # Theme.cardFill: the spectrum sits on a card
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -208,9 +211,10 @@ class Spectrum(Painted):
         self.peaks = np.zeros(24)
         self.colors = [accent()] * 24
         self.beat = self.kick = 0.0
-        self._bg = None
+        self._bg = self._mask = None
+        self._halos: dict = {}
         self._bg_key = None
-        self._font = ui_font(11)
+        self._font = num_font(7.5)
         self.setImplicitHeight(150)
 
     def set_data(self, bands, colors, beat: bool, kick: bool):
@@ -224,65 +228,121 @@ class Spectrum(Painted):
         self.kick = 1.0 if kick else self.kick * 0.82
         self.update()
 
+    def _grid(self, w: float, h: float, nb: int):
+        """Columns per band, rows, dot size and the dot rectangles' origin."""
+        gap = self.GAP
+        area = w - self.RIGHT
+        bw = area / max(1, nb)
+        sub = max(1, int(bw // 18))                        # two dot columns per band on a normal window
+        cols = nb * sub
+        dw = (area - (cols - 1) * gap - 6) / cols
+        rows = max(5, int((h + gap) // (self.CELL + gap)))
+        dh = (h - (rows - 1) * gap) / rows
+        return sub, rows, dw, dh
+
+    def _halo(self, c: QColor, col_w: float, dpr: float) -> QPixmap:
+        """A soft glow in a colour, drawn once per colour and size (a gradient per frame is slow)."""
+        key = (c.rgb() & 0xF8F8F8, round(col_w, 1), dpr)
+        pm = self._halos.get(key)
+        if pm is None:
+            if len(self._halos) > 400:
+                self._halos.clear()
+            rw, rh = col_w * 0.6, col_w * 0.42
+            pm = self._pixmap(2 * rw, 2 * rh, dpr)
+            q = QPainter(pm)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing)
+            q.setPen(Qt.PenStyle.NoPen)
+            g = QRadialGradient(QPointF(rw, rh), rw)
+            hc = QColor(c)
+            hc.setAlpha(80)
+            g.setColorAt(0, hc)
+            hc.setAlpha(0)
+            g.setColorAt(1, hc)
+            q.setBrush(g)
+            q.drawEllipse(QPointF(rw, rh), rw, rh)
+            q.end()
+            self._halos[key] = pm
+        return pm
+
+    def _pixmap(self, w, h, dpr) -> QPixmap:
+        pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        return pm
+
     def paint(self, p: QPainter):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
         w, h = self.width(), self.height()
-        dark = is_dark()
         nb = len(self.bands)
-        right = self.RIGHT
-        bw = (w - right) / max(1, nb)
-        gap = max(3.0, bw * 0.3)
-        top, base = 6.0, h - 6.0
-        span = base - top
+        sub, rows, dw, dh = self._grid(w, h, nb)
+        gap = self.GAP
+        rad = min(3.0, dh / 2.5)
         dpr = self.dpr()
-        key = (w, h, nb, dark, dpr)
-        if self._bg_key != key:          # static background (guides + labels) drawn once per size
-            self._bg = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
-            self._bg.setDevicePixelRatio(dpr)
-            self._bg.fill(Qt.GlobalColor.transparent)
-            bp = QPainter(self._bg)
-            bp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            bp.setPen(Qt.PenStyle.NoPen)
-            for k in (0.25, 0.5, 0.75):                     # faint level guides
-                bp.setBrush(_ink(9))
-                bp.drawRect(QRectF(0, base - span * k, w - right - gap / 2, 1))
-            bp.setBrush(_ink(26))                           # baseline
-            bp.drawRoundedRect(QRectF(0, base, w - right - gap / 2, 1.5), 0.75, 0.75)
+        key = (w, h, nb, dpr)
+        if self._bg_key != key:
+            # two layers, once per size: the unlit dots (under the light) and a mask in the card's
+            # colour with a hole per dot (over it), which cuts each lit column into dots
+            self._bg = self._pixmap(w, h, dpr)
+            self._mask = self._pixmap(w, h, dpr)
+            bp, mp = QPainter(self._bg), QPainter(self._mask)
+            for q in (bp, mp):
+                q.setRenderHint(QPainter.RenderHint.Antialiasing)
+                q.setPen(Qt.PenStyle.NoPen)
+            mp.fillRect(QRectF(0, 0, nb * sub * (dw + gap), h), self.CARD)
+            mp.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            bp.setBrush(self.OFF)
+            mp.setBrush(Qt.GlobalColor.black)
+            for c in range(nb * sub):
+                for r in range(rows):
+                    cell = QRectF(c * (dw + gap), r * (dh + gap), dw, dh)
+                    bp.drawRoundedRect(cell, rad, rad)
+                    mp.drawRoundedRect(cell, rad, rad)
+            mp.end()
             bp.setFont(self._font)
-            bp.setPen(_ink(120))
-            for k, text in enumerate(("beat", "kick")):
-                bp.drawText(QRectF(w - right / 2 - 22, 28 + k * 46, 44, 14), Qt.AlignmentFlag.AlignCenter, text)
+            bp.setPen(QColor(139, 139, 150))
+            for k, text in enumerate(("BEAT", "KICK")):
+                bp.drawText(QRectF(w - self.RIGHT / 2 - 24, 28 + k * 46, 48, 14), Qt.AlignmentFlag.AlignCenter, text)
             bp.end()
             self._bg_key = key
         p.drawPixmap(0, 0, self._bg)
-        rad = min(4.0, (bw - gap) / 2)
+
+        def y_of(r):                     # r counts from the bottom
+            return h - (r + 1) * dh - r * gap
+
+        col_w = sub * (dw + gap)
+        tops = []
         for i, v in enumerate(self.bands):
-            v = float(v)
-            x = i * bw + gap / 2
-            bh = max(2.0, v * span)
+            lit = int(round(min(1.0, max(0.0, float(v))) * rows))
+            pk = int(round(min(1.0, float(self.peaks[i])) * rows)) - 1
             c = QColor(self.colors[i])
-            g = QLinearGradient(0, base - bh, 0, base)
-            c.setAlpha(int(120 + 120 * min(1.0, v)))
-            g.setColorAt(0, c)
-            c2 = QColor(c)
-            c2.setAlpha(12 if dark else 26)
-            g.setColorAt(1, c2)
-            p.setBrush(g)
-            p.drawRoundedRect(QRectF(x, base - bh, bw - gap, bh), rad, rad)
-            pk = float(self.peaks[i])
-            if pk > 0.03:                                    # falling peak cap
-                cap = QColor(self.colors[i]).lighter(125)
-                cap.setAlpha(210)
-                p.setBrush(cap)
-                p.drawRoundedRect(QRectF(x, base - pk * span - 4, bw - gap, 2), 1, 1)
-        # beat / kick lamps: soft glowing orbs
+            x = i * col_w
+            if lit > 0:                  # the lit dots: one block, brighter towards the top
+                y0 = y_of(lit - 1)
+                g = QLinearGradient(0, y0, 0, h)
+                g.setColorAt(0, c)
+                c2 = QColor(c)
+                c2.setAlpha(150)
+                g.setColorAt(1, c2)
+                p.setBrush(g)
+                p.drawRect(QRectF(x, y0, col_w - gap, h - y0))
+                tops.append((x + (col_w - gap) / 2, y0 + dh / 2, c))
+            if pk >= lit and pk > 0:     # the falling peak: a dim row
+                c3 = QColor(c)
+                c3.setAlpha(110)
+                p.setBrush(c3)
+                p.drawRect(QRectF(x, y_of(pk), col_w - gap, dh))
+        p.drawPixmap(0, 0, self._mask)
+        for cx, cy, c in tops:           # the top row glows past the grid
+            halo = self._halo(c, col_w, dpr)
+            p.drawPixmap(QPointF(cx - col_w * 0.6, cy - col_w * 0.42), halo)
+        # beat / kick lamps
         for k, (val, base_c) in enumerate(((self.beat, accent()), (self.kick, QColor("#ff8a3d")))):
-            cx, cy = w - right / 2, 16 + k * 46
+            cx, cy = w - self.RIGHT / 2, 16 + k * 46
             if val > 0.05:
                 halo = QRadialGradient(QPointF(cx, cy), 16)
                 hc = QColor(base_c)
-                hc.setAlpha(int(110 * val))
+                hc.setAlpha(int(120 * val))
                 halo.setColorAt(0, hc)
                 hc.setAlpha(0)
                 halo.setColorAt(1, hc)
@@ -290,7 +350,7 @@ class Spectrum(Painted):
                 p.drawEllipse(QPointF(cx, cy), 16, 16)
             c = QColor(base_c)
             c.setAlpha(int(60 + 195 * val))
-            p.setBrush(c if val > 0.05 else (QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 22)))
+            p.setBrush(c if val > 0.05 else self.OFF)
             p.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
 
 
@@ -411,7 +471,7 @@ class Badge(Painted):
         S = self.S
         r = QRectF(0.5, 0.5, S - 1, S - 1)
         path = QPainterPath()
-        path.addRoundedRect(r, 15, 15)
+        path.addRoundedRect(r, 12, 12)
         if self.lut is not None:
             g = QLinearGradient(0, 0, S, S)
             n = len(self.lut)
@@ -433,31 +493,6 @@ class Badge(Painted):
         p.drawPath(path)
         sz = 26
         p.drawPixmap(int((S - sz) / 2), int((S - sz) / 2), icon_pixmap(self.icon, sz, ink, self.dpr()))
-
-
-class Glass(Painted):
-    """Frosted glass panel: a translucent fill and a hairline edge that is brighter at the
-    top, like light catching the rim of a glass pane. Painted once per size."""
-    KIND = "glass"
-    RADIUS = 14
-
-    def paint(self, p: QPainter):
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        dark = is_dark()
-        w, h = self.width(), self.height()
-        r = QRectF(0.5, 0.5, w - 1, h - 1)
-        path = QPainterPath()
-        path.addRoundedRect(r, self.RADIUS, self.RADIUS)
-        fill = QLinearGradient(0, 0, 0, h)
-        fill.setColorAt(0, QColor(255, 255, 255, 8) if dark else QColor(255, 255, 255, 190))
-        fill.setColorAt(1, QColor(255, 255, 255, 4) if dark else QColor(255, 255, 255, 150))
-        p.fillPath(path, fill)
-        edge = QLinearGradient(0, 0, 0, min(h, 160))
-        edge.setColorAt(0, QColor(255, 255, 255, 38) if dark else QColor(255, 255, 255, 255))
-        edge.setColorAt(1, QColor(255, 255, 255, 10) if dark else QColor(0, 0, 0, 14))
-        p.setPen(QPen(edge, 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
 
 
 # =============================================================================== song map
@@ -1260,5 +1295,5 @@ class ControllerView(Painted):
 
 def register():
     """Make the items known to QML as `import Rave`."""
-    for cls in (LedStrip, Spectrum, PaletteBar, BandPreview, Badge, Glass, SongMap, StripLayout, ControllerView):
+    for cls in (LedStrip, Spectrum, PaletteBar, BandPreview, Badge, SongMap, StripLayout, ControllerView):
         qmlRegisterType(cls, "Rave", 1, 0, cls.__name__)

@@ -42,12 +42,12 @@
 
 ## Look and feel
 
-A Windows 11 app that stays out of the way of the light it makes.
+A dark app that stays out of the way of the light it makes: the Stage look.
 
-- **Follows Windows.** Light or dark mode, your accent colour and the Mica window background, like the Settings app.
-- **Glass, not glare.** Frosted cards with a fine light edge. The background stays dark (kind to OLED screens).
-- **The strip as it really looks.** LEDs sit in a frosted diffuser channel, with light spilling along it. The song map and spectrum use the same glassy style.
-- **Calm, clear status.** Single-colour line icons instead of emoji, and small status pills (green: in sync, accent: learning, amber: finding the position).
+- **Colour only where there is light.** The window stays near-black, like a stage at night. Colour appears only where something is lit: the LED strip, the spectrum, a lamp on the current page and the chosen option, the beat.
+- **The colour follows the song.** Buttons, sliders and lamps take the clearest colour of the song's palette and glide to the next song's colour. Before the first song, and for palettes without a clear colour, it is stage pink.
+- **LEDs everywhere.** The spectrum is an LED dot matrix with a glowing top row, levels are rows of LED segments, and four lamps under the BPM show the beat in the bar. The strip's LEDs sit in a diffuser channel, with light spilling along it.
+- **Calm, clear status.** Single-colour line icons instead of emoji, and small status pills with a lit dot (accent: in sync or learning, amber: finding the position).
 - **Type.** Segoe UI Variable for text, **Space Grotesk** for headings and BPM, **Geist Mono** for live numbers so they don't jitter. Both fonts ship with the app.
 - **Icon.** The R of RAVE as one glowing LED strip, drawn for every size from the tray (16 px) up.
 

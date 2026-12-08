@@ -1,4 +1,4 @@
-// A row of choices; one is current (a brighter tile with an accent line under its text).
+// A row of choices; one is current (a raised tile with a lit lamp before its text).
 // options: [{key, text}]; `picked(key)` when one is clicked.
 import QtQuick
 import QtQuick.Controls
@@ -26,8 +26,8 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        radius: 6
-        color: Theme.dark ? Qt.rgba(1, 1, 1, 0.035) : Qt.rgba(1, 1, 1, 0.6)
+        radius: 10
+        color: "#121217"
         border.width: 1
         border.color: Theme.line
     }
@@ -44,28 +44,29 @@ Item {
                 id: cell
                 required property var modelData
                 readonly property bool sel: modelData.key === root.current
-                width: label.implicitWidth + 28
+                width: label.implicitWidth + 30 + (sel ? 14 : 0)
                 height: 30
-                radius: 5
-                color: sel ? (Theme.dark ? Qt.rgba(1, 1, 1, 0.085) : "#ffffff") : (hover.hovered ? Theme.hover : "transparent")
+                radius: 7
+                color: sel ? "#1d1d25" : (hover.hovered ? Theme.hover : "transparent")
                 Behavior on color { ColorAnimation { duration: 120 } }
+                Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                Led {
+                    x: 15
+                    width: 6
+                    height: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: opacity > 0
+                    opacity: cell.sel ? 1 : 0
+                    Behavior on opacity { NumberAnimation { duration: 120 } }
+                }
                 Text {
                     id: label
-                    anchors.centerIn: parent
-                    text: cell.modelData.text
-                    color: Theme.text
-                    font.pixelSize: 14
-                }
-                Rectangle {
-                    width: cell.sel ? 16 : 0
-                    height: 3
-                    radius: 1.5
-                    color: Theme.accentFill
-                    opacity: cell.sel ? 1 : 0
+                    anchors.verticalCenter: parent.verticalCenter
                     anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.bottom: parent.bottom
-                    Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                    Behavior on opacity { NumberAnimation { duration: 120 } }
+                    anchors.horizontalCenterOffset: cell.sel ? 7 : 0
+                    text: cell.modelData.text
+                    color: cell.sel ? Theme.text : Theme.text2
+                    font.pixelSize: 14
                 }
                 HoverHandler { id: hover }
                 TapHandler { onTapped: root.picked(cell.modelData.key) }

@@ -1,4 +1,4 @@
-// A slider in the Windows 11 look: a thin rail, the accent up to the handle, a round handle.
+// A slider: a dark rail, the accent lit up to the handle, a dark handle with a glowing core.
 import QtQuick
 import QtQuick.Templates as T
 
@@ -15,7 +15,7 @@ T.Slider {
             height: 4
             radius: 2
             anchors.verticalCenter: parent.verticalCenter
-            color: Theme.ink(Theme.dark ? 0.55 : 0.45)
+            color: Theme.ledOff
             opacity: control.enabled ? 1 : 0.4
             Rectangle {
                 width: control.visualPosition * parent.width
@@ -31,17 +31,15 @@ T.Slider {
         width: 20
         height: 20
         radius: 10
-        color: Theme.dark ? "#454545" : "#ffffff"
+        color: "#26262f"
         border.width: 1
-        border.color: Theme.ink(0.14)
+        border.color: Qt.rgba(1, 1, 1, 0.12)
         opacity: control.enabled ? 1 : 0.5
-        Rectangle {
+        Led {
             anchors.centerIn: parent
-            property real d: control.pressed ? 9 : (control.hovered ? 13 : 11)
+            property real d: control.pressed ? 8 : (control.hovered ? 11 : 9)
             width: d
             height: d
-            radius: d / 2
-            color: Theme.accentFill
             Behavior on d { NumberAnimation { duration: 110 } }
         }
     }
