@@ -1,4 +1,4 @@
-"""Monochrome line icons and small status widgets.
+"""Monochrome line icons and the app icon.
 
 The app is Windows 11 Fluent: single-colour icons, Segoe UI, the accent colour.
 Fluent's own icon set has no genre pictograms, so the few the header needs are
@@ -10,12 +10,9 @@ glyph and clash with the rest of the interface.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen,
-                           QPixmap)
+from PySide6.QtCore import QByteArray, QRectF, Qt
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QSizePolicy, QWidget
-from qfluentwidgets import isDarkTheme, themeColor
 
 # inner SVG markup per icon (viewBox 0 0 24 24, stroked with the tint colour)
 _ICONS = {
@@ -77,70 +74,6 @@ def icon_pixmap(name: str, size: int, color: QColor, dpr: float = 1.0) -> QPixma
         pm.setDevicePixelRatio(dpr)
         _cache[key] = pm
     return pm
-
-
-# =============================================================================== status pill
-# state -> dot colour (None = accent colour, "" = no dot)
-STATE_COLORS = {"sync": "#3fb950", "learning": None, "analysing": None, "seeking": "#e3a33b",
-                "preview": "#58a6ff", "info": "", "idle": "#8b8b8b"}
-
-
-class StatusPill(QWidget):
-    """A small rounded pill: optional coloured state dot plus a short text.
-    Hidden while its text is empty."""
-
-    H = 22
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.text, self.state = "", "info"
-        self._font = QFont("Segoe UI Variable Small", 9)
-        self.setFixedHeight(self.H)
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.hide()
-
-    def set_status(self, text: str, state: str = "info"):
-        if (text, state) == (self.text, self.state):
-            return
-        self.text, self.state = text, state
-        self.setVisible(bool(text))
-        self.setToolTip(text)
-        self.updateGeometry()
-        self.update()
-
-    def _dot(self) -> QColor | None:
-        c = STATE_COLORS.get(self.state, "")
-        if c == "":
-            return None
-        return QColor(themeColor()) if c is None else QColor(c)
-
-    def sizeHint(self):
-        w = QFontMetricsF(self._font).horizontalAdvance(self.text) + 20 + (12 if self._dot() else 0)
-        return QSize(int(min(w, 420)), self.H)
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        dark = isDarkTheme()
-        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
-        p.setPen(QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 16))
-        p.setBrush(QColor(255, 255, 255, 14) if dark else QColor(255, 255, 255, 150))
-        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        x = 10.0
-        dot = self._dot()
-        if dot is not None:
-            halo = QColor(dot)
-            halo.setAlpha(60)
-            p.setPen(Qt.NoPen)
-            p.setBrush(halo)
-            p.drawEllipse(QRectF(x - 2, self.H / 2 - 5, 10, 10))
-            p.setBrush(dot)
-            p.drawEllipse(QRectF(x, self.H / 2 - 3, 6, 6))
-            x += 12
-        p.setFont(self._font)
-        p.setPen(QColor(255, 255, 255, 205) if dark else QColor(0, 0, 0, 190))
-        txt = QFontMetricsF(self._font).elidedText(self.text, Qt.ElideRight, self.width() - x - 9)
-        p.drawText(QRectF(x, 0, self.width() - x - 8, self.H), Qt.AlignVCenter | Qt.AlignLeft, txt)
 
 
 # =============================================================================== app icon

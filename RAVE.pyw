@@ -13,5 +13,5 @@ if __name__ == "__main__":
         from wled_audio.surge import _child
         _child()
     else:
-        from wled_audio.ui import main
+        from wled_audio.app import main
         main()

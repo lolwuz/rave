@@ -34,27 +34,6 @@ def load_fonts():
         pass
 
 
-def _restyle(widget, family: str, weight=None, spacing: float = 100.0):
-    load_fonts()
-    f = QFont(widget.font())
-    f.setFamilies([family] + _FALLBACK)
-    if weight is not None:
-        f.setWeight(weight)
-    f.setLetterSpacing(QFont.PercentageSpacing, spacing)
-    widget.setFont(f)
-    return widget
-
-
-def heading(widget, weight=QFont.Medium):
-    """Space Grotesk at the widget's current size (slightly tightened)."""
-    return _restyle(widget, HEAD, weight, 99.0)
-
-
-def numbers(widget):
-    """Geist Mono at the widget's current size."""
-    return _restyle(widget, NUM)
-
-
 def num_font(point_size: float) -> QFont:
     """A Geist Mono QFont for painted numbers (axes, readouts)."""
     load_fonts()
