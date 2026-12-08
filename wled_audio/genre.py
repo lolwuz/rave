@@ -319,11 +319,34 @@ SPOKEN = ("Audiobook", "Comedy", "Dialogue", "Interview", "Monolog", "Poetry", "
           "Political", "Promotional")
 
 
+def style_scores(labels: list, pm: np.ndarray, order) -> dict:
+    """Detailed Discogs styles ("Rock---Post-Punk", share) -> shares of RAVE's lighting styles."""
+    from .online import style_weights
+    acc = {}
+    for i in order:
+        w = float(pm[i])
+        parent, style = labels[i].split("---", 1)
+        sw = style_weights(style)
+        pw = PARENT_MAP.get(parent, {})
+        mix = {}
+        if sw:
+            for g, v in sw.items():
+                mix[g] = mix.get(g, 0.0) + 0.65 * v
+            for g, v in pw.items():
+                mix[g] = mix.get(g, 0.0) + 0.35 * v
+        else:
+            mix = dict(pw)
+        for g, v in mix.items():
+            acc[g] = acc.get(g, 0.0) + w * v
+    tot = sum(acc.values())
+    return {g: acc.get(g, 0.0) / tot if tot > 0 else 0.0 for g in GENRES}
+
+
 class GenreClassifier:
     """Chooses and runs the genre model: Discogs-EffNet (default), MAEST (optional,
-    GPU) or the legacy AudioSet model; falls back automatically."""
+    GPU), CLAP (optional, free licence) or the legacy AudioSet model; falls back automatically."""
 
-    BACKENDS = ("effnet", "maest", "ast")
+    BACKENDS = ("effnet", "maest", "clap", "ast")
 
     def __init__(self, backend: str = "effnet"):
         self.backend = backend
@@ -343,16 +366,29 @@ class GenreClassifier:
         if self.kind in ("effnet", "maest"):
             from .discogs import SPECS
             return SPECS[self.kind]["seconds"]
+        if self.kind == "clap":
+            return self.impl.seconds
         return 10.24
 
     @property
+    def sample_rate(self) -> int:
+        """The rate predict() wants its audio in."""
+        return getattr(self.impl, "sample_rate", 16000)
+
+    @property
     def name(self) -> str:
+        if self.kind == "clap":
+            from .clap import NAME
+            return NAME
         from .discogs import SPECS
         return SPECS[self.kind]["name"] if self.kind in SPECS else ("AudioSet AST" if self.kind == "ast" else "none")
 
     def present(self, kind: str) -> bool:
         if kind == "ast":
             return os.path.exists(MODEL_FILE) and os.path.exists(LABEL_FILE)
+        if kind == "clap":
+            from .clap import ClapModel
+            return ClapModel().present()
         from .discogs import DiscogsModel
         return DiscogsModel(kind).present()
 
@@ -372,6 +408,10 @@ class GenreClassifier:
                     m = ASTModel()
                     if not m.load():
                         continue
+                elif kind == "clap":
+                    from .clap import ClapModel
+                    m = ClapModel()
+                    m.load()
                 else:
                     from .discogs import DiscogsModel
                     m = DiscogsModel(kind)
@@ -401,6 +441,9 @@ class GenreClassifier:
                     urllib.request.urlretrieve(MODEL_URL, MODEL_FILE + ".part",
                                                lambda b, bs, t: setattr(self, "download_progress", min(1.0, b * bs / t)) if t > 0 else None)
                     os.replace(MODEL_FILE + ".part", MODEL_FILE)
+                elif kind == "clap":
+                    from .clap import ClapModel
+                    ClapModel().download(lambda f: setattr(self, "download_progress", f))
                 else:
                     from .discogs import DiscogsModel
                     DiscogsModel(kind).download(lambda f: setattr(self, "download_progress", f))
@@ -416,16 +459,16 @@ class GenreClassifier:
         threading.Thread(target=run, daemon=True).start()
 
     # ---- inference
-    def predict(self, wav16k: np.ndarray) -> np.ndarray:
-        return self.impl.predict(wav16k)
+    def predict(self, wav: np.ndarray) -> np.ndarray:
+        """wav: mono audio at self.sample_rate."""
+        return self.impl.predict(wav)
 
     def interpret(self, p: np.ndarray) -> GenreResult:
-        if self.kind == "ast":
+        if self.kind in ("ast", "clap"):
             return self.impl.interpret(p)
         return self._interpret_discogs(p)
 
     def _interpret_discogs(self, p: np.ndarray) -> GenreResult:
-        from .online import style_weights
         from .discogs import MOOD_KEYS
         labels = self.impl.labels
         moods = {}
@@ -438,24 +481,7 @@ class GenreClassifier:
         music_p = float(max(0.0, 1.0 - 1.5 * p[nonmusic].sum()))
         pm = np.where(nonmusic, 0.0, p)
         order = np.argsort(-pm)[:12]
-        acc = {}
-        for i in order:
-            w = float(pm[i])
-            parent, style = labels[i].split("---", 1)
-            sw = style_weights(style)
-            pw = PARENT_MAP.get(parent, {})
-            mix = {}
-            if sw:
-                for g, v in sw.items():
-                    mix[g] = mix.get(g, 0.0) + 0.65 * v
-                for g, v in pw.items():
-                    mix[g] = mix.get(g, 0.0) + 0.35 * v
-            else:
-                mix = dict(pw)
-            for g, v in mix.items():
-                acc[g] = acc.get(g, 0.0) + w * v
-        tot = sum(acc.values())
-        scores = {g: acc.get(g, 0.0) / tot if tot > 0 else 0.0 for g in GENRES}
+        scores = style_scores(labels, pm, order)
         energy = sum(scores[g] * STYLE_ENERGY[g] for g in GENRES)
         valence = sum(scores[g] * STYLE_VALENCE[g] for g in GENRES)
         if moods:
@@ -660,9 +686,12 @@ class GenreWorker(threading.Thread):
         if len(x) < rate * 2 or float(np.sqrt(np.mean(x ** 2))) < 1e-4:
             return
         if self.use_ai and self.classifier.available:
-            from scipy.signal import resample_poly
-            g = math.gcd(16000, rate)
-            wav = resample_poly(x, 16000 // g, rate // g).astype(np.float32)
+            sr = self.classifier.sample_rate
+            wav = x
+            if rate != sr:
+                from scipy.signal import resample_poly
+                g = math.gcd(sr, rate)
+                wav = resample_poly(x, sr // g, rate // g).astype(np.float32)
             t0 = time.perf_counter()
             p = self.classifier.predict(wav)
             self.last_ms = (time.perf_counter() - t0) * 1000

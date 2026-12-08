@@ -106,10 +106,13 @@ def analyse_preview(audio48: np.ndarray, info: dict, classifier=None) -> dict:
     res["raw"] = (rec.ldb[:rec.n].astype(np.float32), rec.bdb[:rec.n].astype(np.float32))
     genre = None
     if classifier is not None and classifier.available:
-        from scipy.signal import resample_poly
-        wav16 = resample_poly(audio48, 1, 3).astype(np.float32)
         try:
-            genre = classifier.interpret(classifier.predict(wav16[-int(16000 * classifier.window_seconds):]))
+            sr = getattr(classifier, "sample_rate", 16000)           # what the model wants: 16 kHz, CLAP 48 kHz
+            wav = audio48
+            if sr != 48000:
+                from scipy.signal import resample_poly
+                wav = resample_poly(audio48, sr, 48000).astype(np.float32)
+            genre = classifier.interpret(classifier.predict(wav[-int(sr * classifier.window_seconds):]))
         except Exception:
             genre = None
     return dict(song=PreviewSong(res, info), genre=genre, bpm=res["meta"]["bpm"])

@@ -59,7 +59,7 @@ DEFAULTS = dict(
     silence="handback",           # handback | idle | off
     sync_ms=0,                    # light timing offset: + later, - earlier (0 = automatic only)
     learn_songs=True,             # learn each song on first play, predict it on the next
-    genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | ast (legacy)
+    genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | clap (free licence) | ast (legacy)
     online_genres=True,
     midi=True,                    # a MIDI controller (pads, knobs, keys) plays along with the show
     game_diff="normal",           # pad game: easy / normal / hard

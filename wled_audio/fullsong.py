@@ -383,13 +383,16 @@ def _genre_checks(audio48: np.ndarray, classifier) -> list:
     """AI style checks spread over the whole song (what the live learner collects while listening)."""
     if classifier is None or not getattr(classifier, "available", False):
         return []
-    from scipy.signal import resample_poly
-    wav16 = resample_poly(audio48, 1, 3).astype(np.float32)
-    win = int(16000 * classifier.window_seconds)
+    sr = getattr(classifier, "sample_rate", 16000)                   # what the model wants: 16 kHz, CLAP 48 kHz
+    wav = audio48
+    if sr != 48000:
+        from scipy.signal import resample_poly
+        wav = resample_poly(audio48, sr, 48000).astype(np.float32)
+    win = int(sr * classifier.window_seconds)
     out = []
-    for a in range(int(16000 * 10), max(len(wav16) - win, 1), int(16000 * 25)):
+    for a in range(sr * 10, max(len(wav) - win, 1), sr * 25):
         try:
-            r = classifier.interpret(classifier.predict(wav16[a:a + win]))
+            r = classifier.interpret(classifier.predict(wav[a:a + win]))
             out.append((dict(r.scores), r.music_p, r.speech_p, r.energy, r.valence))
         except Exception:
             break

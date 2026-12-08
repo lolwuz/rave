@@ -43,7 +43,7 @@ DOT_OFF = '<span style="color:#f85149">&#9679;</span>&nbsp; '
 DOT_WAIT = '<span style="color:#8b8b8b">&#9679;</span>&nbsp; '
 POS_KEYS = ["bottom", "top", "mirror", "left", "right", "behind"]
 EDGE_KEYS = ["", "bottom", "top", "left", "right"]
-MODEL_KEYS = ["effnet", "maest", "ast"]
+MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 # settings the pages use that have no entry in the engine's defaults
 EXTRA_DEFAULTS = {"vis_look": "stage", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
                   "vis_display": ""}
@@ -84,6 +84,7 @@ def constants() -> dict:
         "paces": _opts((("smooth", "Smooth · Zigbee, Hue, Z-Wave"), ("fast", "Fast · Wi-Fi bulbs"))),
         "models": _opts((("effnet", "Discogs-EffNet  (default, 400 styles)"),
                          ("maest", "MAEST  (most accurate, 30 s, 348 MB)"),
+                         ("clap", "CLAP music  (free licence, 268 MB)"),
                          ("ast", "AudioSet AST  (old general model)"))),
         "looks": _opts(LOOKS),
         "walls": [{"key": "auto", "text": "Wall: the show"}] + _opts((k, f"Wall: {n.lower()}") for k, n in WALLS),
@@ -886,9 +887,12 @@ class Backend(QObject):
                 size = SPECS[want]["size_mb"] if want in SPECS else MODEL_SIZE_MB
                 L("st_dl_text", f"Download ({size} MB)")
                 L("st_dl_enabled", True)
-            L("st_dl_show", missing)
+            no_url = want == "clap"                      # CLAP has no download address yet
+            L("st_dl_show", missing and not no_url)
             ms = f"  ·  {e.genre.last_ms:.0f} ms per check" if (c.available and e.genre.last_ms) else ""
             note = "  ·  selected model not downloaded yet" if missing else ""
+            if missing and no_url:
+                note = "  ·  CLAP files are missing: make them with tools/export_clap.py"
             L("st_model", (c.status if c.available else c.status + ". Using tempo/timbre heuristics") + ms + note)
         ns = len(d.store)
         L("st_themes", f"{ns} song{'s' if ns != 1 else ''} with {'their' if ns != 1 else 'its'} own light show")
