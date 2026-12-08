@@ -23,6 +23,13 @@ for pkg in ("qfluentwidgets", "yt_dlp", "soundfile", "pyaudiowpatch", "openrgb",
     datas += d
     binaries += b
     hiddenimports += h
+try:                                   # optional: Surge XT plays the pad game's notes (surge.py)
+    d, b, h = collect_all("pedalboard")
+    datas += d
+    binaries += b
+    hiddenimports += h
+except Exception:
+    pass
 # onnxruntime: only the runtime and its DLLs (DirectML included), not its optional
 # PyTorch / transformers tooling, which would drag in gigabytes
 binaries += collect_dynamic_libs("onnxruntime")

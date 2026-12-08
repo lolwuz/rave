@@ -28,7 +28,9 @@ layout(std140, binding = 0) uniform U {
     vec4 peaks[6]; // the spectrum bands' peaks: they jump up with the band and sink slowly
     vec4 wallfx;  // light wall hand-over: the pattern that is leaving, how far the hand-over is (0..1, 1 = done), its kind, how intense this turn is 0..1
     vec4 wallfx2; // a second pattern over the first (0 = none), how strongly 0..1, free, how many of the show's colours are in play 0..1
-    vec4 wallfx3; // the patterns' own clock in beats: whole, the part after the point; the wall dips to black 0..1; free
+    vec4 wallfx3; // the patterns' own clock in beats: whole, the part after the point; the wall dips to black 0..1; the pad game's overlay 0..1
+    vec4 gamefx;  // pad game, the newest hit that lights the wall: seconds ago, where (0..1 across the game's picture), how strong; show time 0..1
+    vec4 gamefx2; // the hit before that: seconds ago, where, how strong; free
 };
 
 const float PI = 3.14159265;

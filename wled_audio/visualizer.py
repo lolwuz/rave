@@ -42,8 +42,11 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication
                            QRhiTextureSubresourceUploadDescription, QRhiTextureUploadDescription,
                            QRhiTextureUploadEntry, QRhiVertexInputLayout, QRhiViewport, QShader, QSurface, QWindow)
 from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, PrimaryPushButton, SegmentedWidget,
+from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, PrimaryPushButton, PushButton, SegmentedWidget,
                             SimpleCardWidget, SubtitleLabel, SwitchButton, TitleLabel)
+
+from .game import DIFF_KEYS, DIFFS
+from .game_view import GAME_SIZE, GameView
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
 # a frame that fails is written here (the app has no console), and the picture carries on
@@ -61,9 +64,10 @@ WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"),
 WALL_KEYS = [k for k, _ in WALLS]
 CALM_LOOKS = ["stage", "liquid", "curtain", "floor", "scope"]     # Auto: looks that suit a quiet song
 LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
-UBUF_SIZE = 35 * 16       # see shaders/base.glsl
+UBUF_SIZE = 37 * 16       # see shaders/base.glsl
 BLOOM_LEVELS = 5
 TITLE_SIZE = (1024, 160)
+GAME_KEYS = {Qt.Key.Key_D: 0, Qt.Key.Key_F: 1, Qt.Key.Key_J: 2, Qt.Key.Key_K: 3}     # the pad game without a controller
 # how big each part of the song is for the picture (the lights use the same idea)
 PART_LEVEL = {"": 0.55, "idle": 0.1, "intro": 0.3, "verse": 0.5, "breakdown": 0.25, "build": 0.6,
               "chorus": 0.85, "drop": 1.0}
@@ -212,6 +216,7 @@ class VisState:
         self.intensity = 0.5
         self.fed = 0.0
         self.source = deque()                 # the engine's frame queue (Engine.vis_frames)
+        self.game = None                      # the pad game (Engine.game), drawn over the picture while it is on
         # the song, as the director sees it
         self.role = ""
         self.level = self.level_to = 0.55     # how big this part is (smoothed for the picture)
@@ -343,6 +348,8 @@ class VisState:
         """Which way the light is moving on each half of the strip (a scanner, moving heads):
         the speed of the brightness centre, smoothed. The stage beams lean with it."""
         lum = fr.max(axis=1).astype(np.float32)
+        if n <= 0 or n > len(lum):                           # (the count and the frame can be one frame apart)
+            n = len(lum)
         half = n // 2
         for k, (a, b) in enumerate(((0, half), (half, n))):
             seg = lum[a:b]
@@ -443,7 +450,8 @@ class VisState:
         qp.end()
         return bytes(img.constBits())[: w * h * 4]
 
-    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0, wall=0) -> bytes:
+    def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0, wall=0,
+                 game=0.0, game_fx=None) -> bytes:
         u = np.zeros(UBUF_SIZE // 4, np.float32)
         pos = self.beat_at(now)
         whole = int(np.floor(pos))
@@ -480,7 +488,12 @@ class VisState:
         u[128:132] = (prev, handover, kind, inten)
         u[132:136] = (layer, layer_amt, 0.0, rich)
         cw = int(np.floor(clock))
-        u[136:140] = (cw % 4096, clock - cw, dip, 0.0)
+        u[136:140] = (cw % 4096, clock - cw, dip, game)
+        if game_fx is not None:                       # the pad game's hits and show time light the wall
+            bursts, show = game_fx
+            for k, (t, x, strength) in enumerate(sorted(bursts, reverse=True)[:2]):
+                u[140 + 4 * k: 143 + 4 * k] = (min(now - t, 99.0), x, strength)
+            u[143] = show
         return u.tobytes()
 
 
@@ -723,7 +736,10 @@ class Pipeline:
         self.data_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, 4))
         self.hist_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, VisState.H))
         self.title_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*TITLE_SIZE))
-        for t in (self.data_tex, self.hist_tex, self.title_tex):
+        self.game_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*GAME_SIZE))
+        self.game_view = GameView()
+        self.game_a = 0.0                     # how much of the pad game shows (it fades in and out)
+        for t in (self.data_tex, self.hist_tex, self.title_tex, self.game_tex):
             t.create()
         clamp = QRhiSampler.AddressMode.ClampToEdge
         lin_f, none_f = QRhiSampler.Filter.Linear, QRhiSampler.Filter.None_
@@ -759,7 +775,7 @@ class Pipeline:
         self.srb_light = [look(self.light[1 - i]) for i in range(2)]      # reads the other light buffer
         self.srb_comp = [look(self.light[i]) for i in range(2)]           # reads the one just drawn
         self.srb_down = [srb((src, self.smp)) for src in [self.scene] + self.bloom[:-1]]
-        self.srb_final = srb(*[(t, self.smp) for t in [self.scene] + self.bloom + [self.title_tex]])
+        self.srb_final = srb(*[(t, self.smp) for t in [self.scene] + self.bloom + [self.title_tex, self.game_tex]])
         self.srbs = self.srb_light + self.srb_comp + self.srb_down + [self.srb_final]
         self.p_light = self._pipeline(self.rp, fs["light"], self.srb_light[0])
         self.p_comp = self._pipeline(self.rp, fs["composite"], self.srb_comp[0])
@@ -809,8 +825,14 @@ class Pipeline:
         for o in self.rt + self.srbs:
             o.create()
 
-    def _upload(self, u):
+    def _upload(self, u, now: float = 0.0, dt: float = 0.0):
         st = self.state
+        g = st.game
+        on = g is not None and g.on
+        self.game_a = min(1.0, self.game_a + dt / 0.25) if on else max(0.0, self.game_a - dt / 0.25)
+        if self.game_a > 0.0 and g is not None:       # the pad game: its picture is new every frame
+            d = QRhiTextureSubresourceUploadDescription(self.game_view.paint(g, now, st.data[2]))
+            u.uploadTexture(self.game_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
         if self._ver != st.version:
             self._ver = st.version
             d = QRhiTextureSubresourceUploadDescription(st.data.tobytes())
@@ -849,10 +871,11 @@ class Pipeline:
             self._epoch = epoch
             self.clear = True
         u = r.nextResourceUpdateBatch()
-        self._upload(u)
+        self._upload(u, now, dt)
         u.updateDynamicBuffer(self.ubuf, 0, self.state.uniforms(
             now, dt, (size.width(), size.height()), (ls.width(), ls.height()), look, hdr, white, peak,
-            r.isYUpInFramebuffer(), fade, title, wall))
+            r.isYUpInFramebuffer(), fade, title, wall, self.game_a,
+            (self.game_view.bursts, self.game_view.show) if self.game_a > 0.0 else None))
         cur = self._cur
         self._cur ^= 1
         black = QColor(0, 0, 0, 255)
@@ -881,7 +904,7 @@ class Pipeline:
 
     def release(self):
         for name in ("p_light", "p_comp", "p_down", "srbs", "rt", "rp", "tex", "ubuf", "data_tex", "hist_tex",
-                     "title_tex", "smp", "hist_smp"):
+                     "title_tex", "game_tex", "smp", "hist_smp"):
             obj = getattr(self, name, None)
             for o in (obj if isinstance(obj, list) else [obj]):
                 try:
@@ -1117,7 +1140,15 @@ class VisWindow(QWindow):
 
     def keyPressEvent(self, e):
         k = e.key()
-        if k == Qt.Key.Key_Escape:
+        g = self.state.game
+        if g is not None and g.on and k in GAME_KEYS:
+            if not e.isAutoRepeat():
+                g.press(GAME_KEYS[k], 1.0, time.perf_counter())
+        elif g is not None and g.on and k == Qt.Key.Key_Space:
+            g.fire(0)
+        elif k == Qt.Key.Key_G:
+            self.page.toggle_game()
+        elif k == Qt.Key.Key_Escape:
             self.leave_fullscreen.emit()
         elif k in (Qt.Key.Key_F11, Qt.Key.Key_F, Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.toggle_fullscreen.emit()
@@ -1135,6 +1166,13 @@ class VisWindow(QWindow):
             self.page.step_wall()
         else:
             super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        g = self.state.game
+        if g is not None and g.on and e.key() in GAME_KEYS and not e.isAutoRepeat():
+            g.release(GAME_KEYS[e.key()], time.perf_counter())
+        else:
+            super().keyReleaseEvent(e)
 
     def closeEvent(self, e):
         if self.fullscreen:
@@ -1219,6 +1257,18 @@ class VisualizerPage(QWidget):
         self.hdr_sw.checkedChanged.connect(self._set_hdr)
         row.addWidget(self.hdr_sw)
         row.addSpacing(6)
+        self.game_combo = ComboBox(self)
+        self.game_combo.addItems([DIFFS[k]["name"] for k in DIFF_KEYS])
+        self.game_combo.setCurrentIndex(DIFF_KEYS.index(self.settings.get("game_diff", "normal"))
+                                        if self.settings.get("game_diff") in DIFF_KEYS else 1)
+        self.game_combo.setToolTip("Pad game: how many notes")
+        self.game_combo.currentIndexChanged.connect(self._game_diff)
+        row.addWidget(self.game_combo)
+        self.game_btn = PushButton(FluentIcon.GAME, "Play pads", self)
+        self.game_btn.setToolTip("Pad game: a learned song's drums fall as notes over the light wall; hit them on "
+                                 "pads 1 – 4 of the controller (or D F J K). G starts and stops it in fullscreen")
+        self.game_btn.clicked.connect(self.toggle_game)
+        row.addWidget(self.game_btn)
         self.fs_btn = PrimaryPushButton(FluentIcon.FULL_SCREEN, "Fullscreen", self)
         self.fs_btn.clicked.connect(self.toggle_fullscreen)
         row.addWidget(self.fs_btn)
@@ -1301,7 +1351,17 @@ class VisualizerPage(QWidget):
             self.wall_show.run(self.state, now)
         else:
             self.wall_show.solo(WALL_KEYS.index(k), self.state, now)
-        return self.wall_show.state(now)
+        st = self.wall_show.state(now)
+        g = self.state.game
+        if g is not None and g.on:
+            # the pad game: the wall plays along with the player. A long run (and show time above
+            # all) makes it fuller and richer in colour, a broken run dips it for a moment
+            st = list(st)
+            st[4] = float(min(1.0, st[4] * (0.7 + 0.5 * g.heat) + 0.25 * g.heat))
+            st[7] = float(max(st[7] * (0.6 + 0.4 * g.heat), g.heat))
+            st[9] = float(max(st[9], 0.45 * g.dip))
+            st = tuple(st)
+        return st
 
     def wall_index(self) -> int:
         return self.wall_show.cur
@@ -1321,6 +1381,22 @@ class VisualizerPage(QWidget):
 
     def step_wall(self):
         self.set_wall(WALL_KEYS[(self.wall_index() + 1) % len(WALL_KEYS)])
+
+    # ---- the pad game
+    def toggle_game(self):
+        g = self.state.game
+        if g is None:
+            return
+        if g.on:
+            g.stop()
+        else:
+            g.start(DIFF_KEYS[self.game_combo.currentIndex()])
+        self.game_btn.setText("Stop game" if g.on else "Play pads")
+
+    def _game_diff(self, i: int):
+        self.settings["game_diff"] = DIFF_KEYS[i]
+        if self.state.game is not None:
+            self.state.game.set_diff(DIFF_KEYS[i])
 
     def titles_wanted(self) -> bool:
         return bool(self.settings.get("vis_titles", True))
@@ -1354,7 +1430,13 @@ class VisualizerPage(QWidget):
     def look_state(self, now: float):
         """(look index, brightness 0..1, epoch) for this frame. A change of look dips to black,
         swaps (the epoch steps, so the windows clear their trails) and comes back up."""
-        if self.auto_wanted() and self._pending is None:
+        g = self.state.game
+        if g is not None and g.on:                    # the pad game plays in front of the light wall
+            if self._shown != "wall" and self._pending != "wall":
+                self._pending, self._switch_t = "wall", now
+        elif self._pending is None and self._shown != self.settings["vis_look"]:
+            self._pending, self._switch_t = self.settings["vis_look"], now
+        elif self.auto_wanted() and self._pending is None:
             self._auto(now)
         if self._pending is not None:
             a = (now - self._switch_t) / 0.16
@@ -1457,9 +1539,10 @@ class VisualizerPage(QWidget):
     def wants_data(self) -> bool:
         return bool(self.fs) or (self.isVisible() and self.win.isExposed())
 
-    def attach(self, frames):
-        """The engine's frame queue (Engine.vis_frames)."""
+    def attach(self, frames, game=None):
+        """The engine's frame queue (Engine.vis_frames) and its pad game."""
         self.state.source = frames
+        self.state.game = game
 
     def set_style(self, lut, brightness):
         self.state.set_style(lut, brightness)
@@ -1471,6 +1554,16 @@ class VisualizerPage(QWidget):
         self.info.setText("GPU renderer unavailable")
 
     def _refresh_info(self):
+        g = self.state.game
+        if g is not None:                             # the game can be started and changed elsewhere too
+            want = "Stop game" if g.on else "Play pads"
+            if self.game_btn.text() != want:
+                self.game_btn.setText(want)
+            i = DIFF_KEYS.index(g.diff)
+            if self.game_combo.currentIndex() != i:
+                self.game_combo.blockSignals(True)
+                self.game_combo.setCurrentIndex(i)
+                self.game_combo.blockSignals(False)
         w = self.fs[0] if self.fs else self.win
         if w.error or w.rhi is None:
             return

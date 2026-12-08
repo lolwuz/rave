@@ -22,6 +22,8 @@ BAND_FALL = 0.11         # how fast a band's level falls per hop (rise: 0.7): ~8
                          # single hop-to-hop dip in the spectrum, so drawn spectra don't shimmer
 VOL_FALL = 0.09          # same for the overall volume: ~105 ms
 NB = 24                  # spectrum bands
+TONE_LO, TONE_N = 55, 37 # the note that leads the music: from this MIDI note (G3, 196 Hz), this many semitones up
+TONE_DELAY = 6           # hops its longer window hears later than the spectrum's
 F_LO, F_HI = 30.0, 16000.0
 
 
@@ -102,6 +104,9 @@ class Analyzer:
     def __init__(self, rate: int):
         self.lead_s = 0.0          # predict beats this far ahead (latency compensation)
         self.recorder = None       # song learning recorder (learn.Recorder) or None
+        self._tone = (0, 1)
+        self.tone_on = False       # work out the leading note every hop (song learning asks for it)
+        self.tone_log = deque(maxlen=64)   # (hop number, MIDI note, how clear 0..255) of the last hops
         self.set_rate(rate)
         self.sensitivity = 1.0
 
@@ -138,6 +143,13 @@ class Analyzer:
         midi = 69 + 12 * np.log2(freqs[self.chroma_bins] / 440.0)
         self.chroma_pc = np.round(midi).astype(int) % 12
         self.flat_bins = np.where((freqs >= 200) & (freqs <= 8000))[0]
+        # the leading note: a window four times as long tells semitones apart from 200 Hz up
+        self.tone_n = self.n_fft * 4
+        self.tone_frame = np.zeros(self.tone_n, np.float32)
+        self.tone_window = np.hanning(self.tone_n).astype(np.float32)
+        tf = np.fft.rfftfreq(self.tone_n, 1.0 / rate)
+        self.tone_bins = np.where((tf >= 190) & (tf <= 4300))[0]
+        self.tone_semi = np.clip(np.round(69 + 12 * np.log2(tf[self.tone_bins] / 440.0)).astype(int) - TONE_LO, 0, TONE_N + 18)
         self.reset()
 
     def reset(self):
@@ -225,7 +237,27 @@ class Analyzer:
             fr = self.frame                      # slide the FFT window in place (np.roll copies)
             fr[:-self.hop] = fr[self.hop:]
             fr[-self.hop:] = chunk
+            tone = self.tone_on or self.recorder is not None
+            if tone:
+                fr = self.tone_frame
+                fr[:-self.hop] = fr[self.hop:]
+                fr[-self.hop:] = chunk
+                self._tone = self._lead_note()
             self._hop()
+            if tone:
+                self.tone_log.append((self.hops, *self._tone))
+
+    def _lead_note(self) -> tuple[int, int]:
+        """(MIDI note, how clear 1..255) of the note that stands out of the music right now.
+        Every semitone's energy plus that of its overtones; a drum hit or noise has no clear one."""
+        spec = np.fft.rfft(self.tone_frame * self.tone_window)[self.tone_bins]
+        s = np.sqrt(np.bincount(self.tone_semi, weights=spec.real ** 2 + spec.imag ** 2, minlength=TONE_N + 19))
+        sal = s[:TONE_N] + 0.6 * s[12:TONE_N + 12] + 0.4 * s[19:TONE_N + 19]
+        tot = float(sal.sum())
+        if tot < 1e-6:
+            return 0, 1
+        m = int(np.argmax(sal))
+        return TONE_LO + m, int(min(255, max(1, float(sal[m]) / tot * 900.0)))
 
     def _onset_stats(self, fluxes):
         """Add this hop's fluxes (all, kick, snare, hat) to the 60-hop histories; their means
@@ -374,7 +406,8 @@ class Analyzer:
         if self.recorder is not None:      # song learning: keep every hop
             flags = (1 if s_on else 0) | (2 if s_kick else 0) | (4 if s_sn else 0) | (8 if s_hh else 0)
             self.recorder.push(self.bands_n, self.volume, flux_all, flux_kick, flags, s_kick,
-                               total_db if not self.silent else -100.0, bass_db if not self.silent else -100.0)
+                               total_db if not self.silent else -100.0, bass_db if not self.silent else -100.0,
+                               *(self._tone if not self.silent else (0, 1)))
 
         # ---- tonal features
         cp = np.bincount(self.chroma_pc, weights=power[self.chroma_bins], minlength=12)

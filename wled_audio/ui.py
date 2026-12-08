@@ -31,7 +31,9 @@ from .palettes import PALETTES, label as palette_label
 from .songmap import SongMap, fmt_time
 from .theme import ROLE_NAMES
 from .visualizer import VisualizerPage
+from .game_page import GamePanel
 from .layout_editor import StripLayout
+from .controller_page import ControllerPanel
 
 SECTION_TXT = {"quiet": "Silence", "normal": "Groove", "breakdown": "Breakdown", "build": "Build-up", "drop": "Drop"}
 # small coloured status dots for rich-text labels (online / offline / connecting)
@@ -620,6 +622,7 @@ class MainWindow(FluentWindow):
         self.devices = []
         self._tick_n = 0
         self._wled_seen = set()
+        self._sliders = {}               # settings key -> [(slider, scale)]: a controller knob moves them too
         self._updating = False
 
         self.setWindowTitle("RAVE")
@@ -633,6 +636,14 @@ class MainWindow(FluentWindow):
         self.settings_page = Page("settings", "Settings", self)
         self.screen_page = Page("screen", "Screen", self)
         self.vis_page = VisualizerPage(self.settings, self)
+        self.controller_page = Page("controller", "Controller", self, top_align=False)
+        self.controller = ControllerPanel(self.engine, self.settings, Card, lambda: save_settings(self.settings),
+                                          self.controller_page.view)
+        self.controller_page.vbox.addWidget(self.controller)
+        self.game_page = Page("game", "Pad game", self, top_align=False)
+        self.game_panel = GamePanel(self.engine, self.settings, Card, lambda: save_settings(self.settings),
+                                    lambda: self.switchTo(self.vis_page), self.game_page.view)
+        self.game_page.vbox.addWidget(self.game_panel)
         self._build_home()
         self._build_devices()
         self._build_lights()
@@ -642,6 +653,8 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.home, FluentIcon.HOME, "Now playing")
         self.addSubInterface(self.vis_page, FluentIcon.VIEW, "Visualizer")
         self.addSubInterface(self.lights_page, FluentIcon.PALETTE, "Lights")
+        self.addSubInterface(self.controller_page, FluentIcon.GAME, "Controller")
+        self.addSubInterface(self.game_page, FluentIcon.PLAY, "Pad game")
         self.addSubInterface(self.screen_page, FluentIcon.VIDEO, "Screen")
         self.addSubInterface(self.devices_page, FluentIcon.SPEAKERS, "Devices")
         self.addSubInterface(self.settings_page, FluentIcon.SETTING, "Settings", NavigationItemPosition.BOTTOM)
@@ -654,7 +667,7 @@ class MainWindow(FluentWindow):
         # Devices page still adds strips by hand
         # if not self.settings.get("strips_checked"):
         #     self._find_wleds(auto=True)
-        self.vis_page.attach(self.engine.vis_frames)
+        self.vis_page.attach(self.engine.vis_frames, self.engine.game)
         self.engine.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -834,18 +847,19 @@ class MainWindow(FluentWindow):
     def _set_source(self, src):
         self.settings["source"] = src
         seg = getattr(self, "p_source", None)
-        if seg is not None and seg.currentRouteKey() != src:
+        if seg is not None and src in seg.items and seg.currentRouteKey() != src:
             seg.setCurrentItem(src)
-        self.q_mode.setVisible(src != "screen")
+        self.q_mode.setVisible(src not in ("screen", "midi"))
         self._sync_power()
 
-    # ---- title-bar selector: Screen / Music / Off
+    # ---- title-bar selector: Screen / Music / MIDI / Off
     def _build_power(self):
         self.power = SegmentedWidget(self.titleBar)
         tips = {"screen": "Ambient light from the bottom of your screen",
                 "music": "Music light show",
+                "midi": "A dark stage that only your MIDI controller lights: pads, keys, wheels and knobs",
                 "off": "Stop sending; WLED goes back to its own state"}
-        for key, text in (("screen", "Screen"), ("music", "Music"), ("off", "Off")):
+        for key, text in (("screen", "Screen"), ("music", "Music"), ("midi", "MIDI"), ("off", "Off")):
             self.power.addItem(key, text, onClick=lambda *_, k=key: self._set_power(k))
             self.power.items[key].setToolTip(tips[key])
         self.titleBar.hBoxLayout.insertWidget(0, self.power, 0, Qt.AlignLeft | Qt.AlignVCenter)
@@ -858,8 +872,8 @@ class MainWindow(FluentWindow):
         else:
             self._set_stream(True)
             src = self.settings.get("source", "screen")
-            if key == "music":
-                self._set_source("music")
+            if key in ("music", "midi"):
+                self._set_source(key)
             elif src not in ("screen", "both"):
                 self._set_source("screen")
         self._sync_power()
@@ -871,7 +885,8 @@ class MainWindow(FluentWindow):
         if not self.settings.get("streaming", True):
             key = "off"
         else:
-            key = "music" if self.settings.get("source") == "music" else "screen"
+            src = self.settings.get("source")
+            key = src if src in ("music", "midi") else "screen"
         if p.currentRouteKey() != key:
             p.setCurrentItem(key)
         self._sync_tray()
@@ -1160,6 +1175,7 @@ class MainWindow(FluentWindow):
         s.setValue(int(round(self.settings[key] / scale)))
         val.setText(fmt.format(self.settings[key]))
         s.valueChanged.connect(changed)
+        self._sliders.setdefault(key, []).append((s, scale))
         return card_with(icon_name, title, content, val, s), s
 
     def _build_lights(self):
@@ -1608,7 +1624,7 @@ class MainWindow(FluentWindow):
         menu.addSeparator()
         self.tray_modes = {}
         grp = QActionGroup(menu)
-        for key, text in (("screen", "Screen"), ("music", "Music"), ("off", "Off")):
+        for key, text in (("screen", "Screen"), ("music", "Music"), ("midi", "MIDI"), ("off", "Off")):
             a = QAction(text, menu, checkable=True)
             a.triggered.connect(lambda _=False, k=key: self._set_power(k))
             grp.addAction(a)
@@ -1644,10 +1660,11 @@ class MainWindow(FluentWindow):
     def _sync_tray(self):
         if getattr(self, "tray", None) is None:
             return
-        key = "off" if not self.settings.get("streaming", True) else \
-            ("music" if self.settings.get("source") == "music" else "screen")
+        src = self.settings.get("source")
+        key = "off" if not self.settings.get("streaming", True) else (src if src in ("music", "midi") else "screen")
         self.tray_modes[key].setChecked(True)
-        self.tray.setToolTip(f"RAVE · {dict(screen='Screen light', music='Music light show', off='Off')[key]}")
+        tips = dict(screen="Screen light", music="Music light show", midi="MIDI controller", off="Off")
+        self.tray.setToolTip(f"RAVE · {tips[key]}")
 
     def _set_autostart(self, on):
         from . import winstart
@@ -1695,6 +1712,19 @@ class MainWindow(FluentWindow):
                                       a=a, b=b, mirror=bool(t.mirror)))
                 sw, sh = e.screen.grabber.size
                 self.strip_layout.set_items(items, dict(e.strip_preview), sw / sh if sw and sh else None)
+        if self.stackedWidget.currentWidget() is self.controller_page and self._tick_n % 2 == 0:
+            self.controller.refresh(slow=self._tick_n % 6 == 0)
+        if self.stackedWidget.currentWidget() is self.game_page and self._tick_n % 6 == 0:
+            self.game_panel.refresh(slow=self._tick_n % 30 == 0)
+        if e.game.dirty and self._tick_n % 300 == 0:  # the pad game changed a setting (its timing, the difficulty)
+            e.game.dirty = False
+            save_settings(self.settings)
+        while e.midi.changed:                        # a knob on the controller changed a setting
+            key = e.midi.changed.pop()
+            for s, scale in self._sliders.get(key, []):
+                want = int(round(self.settings[key] / scale))
+                if s.value() != want:
+                    s.setValue(want)
         if not resizing and self._tick_n % 6 == 0:   # text at ~10 Hz keeps the layout calm
             self._refresh_text(f, pal)
 
@@ -1704,7 +1734,7 @@ class MainWindow(FluentWindow):
         lr = e.learner
         song = lr.song
         m = self.songmap
-        if self.settings.get("source", "music") == "screen":
+        if self.settings.get("source", "music") in ("screen", "midi"):
             m.set_placeholder("Song map", "Switch to Music or Both to see the light map of the song that's playing")
             set_text(self.map_lbl, "")
             return
@@ -1748,7 +1778,7 @@ class MainWindow(FluentWindow):
         d = e.director
         g = e.genre.tracker.result
         shown = d.genre if d.mode != "effect" else g.genre
-        music_on = self.settings.get("source", "music") != "screen"
+        music_on = self.settings.get("source", "music") not in ("screen", "midi")
         if f.silent:
             self.badge.set_state("none")
             set_text(self.g_name, "Waiting for music…")
@@ -1786,7 +1816,12 @@ class MainWindow(FluentWindow):
                               f"volume {f.volume:3.0%}")
 
         src = self.settings.get("source", "music")
-        if src != "music":
+        if src == "midi":
+            self.badge.set_state("music", pal.lut)
+            set_text(self.g_name, "MIDI controller")
+            set_text(self.fx_lbl, "Played by hand")
+            set_text(self.fx_desc, "The stage is dark until you play: pads, keys, wheels and knobs (Controller page)")
+        elif src != "music":
             self.badge.set_state("screen" if src == "screen" else "ambient", pal.lut)
             set_text(self.g_name, "Ambient light" if src == "screen" else "Ambient light + music")
             set_text(self.fx_lbl, "Screen capture" if src == "screen" else "Screen colours x music")

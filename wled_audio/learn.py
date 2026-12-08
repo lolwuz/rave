@@ -27,7 +27,7 @@ import zlib
 import numpy as np
 from collections import deque
 
-from .analysis import BAND_FALL, HOP_RATE, NB, Features
+from .analysis import BAND_FALL, HOP_RATE, NB, TONE_DELAY, Features
 
 SONG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "songs")
 INDEX_FILE = os.path.join(SONG_DIR, "index.json")
@@ -53,6 +53,8 @@ class Recorder:
         self.kstr = np.zeros(MAX_HOPS, np.uint8)
         self.ldb = np.zeros(MAX_HOPS, np.float16)    # raw loudness (dB, no auto-gain)
         self.bdb = np.zeros(MAX_HOPS, np.float16)    # raw bass level (dB)
+        self.tone = np.zeros(MAX_HOPS, np.uint8)     # the note that leads the music (MIDI number)
+        self.tclr = np.zeros(MAX_HOPS, np.uint8)     # how clearly (0 = not heard)
         self.started = time.time()
         self.aborted = ""
         self.sr = 0                       # mono audio for the offline beat tracker (int16 chunks)
@@ -71,10 +73,13 @@ class Recorder:
             return np.zeros(0, np.float32)
         return np.concatenate(self._audio).astype(np.float32) / 32767.0
 
-    def push(self, bands, vol, flux, fkick, flags, kstr, ldb=-100.0, bdb=-100.0):
+    def push(self, bands, vol, flux, fkick, flags, kstr, ldb=-100.0, bdb=-100.0, tone=0, tclr=0):
         i = self.n
         if i >= MAX_HOPS:
             return
+        if i >= TONE_DELAY:                # the note comes out of a longer window: it belongs to a moment ago
+            self.tone[i - TONE_DELAY] = tone
+            self.tclr[i - TONE_DELAY] = tclr
         self.bands[i] = np.clip(bands * 255, 0, 255)
         self.vol[i] = min(255, int(vol * 255))
         self.flux[i] = flux
@@ -93,7 +98,8 @@ class Recorder:
             if k <= 0 or self.n == 0:
                 return
             i = self.n - 1
-            for arr in (self.bands, self.vol, self.flux, self.fkick, self.flags, self.kstr, self.ldb, self.bdb):
+            for arr in (self.bands, self.vol, self.flux, self.fkick, self.flags, self.kstr, self.ldb, self.bdb,
+                        self.tone, self.tclr):
                 arr[self.n:self.n + k] = arr[i]
             self.flags[self.n:self.n + k] = 0          # no fake hits in the filler
             self.n += k
@@ -413,6 +419,8 @@ def analyze(rec: Recorder, bass_idx, treble_idx, genre_results: list, online: di
     arrays = dict(bands=rec.bands[:n], vol=rec.vol[:n], env=env.astype(np.float16), flags=rec.flags[:n],
                   kstr=rec.kstr[:n], inten=inten, beats=(beats / HOP_RATE).astype(np.float32),
                   downbeats=(downbeats / HOP_RATE).astype(np.float32))
+    if rec.tclr[:n].any():
+        arrays.update(tone=rec.tone[:n], tclr=rec.tclr[:n])
     return dict(meta=meta, arrays=arrays)
 
 
@@ -427,6 +435,9 @@ class LearnedSong:
         self.flags = z["flags"]
         self.kstr = z["kstr"]
         self.inten = z["inten"]
+        self.path = path
+        self.tone = z["tone"] if "tone" in z.files else None      # the leading note per hop (songs learned
+        self.tclr = z["tclr"] if "tclr" in z.files else None      # before this existed get it on a later play)
         self.pos0 = float(self.meta["pos0"])
         self.beats = z["beats"].astype(np.float64) + self.pos0
         self.downbeats = z["downbeats"].astype(np.float64) + self.pos0
@@ -632,6 +643,58 @@ def save_song(result: dict):
     tmp = path + ".tmp.npz"
     np.savez_compressed(tmp, meta=np.array(json.dumps(meta)), **arr)
     os.replace(tmp, path)
+
+
+class ToneCatcher:
+    """A song learned before the leading note was stored gets it on a later play: while the
+    song is locked, every hop's note goes to its place in the song, and the file gets them
+    when the song is over. A song can fill up over several plays."""
+    MIN_NEW = 20 * HOP_RATE            # worth saving from this much newly heard
+
+    def __init__(self, song: "LearnedSong"):
+        self.song = song
+        self.tone = np.zeros(song.n, np.uint8) if song.tone is None else np.array(song.tone[:song.n], np.uint8)
+        self.tclr = np.zeros(song.n, np.uint8) if song.tclr is None else np.array(song.tclr[:song.n], np.uint8)
+        self.new = 0
+        self._hop = -1
+        self._off = None
+
+    @staticmethod
+    def wanted(song: "LearnedSong") -> bool:
+        return song.tclr is None or np.count_nonzero(song.tclr) < 0.9 * song.n
+
+    def push(self, log, song_t: float):
+        """log: the analyzer's (hop number, note, how clear) of its last hops; song_t: where in
+        the song the newest of them was heard."""
+        if not log:
+            return
+        newest = log[-1][0]
+        off = int(round((song_t - self.song.pos0) * HOP_RATE)) - 1 - TONE_DELAY - newest
+        if self._off is not None and abs(off - self._off) <= 3:
+            off = self._off                # the same stretch of audio: hop after hop, no holes or doubles
+        self._off = off
+        for hop, note, clr in reversed(log):
+            if hop <= self._hop or hop > newest:
+                break
+            i = hop + off
+            if 0 <= i < len(self.tone) and self.tclr[i] == 0:
+                self.tone[i], self.tclr[i] = note, max(1, clr)
+                self.new += 1
+        self._hop = newest
+
+    def save(self) -> bool:
+        if self.new < self.MIN_NEW:
+            return False
+        sg = self.song
+        with np.load(sg.path, allow_pickle=False) as z:
+            meta = json.loads(str(z["meta"]))
+            arr = {k: z[k] for k in z.files if k != "meta"}
+        if meta.get("key") != sg.meta.get("key") or len(arr["vol"]) != len(self.tone):
+            return False                   # the song was learned anew in the meantime
+        arr.update(tone=self.tone, tclr=self.tclr)
+        save_song(dict(meta=meta, arrays=arr))
+        self.new = 0
+        return True
 
 
 # ============================================================================= sync
@@ -923,6 +986,8 @@ class SongLearner:
         self._last_d = None            # last offset between the player's position and the recording
         self._threads: list[threading.Thread] = []
         self.full_status = ""          # whole-song pre-learn progress / why it didn't work
+        self.tones: ToneCatcher | None = None   # adds the leading notes to a song learned without them
+        self._analyzer = None
 
     # ---- library
     @staticmethod
@@ -974,11 +1039,17 @@ class SongLearner:
         return True
 
     def start_song(self, key, title, media_pos, analyzer, learn_enabled: bool, duration: float = 0.0):
+        self.save_tones()
         self.key = key
         self.full_status = ""
         self.preview, self.preview_sync, self._pv_cand = None, None, None
         self._song_t0 = None                      # set on the first tick (same clock as the engine)
         self.song = self.load(key)
+        self._analyzer = analyzer
+        analyzer.tone_on = False
+        if self.song is not None and ToneCatcher.wanted(self.song):
+            self.tones = ToneCatcher(self.song)
+            analyzer.tone_on = True
         self.sync = SongSync(self.song) if self.song else None
         self._prev_t = None
         self.rec = None
@@ -1024,6 +1095,24 @@ class SongLearner:
             finally:
                 self.analyzing -= 1
         self.analyzing += 1
+        th = threading.Thread(target=work, daemon=True)
+        self._threads = [t for t in self._threads if t.is_alive()] + [th]
+        th.start()
+
+    def save_tones(self):
+        """The song is over (or the app closes): keep the notes heard during this play."""
+        tc, self.tones = self.tones, None
+        if self._analyzer is not None:
+            self._analyzer.tone_on = False
+        if tc is None or tc.new < tc.MIN_NEW:
+            return
+
+        def work():
+            try:
+                if tc.save():
+                    self.status = f"notes added: {tc.song.meta.get('title', '')}"
+            except Exception:
+                pass
         th = threading.Thread(target=work, daemon=True)
         self._threads = [t for t in self._threads if t.is_alive()] + [th]
         th.start()
@@ -1157,6 +1246,8 @@ class SongLearner:
             self.sync.freeze(now)
             return
         self.sync.update(now, live_env, media_pos)
+        if self.tones is not None and self._analyzer is not None and self.sync.locked:
+            self.tones.push(self._analyzer.tone_log, self.sync.time(now))
 
     def features(self, f: Features, now: float, dt: float, lead: float, idx) -> Features:
         """Replace the live features with the learned map at song time + lead."""

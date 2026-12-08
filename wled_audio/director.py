@@ -190,6 +190,11 @@ class Director:
         self.lock_genre = "edm"
         self.lock_effect = "Spectrum"
         self.lock_palette: str | None = None
+        self.hold = False                  # the look that plays stays (a pad on the controller)
+        self.picked = False                # a look picked by hand plays until the song's next part
+        self.pick: str | None = None       # the look waiting for the next bar line
+        self._pick_t = 0.0
+        self._held_back = False
         self.use_cover = True              # a song takes the colours of its album cover
         self.cover: str | None = None      # this song's cover palette, once the cover is in
         self.strobe_ok = True
@@ -344,7 +349,10 @@ class Director:
             self._commit(t.genre, *self.mood, reason=f"scene: {self.scene_title()}")
 
     # ------------------------------------------------------------- transitions
-    def _switch(self, name: str, fade: float, reason: str, kind: str = "fade"):
+    def _switch(self, name: str, fade: float, reason: str, kind: str = "fade", manual: bool = False):
+        if (self.hold or self.picked) and not manual:
+            self._held_back = True          # the show wanted another look: it comes when the hold ends
+            return
         self.reason = reason
         if name == self.cur_name:
             return
@@ -594,7 +602,22 @@ class Director:
         cues[self.role_idx.get(role, 0) % len(cues)] = new
         self.theme.edited = True
         self.store.put(self.theme)
-        self._switch(new, 0.4, "you changed this part")
+        self._switch(new, 0.4, "you changed this part", manual=True)
+
+    def set_hold(self, on: bool):
+        """Hold the look that is playing (the song's parts go by without changing it)."""
+        self.hold = bool(on)
+        if self.hold:
+            self.reason = "look held"
+        elif self._held_back and not self.picked:
+            self._held_back = False
+            self.relook = self.role not in ("", "idle")     # back to the part's own look on the next 1
+            self.reason = "look released"
+
+    def pick_look(self, name: str):
+        """Play this effect from the next bar line until the song's next part."""
+        if name in EFFECTS and self.mode != "effect":
+            self.pick, self._pick_t = name, self._clock
 
     def new_colours(self):
         if not self.theme:
@@ -652,6 +675,10 @@ class Director:
             self.role = "verse"
             return
 
+        if self.pick and (f.downbeat or f.beat_conf < 0.2 or self._clock - self._pick_t > 2.5):
+            self.picked, name, self.pick = True, self.pick, None
+            self._switch(name, 0.08, "you picked this look", "cut", manual=True)
+
         self._follow_genre(g)
         prof = self.profile()
         want = self._role_for(f, silent_look)
@@ -692,6 +719,7 @@ class Director:
 
     def _apply_role(self, role: str, prof, f: Features):
         prev, self.role = self.role, role
+        self.picked = False                 # a new part of the song: the show takes over again
         self.pending_role = None
         self.bars_in_role = 0
         self.relook = False

@@ -83,6 +83,12 @@ class NowPlaying(threading.Thread):
         self._pos_wall = 0.0        # wall time (time.time()) of that report
         self.available = _Manager is not None
         self.running = True
+        self._seek: float | None = None     # a jump the pad game asked for (s)
+        self.seek_ok: bool | None = None    # whether the player took the last one
+
+    def seek(self, seconds: float):
+        """Ask the player to jump to this place in the song (players that allow it: Spotify does)."""
+        self._seek = max(0.0, float(seconds))
 
     @property
     def text(self) -> str:
@@ -146,6 +152,12 @@ class NowPlaying(threading.Thread):
         while self.running:
             try:
                 s = await self._pick(mgr)
+                if s is not None and self._seek is not None:
+                    to, self._seek = self._seek, None
+                    try:
+                        self.seek_ok = bool(await s.try_change_playback_position_async(int(to * 1e7)))
+                    except Exception:
+                        self.seek_ok = False
                 if s is not None:
                     p = await s.try_get_media_properties_async()
                     status = int(s.get_playback_info().playback_status)

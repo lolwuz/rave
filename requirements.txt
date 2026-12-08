@@ -8,6 +8,8 @@ soundfile>=0.12              # decodes the 30 s song previews (pre-listen)
 av>=12                       # optional: decodes whole songs for the pre-learn
 yt-dlp[default]>=2026.11     # optional: whole-song pre-learn (Settings, off by default); also needs Deno or Node.js
 openrgb-python>=0.3          # optional: PC RGB (GPU, motherboard, fans, RAM) through OpenRGB
+pycaw>=20240210              # optional: the pad game turns the music player down when notes are missed
+pedalboard>=0.9.16           # optional: Surge XT (free synth, installed separately) plays the pad game's notes
 websockets>=13               # optional: the lights in Home Assistant (also comes with yt-dlp[default])
 # optional: song titles, Spotify position and instant song changes
 winrt-runtime

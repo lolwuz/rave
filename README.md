@@ -31,6 +31,8 @@
 - **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
 - **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
 - **The whole house joins in.** Hue, IKEA, WiZ and every other light in **Home Assistant** take the show's colours room by room and swell with the song (or go dark), and get their own state back afterwards.
+- **Play the lights yourself.** A MIDI controller (made for the Akai MPK mini Plus) plays on top of the show: pads play effects made for the hand (blinders, strobes, CO2 jets, fireworks, a shockwave, a riser you wind up and let go) or pick a look, knobs turn brightness, hue and more, the keys are a light piano, and the hits you record come back by themselves the next time the song plays. The **Controller** page shows what every pad, knob and key does.
+- **Play the song on the pads.** The **Pad game** page turns a learned song into a game: its kicks, snares and hi-hats fall as notes over the light wall, four lanes for four pads, with long notes to hold where the music rings on and double notes on its biggest hits. Hit them on time for score, runs and a grade; the strip flashes with every hit, a good run fills a meter that fires *show time* (double points, the lights turned up), and the wall plays along with how you play. You hear what you play (the tune's own notes on keys, guitar, synth or bass, drum hits as drums), and the music itself dips when you miss. Also as a drum kit, on the keys, or two players against each other.
 - **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 10 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ, hive, scope (the sound as a line of light) and sparks (kicks and snares throw bursts). It follows the song like the lights do, and **Auto** picks a look per song and changes it on drops. The **light wall** plays a show of its own: 16 tile patterns, lit by the strip's light on a dark wall, that return more intense through the song, wind up in a build-up and burst out on the drop.
 
 <p align="center">
@@ -58,7 +60,7 @@ Windows may show a SmartScreen warning because the installer isn't code-signed: 
 Then:
 
 1. **Devices:** pick your audio output and press **Find WLEDs**.
-2. Choose **Screen**, **Music** or **Off** in the title bar.
+2. Choose **Screen**, **Music**, **MIDI** or **Off** in the title bar.
 3. The genre model downloads from **Settings → Genre model** (18 MB) if it isn't there yet.
 
 Needs Windows 10/11 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).
@@ -78,4 +80,4 @@ To build the installer yourself: `pip install pyinstaller`, install [Inno Setup 
 
 The full story (the analysis, learning, sync, scenes and every setting) is in **[docs/DETAILS.md](docs/DETAILS.md)**.
 
-<sub>Genre and mood models: Discogs-EffNet, MAEST and the mood heads by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Beat tracking: Beat This! by CPJKU (JKU Linz), MIT. Genre tags from MusicBrainz, previews from the Deezer API, optional whole-song pre-learn with yt-dlp. Fonts: Space Grotesk (The Space Grotesk Project Authors) and Geist Mono (The Geist Project Authors), SIL Open Font License 1.1. Not affiliated with WLED, Spotify, Deezer or YouTube.</sub>
+<sub>Genre and mood models: Discogs-EffNet, MAEST and the mood heads by the MTG / Universitat Pompeu Fabra (Essentia), CC BY-NC-SA 4.0, non-commercial use. Beat tracking: Beat This! by CPJKU (JKU Linz), MIT. Genre tags from MusicBrainz, previews from the Deezer API, optional whole-song pre-learn with yt-dlp. Optional pad game sounds from Surge XT (Surge Synth Team, GPL-3.0), hosted with pedalboard (Spotify, GPL-3.0). Fonts: Space Grotesk (The Space Grotesk Project Authors) and Geist Mono (The Geist Project Authors), SIL Open Font License 1.1. Not affiliated with WLED, Spotify, Deezer or YouTube.</sub>

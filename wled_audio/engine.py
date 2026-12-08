@@ -61,12 +61,27 @@ DEFAULTS = dict(
     learn_songs=True,             # learn each song on first play, predict it on the next
     genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | ast (legacy)
     online_genres=True,
+    midi=True,                    # a MIDI controller (pads, knobs, keys) plays along with the show
+    game_diff="normal",           # pad game: easy / normal / hard
+    game_mode="pads",             # pads / kit / keys / duel
+    game_part="auto",             # what is played: auto / tune / drums
+    game_click=False,             # (before game_sound: a soft click on every pad hit)
+    game_sound="",                # what the pads play: off / auto / keys / pluck / lead / bass / drums / click ("" = not chosen yet)
+    game_sound_vol=60,            # how loud (0..100)
+    game_autoplay=False,          # RAVE plays the notes itself (a demo of the song, no best score)
+    game_surge=True,              # Surge XT plays the notes when it is installed (and the pedalboard package)
+    game_surge_patches={},        # sound (pluck / keys / lead / bass / kick / snare / hat / tom) -> Surge XT patch (.fxp)
+    game_duck=True,               # the music player's volume dips when notes are missed
+    game_offset_ms=0.0,           # pad game: how much later you hear the song than RAVE's song clock (found while playing)
+    game_auto_offset=False,
+    midi_map=None,                # which pad / knob does what (None = the MPK mini Plus as it comes)
     cover_colours=True,           # a song's palette comes from its album cover (Windows now-playing art)
     prelisten=True,               # analyse the song's 30 s preview (Deezer) when a new song starts
     prelearn_full=False,          # opt-in: fetch the whole song (YouTube Music, yt-dlp) and learn it right away
     use_ai=True,
     streaming=True,
     # light source: music (audio show) | screen (ambient light) | both (screen colours, music dynamics)
+    # | midi (a dark stage that only the MIDI controller lights)
     source="screen",
     screen_monitor="",            # "" = main screen, else e.g. "\\.\DISPLAY2"
     screen_depth=0.12,            # height of the bottom band that is sampled
@@ -126,6 +141,10 @@ class Engine(threading.Thread):
         from .homeassistant import HomeLights
         self.homelights = HomeLights(self.s)
         self.learner = SongLearner()
+        from .midi import Controller
+        self.midi = Controller(self)
+        from .game import Game
+        self.game = Game(self)        # the pad game (drawn by the visualizer)
         self.online = GenreLookup()
         self._online_event = None
         self._song_key = ""
@@ -351,6 +370,7 @@ class Engine(threading.Thread):
         self.screen.start()
         self.pclights.start()
         self.homelights.start()
+        self.midi.start()
         period = 1.0 / self.FPS
         last = time.perf_counter()
         next_t = last
@@ -449,6 +469,17 @@ class Engine(threading.Thread):
         mode = self.s["silence"]
         idle_look = silent_for > 3.0               # shorter stops: blackout + hit (director)
 
+        # the MIDI controller: what was played since the last frame, and recorded hits at their
+        # place in the song (a learned song's own clock, else the position the player reports)
+        sy = self.learner.sync
+        song_t = sy.time(now) if (sy is not None and sy.locked and sy.playing) else (media_pos if playing else None)
+        self.midi.tick(now, dt, self._song_key, song_t)
+        locked = sy is not None and sy.locked and sy.playing
+        self.game.tick(now, dt, self._song_key, sy.song if sy is not None else None, sy.time(now) if locked else None)
+        if self.game.seek_to is not None:     # practice: back to the start of the part
+            self.nowplaying.seek(self.game.seek_to)
+            self.game.seek_to = None
+
         g: GenreResult = self.genre.tracker.result
         self.director.update(f, dt, g, silent_look=idle_look)
         # LED 1 on the right: left and right swap on that strip
@@ -490,8 +521,18 @@ class Engine(threading.Thread):
             back = None
         else:
             sides = {}
-        if top is None:
-            top = img
+        if source == "midi":                  # MIDI mode: a dark stage; the controller is the only light
+            img, back, idle_look = np.zeros_like(img), None, False
+            top = np.zeros_like(img) if self.director.has_top else None
+        # pads, keys, wheels and knobs of the controller, on top of whatever is showing
+        has_top = top is not None and self.director.has_top
+        img, live_top = self.midi.render(img, top if has_top else None, f, dt, self.director._current_palette(),
+                                         strobe_ok=bool(self.s["strobe"]), solo=source == "midi")
+        if self.game.on:                      # the pad game: every hit flashes its lane's quarter of the strip
+            img = self.game.render(img, self.director._current_palette().lut)
+        top = live_top if has_top else img
+        if self.midi.active or source == "midi":
+            idle_look = False                 # someone is playing the lights: don't hand back or fade
 
         vis = (np.clip(img, 0, 1) * 255).astype(np.uint8)
         vis_top = (np.clip(top, 0, 1) * 255).astype(np.uint8) if self.director.has_top else None
@@ -516,7 +557,7 @@ class Engine(threading.Thread):
 
         # optional delay so the light lines up with laggy (wireless) speakers
         # the learned show is already shifted; live mode can only delay (never predict) except beats
-        delay = 0.0 if (source == "screen" or f.learned) else max(0.0, -lead)
+        delay = 0.0 if (source in ("screen", "midi") or f.learned) else max(0.0, -lead)
         if delay <= 0:
             frame = out
             self._delay.clear()
@@ -557,8 +598,8 @@ class Engine(threading.Thread):
             self.frame_top = (top * 255).astype(np.uint8) if self.director.has_top else None
             self.features = f
         d = self.director
-        music = scr is None or source == "both"
-        self.vis_frames.append((now, vis, vis_top, f, d.hit, dict(
+        music = (scr is None or source == "both") and source != "midi"
+        self.vis_frames.append((now, vis, vis_top, f, max(d.hit, self.midi.blind, self.game.blind), dict(
             role=d.role if music else "", lift=d.lift, calm=d.calm or not d.profile().hits,
             seed=d.theme.seed if d.theme else 0, title=d.song_title, scene=d.scene_title(),
             roles=d._current_palette().roles, wave=self.capture.ring.latest(1536))))
@@ -597,6 +638,7 @@ class Engine(threading.Thread):
         self.screen.stop()
         self.pclights.stop()
         self.homelights.stop()
+        self.midi.stop()
         from . import fullsong
         fullsong.stop_all()
         a = self.analyzer
@@ -613,6 +655,7 @@ class Engine(threading.Thread):
                                           self.genre.tracker.online))
                 except Exception:
                     pass
+        self.learner.save_tones()
         self.learner.wait_saved()            # songs still being analysed: let them finish saving
         if self.capture:
             self.capture.close()

@@ -11,6 +11,7 @@ layout(binding = 4) uniform sampler2D bloom2;   // 1/8
 layout(binding = 5) uniform sampler2D bloom3;   // 1/16
 layout(binding = 6) uniform sampler2D bloom4;   // 1/32
 layout(binding = 7) uniform sampler2D titleTex; // song title, white on transparent
+layout(binding = 8) uniform sampler2D gameTex;  // the pad game: the middle of the picture, 1.2 x its height wide
 
 vec3 finish(vec3 c, vec2 uv) {
     vec2 v = (uv - 0.5) * vec2(1.0, 1.15);
@@ -66,6 +67,36 @@ void main() {
         if (t.x > 0.0 && t.x < 1.0 && t.y > 0.0 && t.y < 1.0) {
             vec4 tx = texture(titleTex, vec2(t.x, 1.0 - t.y));
             c = mix(c * (1.0 - 0.6 * tx.a * fx2.z), vec3(0.85), tx.r * tx.a * fx2.z);
+        }
+    }
+    // the pad game plays in front of the wall, and the wall plays along
+    if (wallfx3.w > 0.003) {
+        float w = wallfx3.w;
+        float gs = min(1.0, A / 1.2);                      // a narrow window: all of it, smaller
+        vec2 g = vec2((vUV.x - 0.5) * A / 1.2, 0.5 - vUV.y) / gs + 0.5;
+        c *= 1.0 - 0.25 * w;                               // the wall steps back a little
+        // a hit lights the wall around its pad: the wall's own tiles flare, the light runs outwards
+        vec2 hp = vec2(0.0, 872.0 / 1080.0);
+        float lit = 0.0;
+        for (int i = 0; i < 2; i++) {
+            vec4 hit = i == 0 ? gamefx : gamefx2;
+            if (hit.x < 0.8 && hit.z > 0.0) {
+                vec2 d = (g - vec2(hit.y, hp.y)) * vec2(1.2, 1.0);
+                float r = 0.10 + hit.x * 1.3;
+                lit += hit.z * exp(-hit.x * 5.5) * exp(-dot(d, d) / (r * r));
+            }
+        }
+        c *= 1.0 + 2.4 * lit * w;
+        c *= 1.0 + 0.45 * gamefx.w * w * exp(-tm.z * 4.0);  // show time: the whole wall beats with the song
+        if (g.x > 0.0 && g.x < 1.0 && g.y > 0.0 && g.y < 1.0) {
+            vec4 gx = texture(gameTex, g);                // premultiplied sRGB
+            vec3 lin = pow(gx.rgb / max(gx.a, 1e-4), vec3(2.2)) * gx.a * w;
+            // under the lanes the wall is only a dim glow, however bright it plays
+            vec3 dim = c * 0.35;
+            dim /= 1.0 + 3.0 * luma(dim);
+            c = mix(c, dim, min(1.0, gx.a * 1.5) * w);
+            gx.a *= w;
+            c = c * (1.0 - gx.a) + lin * (cfg.y > 0.5 ? 1.25 : 1.0);
         }
     }
     fragColor = vec4(finish(c, vUV), 1.0);
