@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
 # the packaged window and all its pages must load (a Qt Quick module that didn't get packaged shows up here);
 # the engine is not started, so no light is touched
-$test = Start-Process -FilePath "dist\RAVE\RAVE.exe" -ArgumentList "--selftest" -Wait -PassThru
+$test = Start-Process -FilePath "dist\RAVE\RAVE.exe" -ArgumentList "--selftest" -WindowStyle Hidden -Wait -PassThru
 if ($test.ExitCode -ne 0) { throw "RAVE.exe --selftest failed: $(Get-Content (Join-Path $env:TEMP 'rave-selftest.log') -Raw)" }
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

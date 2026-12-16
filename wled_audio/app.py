@@ -106,6 +106,8 @@ def selftest(app: QApplication) -> int:
 
     backend = None
     try:
+        from .downloads import tls_context
+        tls_context()  # fail the packaged self-test if the certificate bundle is missing
         setup(app)
         from .bridge import Backend
         backend = Backend(run=False)

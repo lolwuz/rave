@@ -77,6 +77,12 @@ Then:
 
 Needs Windows 10/11 and one or more [WLED](https://kno.wled.ge) strips on your network (realtime UDP on, which is the WLED default).
 
+### Updates
+
+If you're on 1.5.0 or earlier, install 1.5.1 or later once using the setup file. The installed app then checks GitHub for stable releases at startup and once a day while running. Change this or check manually under **Settings → About**. Source builds skip these checks.
+
+Choose **Update and restart** when you're ready to pause the lights. After you confirm, RAVE downloads the installer, checks its size and SHA-256 against the GitHub release, saves your settings and restarts in the same folder. Downloaded models stay in place. If a genre model download previously failed, retry it under **Settings → Genre model**.
+
 ## Run from source
 
 ```powershell
@@ -87,6 +93,8 @@ python RAVE.pyw
 Needs Python 3.13. For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
 
 To build the installer yourself: `pip install pyinstaller`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. The setup lands in `installer\Output\`.
+
+For the updater, publish a stable GitHub release tagged `vX.Y.Z` matching `wled_audio/__init__.py`, attach `RAVE-Setup-X.Y.Z.exe` and mark it as latest. RAVE requires the SHA-256 digest GitHub supplies for the uploaded asset.
 
 To try the show, choose **Music** in the title bar and open **Visualizer**. Pick a look to keep it on screen or turn on **Auto** to follow the sections of the song. **F11** opens fullscreen. Leave **Learn songs** on in Settings to recognise returning tracks by sound. Turn on **Song map** or press **M** in the visualizer to follow a learned song’s sections, colours, drops and playback position across the top of the picture.
 

@@ -112,5 +112,21 @@ PageView {
     SettingGroup {
         title: "About"
         SettingCard { glyph: "info"; title: "RAVE"; content: L.st_about }
+        SwitchCard {
+            visible: K.packaged
+            glyph: "sync"; title: "Automatically check for updates"
+            content: "Check GitHub at startup and daily while RAVE is running. You choose when to update."
+            key: "check_updates"
+        }
+        SettingCard {
+            visible: K.packaged
+            glyph: "download"; title: "App updates"; content: L.update_status
+            AppButton {
+                enabled: !L.update_busy
+                primary: L.update_version !== ""
+                text: primary ? "Update and restart" : "Check for updates"
+                onClicked: primary ? ApplicationWindow.window.askUpdate() : backend.checkUpdates()
+            }
+        }
     }
 }

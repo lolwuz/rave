@@ -42,6 +42,11 @@ ApplicationWindow {
         backend.setPage(tabOf[top] || top)       // the bridge only paints what the open tab shows
     }
     function confirm(title, text, action) { confirmDialog.ask(title, text, action) }
+    function askUpdate() {
+        confirm("Update to RAVE " + L.update_version + "?",
+                "RAVE will download " + L.update_mb + " MB, save your settings and restart. The lights will pause briefly.",
+                function() { backend.installUpdate() })
+    }
 
     onClosing: function(close) { close.accepted = backend.closing() }
     Component.onCompleted: {
@@ -106,6 +111,15 @@ ApplicationWindow {
             tips: K.powerTips
             current: L.power
             onPicked: function(key) { backend.setPower(key) }
+        }
+        AppButton {
+            anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
+            visible: L.update_version !== "" && x > power.x + power.width + 8
+            primary: true
+            glyph: "download"
+            enabled: !L.update_busy
+            text: L.update_busy ? L.update_status : "Update to " + L.update_version
+            onClicked: win.askUpdate()
         }
     }
 

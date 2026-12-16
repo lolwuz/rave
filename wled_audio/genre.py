@@ -14,10 +14,11 @@ import math
 import os
 import threading
 import time
-import urllib.request
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from .downloads import download
 
 MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
 MODEL_FILE = os.path.join(MODEL_DIR, "ast_audioset_q8.onnx")
@@ -201,6 +202,12 @@ def ast_input(wav16k: np.ndarray) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- classifier
+def _download_ast(progress):
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    download(LABEL_URL, LABEL_FILE)
+    download(MODEL_URL, MODEL_FILE, progress)
+
+
 class ASTModel:
     """Legacy general-audio model (AudioSet). Kept as a fallback."""
     def __init__(self):
@@ -255,15 +262,7 @@ class ASTModel:
         """Download the model in a background thread (from Hugging Face)."""
         def run():
             try:
-                os.makedirs(MODEL_DIR, exist_ok=True)
-                urllib.request.urlretrieve(LABEL_URL, LABEL_FILE)
-                tmp = MODEL_FILE + ".part"
-
-                def hook(blocks, bs, total):
-                    if total > 0:
-                        self.download_progress = min(1.0, blocks * bs / total)
-                urllib.request.urlretrieve(MODEL_URL, tmp, hook)
-                os.replace(tmp, MODEL_FILE)
+                _download_ast(lambda f: setattr(self, "download_progress", f))
                 self.download_progress = None
                 ok = self.load()
             except Exception as e:
@@ -428,19 +427,15 @@ class GenreClassifier:
         return False
 
     def download(self, kind: str | None = None, done_cb=None):
+        if self.downloading:
+            return
         kind = kind or self.backend
+        self.downloading = kind
 
         def run():
-            self.downloading = kind
             try:
                 if kind == "ast":
-                    m = ASTModel()
-                    m.download_progress = None
-                    os.makedirs(MODEL_DIR, exist_ok=True)
-                    urllib.request.urlretrieve(LABEL_URL, LABEL_FILE)
-                    urllib.request.urlretrieve(MODEL_URL, MODEL_FILE + ".part",
-                                               lambda b, bs, t: setattr(self, "download_progress", min(1.0, b * bs / t)) if t > 0 else None)
-                    os.replace(MODEL_FILE + ".part", MODEL_FILE)
+                    _download_ast(lambda f: setattr(self, "download_progress", f))
                 elif kind == "clap":
                     from .clap import ClapModel
                     ClapModel().download(lambda f: setattr(self, "download_progress", f))

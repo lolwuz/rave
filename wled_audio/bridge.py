@@ -17,6 +17,7 @@ The painted views (items.py) get their data straight from the timer here, at the
 each one needs, and only while they are on screen."""
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
@@ -26,7 +27,7 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices
 from PySide6.QtQml import QQmlPropertyMap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import __version__, items, style
+from . import __version__, items, style, updates
 from .audio import AudioCapture
 from .effects import EFFECTS
 from .engine import DEFAULTS, Engine, load_settings, save_settings
@@ -46,7 +47,7 @@ EDGE_KEYS = ["", "bottom", "top", "left", "right"]
 MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 # settings the pages use that have no entry in the engine's defaults
 EXTRA_DEFAULTS = {"vis_look": "arena", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
-                  "vis_display": "", "vis_song_map": False}
+                  "vis_display": "", "vis_song_map": False, "check_updates": True}
 _MISSING = object()
 # what drives the lights: the title bar and the tray menu
 POWER = (("music", "Music"), ("screen", "Screen"), ("both", "Screen + music"), ("midi", "MIDI"), ("off", "Off"))
@@ -67,6 +68,7 @@ def constants() -> dict:
     same = lambda names: _opts((n, n) for n in names)
     return {
         "version": __version__,
+        "packaged": bool(getattr(sys, "frozen", False)),
         "power": _opts(POWER),
         "powerTips": {"screen": "Ambient light from the bottom of your screen",
                       "both": "Screen colours that move with the music",
@@ -104,6 +106,9 @@ class Backend(QObject):
     toast = Signal(str, str, str, int)             # kind (success / info / warning / error), title, text, ms
     pickLights = Signal("QVariantList")            # the Home Assistant lights to choose from
     goto = Signal(str)                             # show this page
+    _checked = Signal(object, str)
+    _fetched = Signal(object, str)
+    _progress = Signal(int)
 
     def __init__(self, parent=None, run: bool = True):
         """run False: nothing is started and nothing is saved (the page tests use that)."""
@@ -131,7 +136,8 @@ class Backend(QObject):
         self._discover_auto = False
         self._ha_pick_wait = None          # lights_seq the picker waits to pass (it opens when they arrive)
         self._ha_asked = False             # Connect opened the picker by itself once this session
-        self._dl_started = False
+        self._release = None
+        self._update_busy = False
         self._shut = False
         self._quitting = False
 
@@ -167,6 +173,7 @@ class Backend(QObject):
             "vis_hdr": lambda v: self.vis.rebuild(),
             "vis_titles": lambda v: None,
             "vis_song_map": lambda v: None,
+            "check_updates": lambda v: self.save(),
             "game_sound": self.game.sound_changed,
             "game_sound_vol": lambda v: self.save(),
             "game_surge": self.game.surge_changed,
@@ -193,6 +200,15 @@ class Backend(QObject):
         self.ctl.pick("pads", 0)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
+        if run and self.K["packaged"]:
+            self._checked.connect(self._on_checked)
+            self._fetched.connect(self._on_fetched)
+            self._progress.connect(self._on_progress)
+            self.update_timer = QTimer(self)
+            self.update_timer.timeout.connect(self._auto_check)
+            self.update_timer.start(24 * 60 * 60 * 1000)
+            updates.clean_up()
+            QTimer.singleShot(5000, self._auto_check)
         if run:
             self.engine.start()
             self.timer.start(16)
@@ -525,11 +541,82 @@ class Backend(QObject):
     @Slot()
     def downloadModel(self):
         kind = self.settings.get("genre_model", "effnet")
-        self._dl_started = True
         self.live("st_dl_enabled", False)
         self.live("st_dl_bar", True)
         self.live("st_dl_value", 0)
         self.engine.genre.classifier.download(kind)
+
+    def _auto_check(self):
+        if self.settings["check_updates"] and not self._release:
+            self.checkUpdates()
+
+    @Slot()
+    def checkUpdates(self):
+        if self._shut or not self.run or not self.K["packaged"] or self._update_busy:
+            return
+        self._update_busy = True
+        self.live("update_busy", True)
+        self.live("update_status", "Checking GitHub for updates…")
+
+        def worker():
+            try:
+                release = updates.check()
+            except Exception:
+                self._checked.emit(None, "Couldn’t check GitHub for updates. Please retry later.")
+            else:
+                self._checked.emit(release, "")
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(object, str)
+    def _on_checked(self, release, error):
+        self._release = release
+        self._update_busy = False
+        self.live("update_busy", False)
+        self.live("update_version", release.version if release else "")
+        if release:
+            self.live("update_mb", round(release.size / 1e6))
+            self.live("update_status", f"RAVE {release.version} is available ({release.size / 1e6:.0f} MB).")
+        else:
+            self.live("update_status", error or "RAVE is up to date.")
+
+    @Slot()
+    def installUpdate(self):
+        release = self._release
+        if self._shut or not release or self._update_busy:
+            return
+        self._update_busy = True
+        self.live("update_busy", True)
+        self._on_progress(0)
+
+        def worker():
+            try:
+                path = updates.fetch(release, lambda f: self._progress.emit(int(100 * f)))
+            except Exception:
+                self._fetched.emit(None, "Update download or verification failed. Please retry.")
+            else:
+                self._fetched.emit(path, "")
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int)
+    def _on_progress(self, percent):
+        self.live("update_status", f"Downloading RAVE {self._release.version}… {percent}%")
+
+    @Slot(object, str)
+    def _on_fetched(self, path, error):
+        if self._shut:
+            return
+        if path:
+            try:
+                updates.launch(path)
+            except OSError:
+                error = "Couldn’t start the installer. Please retry."
+            else:
+                self.quit_app()
+                return
+        self._update_busy = False
+        self.live("update_busy", False)
+        self.live("update_status", error)
+        self.toast.emit("error", "RAVE update", error, 5000)
 
     @Slot(result=int)
     def learnedCount(self) -> int:
@@ -923,11 +1010,10 @@ class Backend(QObject):
         prog = c.download_progress
         want = self.settings.get("genre_model", "effnet")
         if prog is not None or c.downloading:
-            self._dl_started = False
             L("st_dl_bar", True)
             L("st_dl_value", int((prog or 0) * 100))
             L("st_model", f"Downloading {c.downloading or want}… {(prog or 0):.0%}")
-        elif not self._dl_started:
+        else:
             L("st_dl_bar", False)
             missing = not c.present(want)
             if missing:
@@ -957,6 +1043,7 @@ class Backend(QObject):
 
 # what the pages show before the first refresh
 LIVE_DEFAULTS = {
+    "update_version": "", "update_mb": 0, "update_busy": False, "update_status": "Check GitHub for a newer version of RAVE.",
     "power": "screen",
     "h_music": False, "h_name": "Waiting for music…", "h_sub": "", "h_scene": "", "h_learn": "",
     "h_learn_state": "info", "h_bpm": "— BPM", "h_sec": "", "h_levels": "", "h_fx": "", "h_fx_desc": "",

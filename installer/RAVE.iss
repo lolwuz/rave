@@ -49,6 +49,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\OpenRGB.msi"" /passive"; StatusMsg: "Installing OpenRGB…"; Tasks: openrgb; Check: OpenRGBDownloaded; Flags: shellexec waituntilterminated; Verb: "runas"
 Filename: "{app}\RAVE.exe"; Description: "Start RAVE"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\RAVE.exe"; Flags: nowait; Check: IsAppUpdate
 
 [UninstallDelete]
 ; AI models RAVE downloaded after install
@@ -57,6 +58,37 @@ Type: filesandordirs; Name: "{app}\_internal\models"
 [Code]
 var
   DownloadPage: TDownloadWizardPage;
+
+function IsAppUpdate: Boolean;
+begin
+  Result := WizardSilent and (StrToIntDef(ExpandConstant('{param:RAVEUPDATE|0}'), 0) > 0);
+end;
+
+function OpenProcess(Access: Cardinal; Inherit: Boolean; PID: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function InitializeSetup: Boolean;
+var
+  Process: THandle;
+begin
+  Result := True;
+  if IsAppUpdate then
+  begin
+    { Give RAVE time to save its settings and songs and unlock its DLLs. }
+    Process := OpenProcess($00100000, False, StrToInt(ExpandConstant('{param:RAVEUPDATE}')));
+    if Process <> 0 then
+    begin
+      Result := WaitForSingleObject(Process, 60000) = 0;
+      CloseHandle(Process);
+      if not Result then
+        MsgBox('RAVE is still running. Please close it and retry the update.', mbError, MB_OK);
+    end;
+  end;
+end;
 
 procedure InitializeWizard;
 begin

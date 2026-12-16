@@ -1,5 +1,6 @@
 numpy>=1.26
 scipy>=1.11
+certifi>=2024.7.4            # public certificate authorities for model and app downloads
 pyaudiowpatch>=0.2.12        # WASAPI loopback capture (what the PC plays)
 onnxruntime-directml>=1.20   # or plain onnxruntime; runs the genre models
 PySide6>=6.8                 # the UI: Qt Quick (QML) pages, Qt's own Windows 11 style

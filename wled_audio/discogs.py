@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import os
 import threading
-import urllib.request
 
 import numpy as np
+
+from .downloads import download
 
 MODEL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
 BASE = "https://essentia.upf.edu/models/feature-extractors/"
@@ -57,9 +58,8 @@ class MoodHeads:
             if os.path.exists(onnx) and os.path.exists(meta):
                 continue
             url = f"{HEAD_BASE}{h}/{h}-discogs-effnet-1"
-            urllib.request.urlretrieve(url + ".json", meta)
-            urllib.request.urlretrieve(url + ".onnx", onnx + ".part")
-            os.replace(onnx + ".part", onnx)
+            download(url + ".json", meta)
+            download(url + ".onnx", onnx)
 
     def load(self):
         import onnxruntime as ort
@@ -228,14 +228,8 @@ class DiscogsModel:
 
     def download(self, progress_cb=None):
         os.makedirs(MODEL_DIR, exist_ok=True)
-        urllib.request.urlretrieve(self.spec["url"] + ".json", self.meta_path)
-        tmp = self.path + ".part"
-
-        def hook(blocks, bs, total):
-            if total > 0 and progress_cb:
-                progress_cb(min(1.0, blocks * bs / total))
-        urllib.request.urlretrieve(self.spec["url"] + ".onnx", tmp, hook)
-        os.replace(tmp, self.path)
+        download(self.spec["url"] + ".json", self.meta_path)
+        download(self.spec["url"] + ".onnx", self.path, progress_cb)
         if self.kind == "effnet":
             try:
                 MoodHeads().download()
