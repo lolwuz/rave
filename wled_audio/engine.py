@@ -197,10 +197,18 @@ class Engine(threading.Thread):
         if self.capture is None:
             self.capture = AudioCapture()
         self.capture.start(device)
-        self.analyzer = Analyzer(self.capture.rate)
-        self.analyzer.sensitivity = self.s["sensitivity"]
+        old = self.analyzer
+        current = Analyzer(self.capture.rate)
+        current.sensitivity = self.s["sensitivity"]
         self._counter = self.capture.ring.written
-        self.genre.tracker.song_changed()
+        tr = self.genre.tracker
+        if old is not None:
+            self.learner.finish_song(old, tr.song_results, old.bass_idx, old.treble_idx, tr.online)
+            self.learner.rebind(current)
+        self.analyzer = current
+        tr.song_changed()
+        if self.learner.song is not None:
+            self._use_learned()
         self.status = f"Listening to {device.name.replace(' [Loopback]', '')}"
 
     def set_hosts(self, hosts: str, cb=None):
@@ -269,6 +277,7 @@ class Engine(threading.Thread):
             self.learner.finish_song(a, tr.song_results, a.bass_idx, a.treble_idx, tr.online)
             a.new_song()
         self._song_key = key
+        self._delay.clear()
         self.genre.tracker.song_changed()
         self.director.new_song(key, title)
         if key and self._cover_last[0] == key:          # the same song again: its cover is known
@@ -442,18 +451,28 @@ class Engine(threading.Thread):
         self._pan += (float(np.clip((raw - self._pan_slow) * 2.5, -1.0, 1.0)) - self._pan) * min(1.0, dt / 0.08)
         f.pan = self._pan
 
-        # song learning: record / sync / play the learned map slightly ahead of time
+        # Song learning supplies timing and structure alongside the live audio.
         np_ = self.nowplaying
-        same = bool(np_.text) and np_.text.lower().strip() == self.learner.key
+        same = bool(np_.text) and not self.learner.recognized_title and np_.text.lower().strip() == self.learner.key
         media_pos = np_.position() if same else None
         playing = np_.playing if same else not f.silent
         self.learner.check_recording(media_pos, playing)
         self.learner.tick(now, a.oenv, media_pos, playing, a.raw_ring, a.silent_count)
+        if self.s.get("learn_songs", True) and self.s.get("source", "music") in ("music", "both"):
+            matched = self.learner.recognize(now, a.oenv, a.raw_ring, np_.text, not f.silent, a)
+            if matched is not None:
+                # The learner has already anchored its clock to the audio. Starting the
+                # song again here would discard that lock and the live rhythm estimate.
+                self._song_key, title = matched
+                self.genre.tracker.song_changed()
+                self.director.new_song(self._song_key, title)
+                self._use_learned()
+                media_pos = None
         lead = self.compute_lead()
         a.lead_s = max(0.0, lead)
         if self.s.get("source", "music") != "screen":
-            f = self.learner.features(f, now, dt, lead, (a.bass_idx, a.mid_idx, a.treble_idx))
-            if f.learned and f.downbeat:
+            f = self.learner.features(f, now, dt, a.lead_s)
+            if f.mapped_grid and f.downbeat:
                 a.align_downbeat()          # the live tracker keeps the map's "1" after it ends
 
         # silence bookkeeping and song-change detection by gaps
@@ -548,27 +567,43 @@ class Engine(threading.Thread):
             return x
 
         img, top = post(img), post(top)
-        out = {"main": self._quantize(img, 0), "top": self._quantize(top, 1),
+        out = {"rgb": img, "rgb_top": top,
+               "main": self._quantize(img, 0), "top": self._quantize(top, 1),
                "back": self._quantize(post(back), 2) if back is not None else None}
         for h, x in sides.items():
             out["s:" + h] = self._quantize(post(x), "s:" + h)
         if scr is not None:
             out["screen"] = True
 
-        # optional delay so the light lines up with laggy (wireless) speakers
-        # the learned show is already shifted; live mode can only delay (never predict) except beats
-        delay = 0.0 if (source in ("screen", "midi") or f.learned) else max(0.0, -lead)
+        d = self.director
+        music = (scr is None or source == "both") and source != "midi"
+        show = dict(role=d.role if music else "", lift=d.lift, calm=d.calm or not d.profile().hits,
+                    audio_driven=source == "music" and not self.midi.active and not self.game.on
+                                 and not (idle_look and mode == "idle"),
+                    seed=d.theme.seed if d.theme else 0, title=d.song_title, scene=d.scene_title(),
+                    genre=d.genre, music=music, strobe=d.strobe_ok, build=d.build if music else 0.0,
+                    breath=d.breath if music else 0.0, impact=d.impact if music else 0.0,
+                    roles=d._current_palette().roles, wave=self.capture.ring.latest(1536))
+        picture = (vis, vis_top, f, max(d.hit, self.midi.blind, self.game.blind), show)
+        # With slow speakers, delay the whole frame once. Keep the waveform,
+        # live drums, lights and preview together as the song goes in/out of sync.
+        delay = 0.0 if source in ("screen", "midi") else max(0.0, -lead)
         if delay <= 0:
             frame = out
             self._delay.clear()
+            self.vis_frames.append((now, *picture))
         else:
-            self._delay.append((now, out))
+            self._delay.append((now, out, picture))
             frame = None
             while self._delay and now - self._delay[0][0] >= delay:
-                frame = self._delay.popleft()[1]
+                stamp, frame, delayed = self._delay.popleft()
+                self.vis_frames.append((stamp + delay, *delayed))
             if frame is None:
-                frame = getattr(self, "_last_frame", out)
+                frame = getattr(self, "_last_frame", None)
+            if frame is None:  # no previous light to hold during the initial delay
+                frame = {k: np.zeros_like(v) if isinstance(v, np.ndarray) else v for k, v in out.items()}
         self._last_frame = frame
+        img, top = frame["rgb"], frame["rgb_top"]
 
         handback = idle_look and mode == "handback" and silent_for > 3.0
         self.sending = bool(self.s["streaming"]) and not handback
@@ -597,12 +632,6 @@ class Engine(threading.Thread):
             self.frame = (img * 255).astype(np.uint8)   # preview: perceptual, before gamma
             self.frame_top = (top * 255).astype(np.uint8) if self.director.has_top else None
             self.features = f
-        d = self.director
-        music = (scr is None or source == "both") and source != "midi"
-        self.vis_frames.append((now, vis, vis_top, f, max(d.hit, self.midi.blind, self.game.blind), dict(
-            role=d.role if music else "", lift=d.lift, calm=d.calm or not d.profile().hits,
-            seed=d.theme.seed if d.theme else 0, title=d.song_title, scene=d.scene_title(),
-            roles=d._current_palette().roles, wave=self.capture.ring.latest(1536))))
 
     def _quantize(self, x: np.ndarray, key: int) -> np.ndarray:
         """Perceptual 0..1 -> 8-bit LED values (gamma 2.2) with temporal dithering: dim

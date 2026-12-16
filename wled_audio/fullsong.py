@@ -150,7 +150,9 @@ def _version_ok(want: str, got: str) -> bool:
 
 def _title_ok(want: str, got: str) -> bool:
     w, g = _norm(want), _norm(got)
-    return bool(w) and (w in g or g in w)
+    # A result can include the channel or artist, but short titles such
+    # as "Go" must not match part of an unrelated word like "Gone".
+    return bool(w and g) and f" {w} " in f" {g} "
 
 
 def _artist_ok(artist: str, info: dict) -> bool:

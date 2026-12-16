@@ -95,6 +95,13 @@ class Song:
         f.chroma = chroma
         if self.learned:
             f.learned, f.role = True, role
+            for j, (a, b, _) in enumerate(self.parts):
+                if a <= t < b:
+                    f.part_left, f.part_len = b - t, b - a
+                    if j + 1 < len(self.parts):
+                        x, y, f.next_role = self.parts[j + 1]
+                        f.next_len = y - x
+                    break
             f.drop_in = nxt[0] - t if nxt else -1.0
             f.kick_in = until(1.0) if drums else -1.0
             f.snare_in = until(2.0, 1.0) if drums else -1.0

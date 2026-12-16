@@ -17,6 +17,7 @@ import io
 import json
 import math
 import os
+import re
 import threading
 import urllib.parse
 import urllib.request
@@ -25,6 +26,7 @@ import zlib
 import numpy as np
 
 from .analysis import HOP_RATE, Analyzer
+from .learn import LearnedSong
 
 CACHE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "previews")
 UA = {"User-Agent": "RAVE-LightShow/1.1 (WLED music light show)", "Accept": "application/json"}
@@ -36,20 +38,40 @@ def _get(url: str, binary=False):
         return r.read() if binary else json.load(r)
 
 
+def _same_release(artist: str, title: str, got_artist: str, got_title: str) -> bool:
+    """The loose search often returns a popular cover, a similarly named
+    song or the original instead of a requested remix. Verify both fields
+    before letting a preview set the tempo or validate a whole recording."""
+    from .fullsong import _norm, _version_ok
+    from .nowplaying import _alnum
+    if not (_version_ok(title, got_title) and _version_ok(got_title, title)):
+        return False
+    if not _norm(title) or _alnum(_norm(title)) != _alnum(_norm(got_title)):
+        return False
+
+    def credits(s):
+        primary = re.split(r",\s+|\s+(?:&|x|feat\.?|ft\.?|with)\s+", s or "", maxsplit=1, flags=re.I)[0]
+        return {_alnum(s), _alnum(primary)} - {""}
+
+    return bool(credits(artist) & credits(got_artist))
+
+
 def fetch_preview(artist: str, title: str) -> tuple[np.ndarray, dict] | None:
     """(mono float32 audio at 48 kHz, info) for the song's 30 s preview, cached."""
-    from .fullsong import _version_ok
     key = f"{artist}|{title}".lower()
     base = os.path.join(CACHE, f"{zlib.crc32(key.encode('utf-8')):08x}")
     if os.path.exists(base + ".npy") and os.path.exists(base + ".json"):
-        info = json.load(open(base + ".json", encoding="utf-8"))
-        # (a preview cached before live / remix versions were skipped is fetched again)
-        if not info.get("ok") or _version_ok(title, info.get("title") or ""):
+        with open(base + ".json", encoding="utf-8") as f:
+            info = json.load(f)
+        if not info.get("ok") or _same_release(artist, title, info.get("artist"), info.get("title")):
             return (np.load(base + ".npy") if info.get("ok") else None), info
     # the song as released: not a live take, remix or cover the title doesn't ask for (Deezer's
     # first hit for "Rammstein Zeig dich" was "Zeig dich (Live in Mexico City)", and the album
     # recording was then rejected for not containing that preview)
-    pick = lambda res: [d for d in (res.get("data") or []) if _version_ok(title, d.get("title") or "")]
+    def pick(res):
+        return [d for d in (res.get("data") or [])
+                if _same_release(artist, title, (d.get("artist") or {}).get("name"), d.get("title"))]
+
     q = urllib.parse.quote(f'artist:"{artist}" track:"{title}"')
     data = pick(_get(f"https://api.deezer.com/search?q={q}"))
     if not data:                                     # looser search as a fallback
@@ -68,7 +90,8 @@ def fetch_preview(artist: str, title: str) -> tuple[np.ndarray, dict] | None:
     os.makedirs(CACHE, exist_ok=True)
     if audio is not None:
         np.save(base + ".npy", audio.astype(np.float32))
-    json.dump(info, open(base + ".json", "w", encoding="utf-8"))
+    with open(base + ".json", "w", encoding="utf-8") as f:
+        json.dump(info, f)
     return audio, info
 
 
@@ -118,9 +141,9 @@ def analyse_preview(audio48: np.ndarray, info: dict, classifier=None) -> dict:
     return dict(song=PreviewSong(res, info), genre=genre, bpm=res["meta"]["bpm"])
 
 
-class PreviewSong:
+class PreviewSong(LearnedSong):
     """A 30 s learned fragment whose place in the song is found while it plays.
-    Duck-types LearnedSong for SongSync / SongLearner.features once positioned."""
+    Shares section and timing lookups with full learned songs once positioned."""
 
     def __init__(self, result: dict, info: dict):
         a, m = result["arrays"], result["meta"]
@@ -192,18 +215,19 @@ class PreviewSong:
         self.downbeats = self._downbeats + p
         self.drops = self._drops + p
         self.accents = self._accents + p
-        # a preview is almost always the hook: light it as the chorus (drops kept where found)
-        self.sections = [(p, self.end, "chorus")]
+        # A featureless excerpt is usually the hook. Keep real changes in the
+        # clip so a build can lead into the drop, including its countdown.
+        self.sections = [(p + a, p + b, role) for a, b, role in self.meta.get("sections", [])]
+        if not self.sections or all(role == "verse" for _, _, role in self.sections):
+            self.sections = [(p, self.end, "chorus")]
         self.movements = []
 
     def covers(self, t: float) -> bool:
         return self.pos0 is not None and self.pos0 <= t < self.end - 0.05
 
-    def role_at(self, t: float):
-        return "chorus", t - (self.pos0 or 0.0)
-
-    def movement_at(self, t: float):
-        return -1, 0.0
+    def peak_at(self, t: float):
+        # A fragment cannot tell whether this is the song's final chorus.
+        return 0, 0
 
 
 class PreviewWorker(threading.Thread):

@@ -23,7 +23,8 @@
 
 - **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
 - **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
-- **Learns songs.** After one listen it knows the beat grid, bar lines, structure and colour movements (beats and bars by the **Beat This!** model), and plays them **ahead of time**, so drops land on the beat.
+- **Learns songs and keeps listening.** RAVE uses the saved arrangement and **Beat This!** grid to prepare colours, builds and drops. The sound playing now drives the spectrum, dynamics and drum fills. If the timing drifts, the show follows the live beat while it finds its place again.
+- **Recognises returning songs by ear.** If the player gives no title or an unreliable one, RAVE checks the rhythm and 24 frequency bands against your learned songs on this PC. It waits for two matches that agree on the track and its position.
 - **Wears the album cover.** A song's lights take the colours of its cover art, so the room matches what's on screen.
 - **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
 - **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
@@ -33,10 +34,10 @@
 - **The whole house joins in.** Hue, IKEA, WiZ and every other light in **Home Assistant** take the show's colours room by room and swell with the song (or go dark), and get their own state back afterwards.
 - **Play the lights yourself.** A MIDI controller (made for the Akai MPK mini Plus) plays on top of the show: pads play effects made for the hand (blinders, strobes, CO2 jets, fireworks, a shockwave, a riser you wind up and let go) or pick a look, knobs turn brightness, hue and more, the keys are a light piano, and the hits you record come back by themselves the next time the song plays. **Play › Controller** shows what every pad, knob and key does.
 - **Play the song on the pads.** **Play › Pad game** turns a learned song into a game: its kicks, snares and hi-hats fall as notes over the light wall, four lanes for four pads, with long notes to hold where the music rings on and double notes on its biggest hits. Hit them on time for score, runs and a grade; the strip flashes with every hit, a good run fills a meter that fires *show time* (double points, the lights turned up), and the wall plays along with how you play. You hear what you play (the tune's own notes on keys, guitar, synth or bass, drum hits as drums), and the music itself dips when you miss. Also as a drum kit, on the keys, or two players against each other.
-- **GPU visualizer.** A Direct3D view of the light show for a second screen or full screen, in 10 looks: stage haze, light wall, tunnel, liquid, curtain, light floor, LED EQ, hive, scope (the sound as a line of light) and sparks (kicks and snares throw bursts). It follows the song like the lights do, and **Auto** picks a look per song and changes it on drops. The **light wall** plays a show of its own: 16 tile patterns, lit by the strip's light on a dark wall, that return more intense through the song, wind up in a build-up and burst out on the drop.
+- **GPU visualizer.** Twelve Direct3D looks react to bass, percussion and new notes, even when the song has a saved show. **Prism** sends the kick through seven triangular lighting trusses. **Arena** surrounds a circular spectrum with moving heads, banks of LEDs and a reflective floor. The stage closes in during a build and opens on the drop. **Auto** blends moving scenes on the beat, brings back the chorus look and cuts straight to the drop. Try **LED EQ** for a skyline that follows the spectrum, **Sparks** for paired fountains and aerial bursts, or **Light wall** for a room of LEDs with 16 patterns. **Stage haze** focuses beams on a rotating crystal, **Tunnel** banks through steel arches and **Liquid** pulls streams of ink into a whirlpool. Curtain, Light floor, Hive and Scope round out the set.
 
 <p align="center">
-  <img src="docs/visualizer.png" alt="GPU visualizer, stage haze look" width="49%">
+  <img src="docs/looks.jpg" alt="Stage haze, Liquid, Tunnel and Light floor rendered during the same song" width="49%">
   <img src="docs/screen.png" alt="Screen / ambient light settings" width="49%">
 </p>
 
@@ -86,6 +87,12 @@ python RAVE.pyw
 Needs Python 3.13. For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
 
 To build the installer yourself: `pip install pyinstaller`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. The setup lands in `installer\Output\`.
+
+To try the show, choose **Music** in the title bar and open **Visualizer**. Pick a look to keep it on screen or turn on **Auto** to follow the sections of the song. **F11** opens fullscreen. Leave **Learn songs** on in Settings to recognise returning tracks by sound.
+
+## Check the show
+
+Run `python -m unittest discover` for the audio, recognition and timing tests. Run `python tools/render_show.py --check` to exercise the effects without connected LEDs. On a Direct3D 11 PC, `python tools/render_vis.py --check` renders all twelve looks during a verse, build, drop and chorus to `vis.png`. It checks for blank frames, excessive clipping and scenes that fail to change.
 
 ## More
 

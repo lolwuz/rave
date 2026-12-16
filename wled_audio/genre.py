@@ -541,6 +541,9 @@ class GenreTracker:
     ONLINE_WEIGHT = 0.75     # how much the online genre (what the artist *is*) counts vs what the AI hears
 
     def song_changed(self):
+        # A learned result tells the worker to skip inference. Carrying it into
+        # the next song silenced recognition and blended in the last track's mood.
+        self.result = GenreResult()
         self.smoothed = None
         self.pending = None
         self.song_start = time.time()
@@ -662,7 +665,12 @@ class GenreWorker(threading.Thread):
             self._want = None
             # check often at the start of a song, then relax once the style is settled
             age = time.time() - self.tracker.song_start
-            time.sleep(self.interval if age < 40 else self.interval * 2.5)
+            start = self.tracker.song_start
+            due = start + 3.05 if age < 3 else time.time() + (self.interval if age < 40 else self.interval * 2.5)
+            while self.running and start == self.tracker.song_start and time.time() < due:
+                time.sleep(min(0.25, max(0.0, due - time.time())))
+            if not self.running or start != self.tracker.song_start:
+                continue
             try:
                 self.step()
             except Exception as e:  # never let classification kill the app
@@ -677,7 +685,8 @@ class GenreWorker(threading.Thread):
         if self.tracker.result.source == "learned":   # learned song: style already known
             return
         rate = eng.capture.rate
-        since_song = time.time() - self.tracker.song_start
+        start = self.tracker.song_start
+        since_song = time.time() - start
         win = self.classifier.window_seconds if self.classifier.available else 10.24
         secs = max(3.0, min(win, since_song))
         if since_song < 3.0:
@@ -701,4 +710,6 @@ class GenreWorker(threading.Thread):
                             source="heuristic", updated=time.time())
             st = eng.analyzer.stat
             r.energy = float(np.clip((st["onset_rate"] - 3) / 3, -1, 1))
-        self.tracker.update(r)
+        # A track change or a full-song map may have arrived during inference.
+        if self.tracker.song_start == start and self.tracker.result.source != "learned":
+            self.tracker.update(r)

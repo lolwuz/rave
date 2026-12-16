@@ -9,6 +9,7 @@ bass at the middle, highs towards the ends.
 from __future__ import annotations
 
 import math
+import zlib
 
 import numpy as np
 
@@ -25,6 +26,20 @@ def gauss(x: np.ndarray, mu: float, sigma: float) -> np.ndarray:
 def ease_out(p: float) -> float:
     """Fast start, soft landing: motion that 'kicks' on the beat and settles before the next."""
     return 1.0 - (1.0 - p) ** 3
+
+
+def build_progress(f: Features) -> float:
+    """The tension of a build. On a map, land at the end of *this* part. Live, keep some
+    headroom even after four bars so a longer roll still has somewhere to go."""
+    if f.section != "build":
+        return 0.0
+    age = max(0.0, f.section_age)
+    if f.learned:
+        left = f.part_left if f.part_left >= 0 else f.drop_in
+        if left >= 0:
+            return age / max(0.001, age + left)
+    period = f.beat_period if f.beat_locked else 0.5
+    return 1.0 - math.exp(-age / (8 * period))
 
 
 _NOISE = np.random.default_rng(7).random((256, 256)).astype(np.float32)
@@ -72,6 +87,8 @@ class Effect:
         self.rot = 0                                        # colour-role rotation (steps on long parts)
         self.pan = 0.0                                      # stereo balance right now (-1 left .. 1 right)
         self.seed = int(RNG.integers(1 << 30))
+        self._cue_id = zlib.crc32(self.name.encode())
+        self._pattern_bar = 0
         self._prev = None
         self.setup()
 
@@ -85,9 +102,14 @@ class Effect:
         self.ts = float(np.clip(f.beat_period / 0.5, 0.6, 1.6)) if f.beat_conf >= 0.2 else 1.0
         self.rot = int(ctx.get("rot", 0))
         self.pan = float(ctx.get("pan", 0.0))
-        if f.downbeat:
+        if f.downbeat and f.beat_locked and not f.silent:
             self.bars += 1
             self.swell = 1.0
+        # A returning chorus repeats its chase even when another effect played between
+        # visits. Standalone effects still have their own clock and random seed.
+        self._pattern_bar = ctx.get("bar", max(0, self.bars - 1))
+        if "seed" in ctx:
+            self.seed = ctx["seed"] ^ self._cue_id
         self.swell *= math.exp(-dt / max(0.4, 2.5 * f.beat_period))
         out = self.draw(f, dt, pal, ctx)
         if self.release > 0:
@@ -110,7 +132,8 @@ class Effect:
         """Random numbers for this beat of the phrase. The same beat of bar 1 and bar 5 gets
         the same numbers, and every 8 bars a new set starts: positions and colours repeat
         like a programmed chase instead of being rolled anew on every hit."""
-        return np.random.default_rng((self.seed, self.bars // 8, self.bars % 4, self.bar_beat, salt))
+        bar = self._pattern_bar
+        return np.random.default_rng((self.seed, bar // 8, bar % 4, self.bar_beat, salt))
 
     def scatter(self, k: int = 1) -> np.ndarray:
         """k random positions (0..1) that lean to the side the sound is on."""
@@ -125,6 +148,15 @@ class Effect:
         """Beat clock with an eased step per beat: patterns jump forward on the beat."""
         b = self.beat_pos * rate
         return math.floor(b) + ease_out(b - math.floor(b))
+
+    def bar_position(self, f: Features, ctx: dict) -> float:
+        """Bars into this cue. Returning parts repeat their moves from the first
+        bar line even if beat zero was a pickup. Drift slowly without a pulse."""
+        if not f.beat_locked:
+            return self.t / 3.5
+        if "bar" not in ctx:
+            return self.beat_pos / 4
+        return self._pattern_bar + (f.bar_beat + f.beat_phase) / ctx.get("meter", 4)
 
     def dot(self, pos, width_leds: float = 1.0) -> np.ndarray:
         """A soft dot at `pos` (0..1) at least ~1 LED wide, so it glides between LEDs
@@ -681,23 +713,36 @@ class Plasma(Effect):
 class Riser(Effect):
     name = "Riser"
     energy = 0.7
-    description = "Build-ups: the strip fills towards the centre and flickers faster"
+    description = "Twin fronts of light close in, chased by a beat-synced snare roll"
+
+    def setup(self):
+        self.roll = 0.0
 
     def draw(self, f, dt, pal, ctx):
-        if f.section != "build":
-            prog = 0.5
-        elif f.drop_in > 0:                  # learned song: the build is full exactly at the drop
-            prog = f.section_age / (f.section_age + f.drop_in)
-        else:                                # live: a build usually runs about 4 bars
-            prog = min(1.0, f.section_age / (16 * f.beat_period))
-        fill = np.clip((self.d - (1 - prog)) * 8, 0, 1)
-        # the flicker rides the beat grid and doubles as the build climbs: quarters, eighths,
-        # sixteenths (a snare roll in light), deeper towards the end
-        sub = (1, 2, 4, 4)[min(3, int(prog * 4))] if f.beat_period >= 0.3 else 2
-        depth = 0.3 + 0.25 * prog
-        flick = 1.0 - depth * (((self.beat_pos * sub) % 1.0) > 0.5)
-        col = pal(0.2 + prog * 0.6 + ctx["shift"]) * (1 - prog * 0.5) + prog * 0.5
-        return col[None, :] * (fill * flick * (0.4 + 0.6 * f.volume))[:, None]
+        prog = 0.5
+        if f.section == "build":
+            prog = ctx["build"] if "build" in ctx else build_progress(f)
+        edge = 0.94 * (1 - prog)
+        fill = np.clip((self.d - edge) * 9 + 0.45, 0, 1)
+        core = gauss(self.d, edge, max(1.7 * self.px, 0.045 - 0.023 * prog))
+        # Accelerate the moving highlights, keeping the body of light continuous. Crossfade
+        # divisions rather than jumping a pattern in the middle of a beat.
+        phase = self.d * 3.0 + (self.beat_pos if f.beat_locked else self.t * 0.7)
+        rolls = np.cos(2 * np.pi * phase) * 0.5 + 0.5
+        for sub, start in ((2, 0.3), (4, 0.7)):
+            blend = min(1.0, max(0.0, (prog - start) * 7))
+            if blend and f.beat_locked and (sub == 2 or f.beat_period >= 0.32):
+                rolls += blend * (0.5 + 0.5 * np.cos(2 * np.pi * phase * sub) - rolls)
+        # A real snare snaps the leading edges into focus, even on a triplet or
+        # an accelerating fill between the regular divisions above.
+        self.roll *= self.fall(dt, 0.11)
+        if f.snare or f.hihat:
+            self.roll = max(self.roll, 1.0 if f.snare else 0.4)
+        level = (0.32 + 0.35 * f.volume + 0.2 * prog) * (0.50 + 0.50 * rolls ** 2)
+        col = pal(ctx["shift"] + 0.32 * self.d + 0.22 * prog)
+        tip = self.role(pal, 2) * (0.9 - 0.3 * prog) + (0.1 + 0.3 * prog)
+        rim = core * (0.48 + 0.32 * prog + 0.20 * self.roll)
+        return np.maximum(col * (fill * level)[:, None], tip * rim[:, None])
 
 
 class TheaterChase(Effect):
@@ -730,23 +775,30 @@ class Spotlights(Effect):
     description = "Moving-head spots sweep across and swing with the bar"
 
     def setup(self):
-        self.k = 3
-        self.ph = RNG.random(self.k) * 6.28
+        self.positions = [0.2, 0.5, 0.8]
         self.flash = 0.0
 
     def draw(self, f, dt, pal, ctx):
         if f.pulse:
             self.flash = 1.0
         self.flash *= self.fall(dt, 0.15)
-        bar = (f.beat_count + f.beat_phase) / 4.0 * ctx["speed"]
+        bar = self.bar_position(f, ctx) * ctx["speed"]
+        # One pair follows the bass, the third follows the middle register.
+        # Their paths meet again at the head of every four-bar phrase.
+        angle = math.pi * (bar + (self.seed % 8) * 0.25)
+        reach = 0.29 + 0.12 * ctx.get("open", 1.0)
+        sweep = reach * math.sin(angle)
+        lead = 0.33 * math.cos(angle / 2)
+        targets = (0.5 - sweep, 0.5 + sweep, 0.5 + lead)
         out = pal(self.u * 0.2 + ctx["shift"]) * 0.025
-        w = 0.05 + 0.04 * f.bass
-        amp = 0.45 + 0.35 * f.volume + 0.2 * self.flash
-        for i in range(self.k):
-            pos = 0.5 + 0.42 * math.sin(2 * math.pi * bar * (0.5 + 0.17 * i) + self.ph[i])
-            beam = gauss(self.u, pos, w) ** 1.5
-            out = out + self.role(pal, i)[None, :] * (beam * amp)[:, None]
-        return np.clip(out, 0, 1)
+        follow = 1 - math.exp(-dt / (0.08 * self.ts))
+        for i, target in enumerate(targets):
+            self.positions[i] += (target - self.positions[i]) * follow
+            width = 0.045 + 0.025 * (f.mid if i == 2 else f.bass)
+            beam = gauss(self.u, self.positions[i], max(self.px, width))
+            amp = 0.38 + 0.27 * f.volume + (0.35 * f.mid if i == 2 else 0.30 * self.flash)
+            out += (1 - out) * self.role(pal, i) * (beam * amp)[:, None]
+        return out
 
 
 class Lasers(Effect):
@@ -831,22 +883,34 @@ class Fireworks(Effect):
         self.aimed = -1.0
 
     def draw(self, f, dt, pal, ctx):
-        # a learned song knows when the next snare lands: the rocket leaves early and bursts
-        # exactly on it. Live, the rocket leaves on the snare and bursts a moment later.
+        # A prediction is relative to this frame. Only rockets already in flight
+        # have travelled during dt.
+        for r in self.rockets:
+            r[3] += dt
+        # snare_in always describes the *next* hit. A short roll or a cue that
+        # just started can leave the current snare without an incoming rocket.
+        covered = abs(self.t - self.aimed) <= 0.075
+        target = self.t + f.snare_in
+        predict = False
         fly = 0.0
-        if f.snare_in > 0:
-            if 0.2 <= f.snare_in <= 0.55 * self.ts and self.t + f.snare_in - self.aimed > 0.1:
-                fly, self.aimed = f.snare_in, self.t + f.snare_in
-        elif f.snare or (f.beat and f.bar_beat % 2 == 0):
+        if f.snare and not covered:
+            fly = 0.4 * self.ts
+            if f.snare_in > 0:
+                fly = min(fly, max(0.08, 0.6 * f.snare_in))
+        elif 0.2 <= f.snare_in <= 0.55 * self.ts and abs(target - self.aimed) > 0.1:
+            fly = f.snare_in
+            predict = True
+        elif not covered and f.snare_in <= 0 and f.beat and f.bar_beat % 2 == 0:
             fly = 0.4 * self.ts
         if fly and len(self.rockets) < 3:
             rng = self.pattern()                         # the same spots return with the phrase
             self.rockets.append([float(rng.integers(0, 2)), 0.25 + 0.5 * rng.random(), rng.random(), 0.0, fly])
+            if predict:
+                self.aimed = target
         out = np.zeros((self.n, 3), np.float32)
         keep = []
         for r in self.rockets:
-            r[3] += dt
-            if r[3] >= r[4]:
+            if r[3] >= r[4] - 1e-9:
                 k = 18
                 sp = np.stack([np.full(k, r[1]), RNG.normal(0, 0.35, k), 0.7 + 0.5 * RNG.random(k),
                                np.full(k, r[2])], 1)
@@ -1050,7 +1114,7 @@ class StageWash(Effect):
         self.bump = 0.0
 
     def draw(self, f, dt, pal, ctx):
-        if f.downbeat and (f.intensity > 0.55 or self.bars % 2 == 0):
+        if f.downbeat and f.beat_locked and (f.intensity > 0.55 or self._pattern_bar % 2 == 0):
             self.c0, self.c1 = self.c1, self.c1 + pal.step       # on to the palette's next colour
             self.mix = 0.0
         self.mix = min(1.0, self.mix + dt / max(0.3, f.beat_period))
@@ -1059,8 +1123,18 @@ class StageWash(Effect):
         self.bump *= self.fall(dt, 0.2)
         self.lvl += ((0.35 + 0.65 * f.volume) - self.lvl) * min(1, dt * 4)
         at = self.d * 0.15 * pal.step + ctx["shift"]
-        col = pal.swatch(self.c0 + at) * (1 - self.mix) + pal.swatch(self.c1 + at) * self.mix
-        return col * min(1.0, self.lvl + 0.12 * self.bump + 0.1 * self.swell) * (1 - 0.25 * self.d)[:, None]
+        col = pal.swatch(self.c1 + at)
+        if self.mix < 1:
+            # Alternating banks of lamps take the new colour across the stage.
+            side = self.u if self._pattern_bar % 4 < 2 else 1 - self.u
+            mix = np.clip(self.mix * 1.7 - 0.7 * side, 0, 1)[:, None]
+            mix = mix * mix * (3 - 2 * mix)
+            col = pal.swatch(self.c0 + at) * (1 - mix) + col * mix
+        level = min(1.0, self.lvl + 0.12 * self.bump + 0.1 * self.swell)
+        light = col * level * (1 - 0.25 * self.d)[:, None]
+        pos = 0.5 + 0.41 * math.sin(math.pi / 2 * self.bar_position(f, ctx))
+        vocal = gauss(self.u, pos, 0.15) * (0.22 * f.mid)
+        return light + (1 - light) * self.role(pal, 1) * vocal[:, None]
 
 
 class Duo(Effect):
@@ -1091,18 +1165,28 @@ class Converge(Effect):
 
     def setup(self):
         self.burst = 0.0
+        self.since_kick = 1.5
 
     def draw(self, f, dt, pal, ctx):
-        if f.beat:
-            self.burst = 1.0
+        if f.pulse or (f.kick and f.kick_strength > 0.65):
+            self.burst = 1.0 if f.downbeat else 0.65 + 0.35 * f.kick_strength
         self.burst *= self.fall(dt, 0.15)
-        pos = 1.0 - f.beat_phase
         col = pal.swatch((f.beat_count // 2) * pal.step + ctx["shift"])
+        # A learned kick can be an off-beat pickup. Let the beam arrive with it. The next
+        # pair enters from the wings softly, even if it has less than one beat to travel.
+        pos = 1.0 - f.beat_phase
+        self.since_kick = 0.0 if f.kick else self.since_kick + dt
+        if f.learned:
+            left = pos * f.beat_period
+            if f.kick_in > 0:
+                left = min(left, f.kick_in)
+            elapsed = min(self.since_kick, f.beat_phase * f.beat_period)
+            pos = left / max(0.001, elapsed + left)
         ahead = self.d - pos                        # >0: the trail towards the ends
-        dot = gauss(self.d, pos, 0.02) + np.where(ahead > 0, np.exp(-ahead / 0.1) * 0.5, 0)
-        dot = np.clip(dot, 0, 1) * (0.4 + 0.6 * f.volume)
+        dot = gauss(self.d, pos, max(1.7 * self.px, 0.025)) + np.where(ahead > 0, np.exp(-ahead / 0.1) * 0.5, 0)
+        dot = np.clip(dot, 0, 1) * (0.4 + 0.6 * f.volume) * (1.0 if f.beat_locked else 0.3)
         flash = np.clip(1 - self.d / (0.1 + 0.5 * (1 - self.burst)), 0, 1) * self.burst
-        return col[None, :] * np.maximum(dot, flash)[:, None]
+        return np.maximum(col * dot[:, None], (0.8 * self.role(pal, 2) + 0.2) * flash[:, None])
 
 
 class Tunnel(Effect):
@@ -1194,6 +1278,7 @@ class LEDBars(Effect):
 class StrobeBars(Effect):
     name = "Strobe Bars"
     energy = 0.9
+    strobe = True
     description = "Alternating bars flick odd/even on the beat (eighth notes when it's intense)"
 
     def setup(self):
@@ -1202,10 +1287,12 @@ class StrobeBars(Effect):
         self.last = -1
 
     def draw(self, f, dt, pal, ctx):
-        sub = 2 if f.intensity > 0.65 else 1
-        tick = int((f.beat_count + f.beat_phase) * sub)
-        if tick != self.last and not f.silent:
-            self.last = tick
+        # Keep the clock on eighths. Changing the subdivision on a level crossing can
+        # otherwise fire extra flashes between beats.
+        tick = int(self.beat_pos * 2)
+        fire = (tick != self.last and (tick % 2 == 0 or f.intensity > 0.65)) if f.beat_locked else f.kick
+        self.last = tick
+        if fire and not f.silent:
             self.parity ^= 1
             self.amp = 1.0
         self.amp *= math.exp(-dt / 0.07)
@@ -1227,32 +1314,37 @@ class MovingHeads(Effect):
 
     def setup(self):
         self.flash = 0.0
+        self.positions = [(i + 0.5) / 4 for i in range(4)]
 
     def draw(self, f, dt, pal, ctx):
         if f.pulse:
             self.flash = 1.0
         self.flash *= self.fall(dt, 0.12)
-        beats = (f.beat_count + f.beat_phase) * ctx["speed"]
-        bar = beats / 4.0
-        pattern = (self.bars // 4) % 3                  # new choreography every 4 (real) bars
-        ph = 2 * math.pi * bar * 0.5                    # one full sweep per 2 bars
-        k = 4
+        bar = self.bar_position(f, ctx)
+        pattern = (int(bar // 4) + self.seed) % 3
+        ph = math.pi * bar * ctx["speed"]
+        # Return through the home positions at phrase boundaries. All three
+        # figures meet there, so no head teleports when the figure changes.
+        height = min(1.0, min(bar % 4, 4 - bar % 4) * 4)
+        motion = math.sin(ph) * ease_out(height)
+        follow = 1 - math.exp(-dt / (0.055 * self.ts))
         out = pal(self.u * 0.1 + ctx["shift"]) * 0.02
-        width = 0.035 + 0.02 * (1 - f.intensity)
-        for i in range(k):
-            home = (i + 0.5) / k
-            if pattern == 0:      # unison sweep
-                pos = home + 0.18 * math.sin(ph)
-            elif pattern == 1:    # mirror fan in / out
-                side = -1 if i < k / 2 else 1
-                pos = 0.5 + side * (0.08 + 0.34 * (0.5 + 0.5 * math.sin(ph))) * (abs(home - 0.5) * 2 + 0.25) / 1.25
-            else:                 # alternating pairs crossing
-                pos = home + (0.22 if i % 2 else -0.22) * math.sin(ph)
-            beam = np.exp(-0.5 * ((self.u - pos) / width) ** 2)
-            col = self.role(pal, 0 if i in (0, k - 1) else 1)     # outer pair key, inner pair fill
-            amp = 0.55 + 0.25 * f.volume + 0.2 * self.flash
-            out = out + col[None, :] * (beam * amp)[:, None]
-        return np.clip(out, 0, 1)
+        width = max(self.px, 0.034 + 0.02 * (1 - f.intensity))
+        for i in range(4):
+            home = (i + 0.5) / 4
+            if pattern == 0:
+                target = home + 0.12 * motion
+            elif pattern == 1:
+                target = home + (0.5 - home) * 0.86 * abs(motion)
+            else:
+                target = home + (1 if i % 2 else -1) * 0.20 * motion
+            self.positions[i] += (target - self.positions[i]) * follow
+            beam = gauss(self.u, self.positions[i], width)
+            outer = i in (0, 3)
+            col = self.role(pal, 0 if outer else 1)
+            amp = 0.50 + 0.25 * f.volume + (0.25 * self.flash if outer else 0.25 * f.mid)
+            out += (1 - out) * col * (beam * amp)[:, None]
+        return out
 
 
 class Blinders(Effect):
@@ -1268,11 +1360,11 @@ class Blinders(Effect):
     def draw(self, f, dt, pal, ctx):
         # full blast on the big moments (drops, a loud 4-bar phrase start, learned accents),
         # a smaller hit on a loud "1"; in between the coloured lamp banks pump with the kick
-        big = f.drop or (f.downbeat and self.bars % 4 == 1 and f.intensity > 0.62) or \
+        big = f.drop or (f.beat_locked and f.downbeat and self._pattern_bar % 4 == 0 and f.intensity > 0.62) or \
             (getattr(f, "accent", False) and f.intensity > 0.6)
         if big and self.t - self.last > 1.5:
             self.hit, self.last = 1.0, self.t
-        elif f.downbeat and f.intensity > 0.62:
+        elif f.beat_locked and f.downbeat and f.intensity > 0.62:
             self.hit = max(self.hit, 0.5)
         self.hit *= math.exp(-dt / 0.55)                # lamps cool down slowly
         if f.kick:
@@ -1358,6 +1450,10 @@ class Sunrise(Effect):
 
     def draw(self, f, dt, pal, ctx):
         grow = min(1.0, 0.25 + f.section_age / 16.0) if f.section != "quiet" else 0.2
+        if f.section == "build":
+            grow = 0.24 + 0.76 * build_progress(f)
+        elif f.learned and f.role == "intro" and f.part_len > 0:
+            grow = min(1.0, 0.24 + 0.76 * f.section_age / f.part_len)
         self.lvl += ((0.15 + 0.85 * f.volume) * grow - self.lvl) * min(1, dt * 1.5)
         reach = 0.2 + 0.8 * self.lvl
         shape = np.clip(1 - self.d / max(0.05, reach), 0, 1) ** 1.2
@@ -1377,7 +1473,7 @@ class BeamFan(Effect):
     def draw(self, f, dt, pal, ctx):
         target = 0.2 + 0.8 * f.intensity
         if f.section == "build":
-            target = min(1.0, 0.3 + f.section_age / 8.0)
+            target = 0.18 + 0.82 * (ctx["build"] if "build" in ctx else build_progress(f))
         self.open += (target - self.open) * min(1, dt * 2)
         if f.pulse:
             self.snap = 1.0
@@ -1423,13 +1519,14 @@ class TrussChase(Effect):
     description = "Lamps on the truss chase in groups on eighth notes, turning around every bar"
 
     def draw(self, f, dt, pal, ctx):
-        groups = 8
-        step = int((f.beat_count + f.beat_phase) * 2)              # eighth notes
-        direction = 1 if self.bars % 2 == 0 else -1
+        groups = 2 * ctx.get("meter", 4)
+        step = int((f.bar_beat + f.beat_phase) * 2) % groups
+        direction = 1 if self._pattern_bar % 2 == 0 else -1
         g = (self.x * groups / self.n).astype(int)
-        lit = (g == (step * direction) % groups).astype(np.float32)
-        trail = (g == (step * direction - direction) % groups).astype(np.float32) * 0.3
-        col = pal(self.bars * 0.13 + g / groups * 0.2 + ctx["shift"])
+        head = step if direction > 0 else groups - step - 1
+        lit = (g == head).astype(np.float32)
+        trail = (g == head - direction).astype(np.float32) * 0.3
+        col = pal((self._pattern_bar % 8) * 0.13 + g / groups * 0.2 + ctx["shift"])
         return col * ((lit + trail) * (0.4 + 0.6 * f.volume) + 0.03)[:, None]
 
 

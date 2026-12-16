@@ -1,10 +1,10 @@
 """What the Visualizer page does, without the page: the render window, the look that is on
-screen (and Auto, which picks one per song), the light wall's pattern, fullscreen on one
+screen (and Auto, which follows the song's sections), the light wall's pattern, fullscreen on one
 or all displays, HDR, and the status line. The page itself is QML (VisualizerPage.qml);
 it embeds `window` and calls the slots here."""
 from __future__ import annotations
 
-import time
+import random
 
 from PySide6.QtCore import Property, QObject, Slot
 from PySide6.QtGui import QGuiApplication
@@ -12,6 +12,24 @@ from PySide6.QtGui import QGuiApplication
 from .game import DIFF_KEYS
 from .visualizer import (CALM_LOOKS, LOOK_KEYS, LOOKS, WALL_KEYS, VisState, VisWindow, WallShow, screen_key,
                          screen_label)
+
+
+def auto_look(st: VisState, role: str) -> str:
+    """Give the song a recurring verse and chorus, with a different rig for the drop."""
+    rng = random.Random(st.seed)
+    if st.calm:
+        verse, chorus, rest = rng.sample(CALM_LOOKS, 3)
+        drop = chorus
+    else:
+        verse = rng.choice(["stage", "eq", "floor", "hive", "curtain"])
+        rest = rng.choice(["liquid", "scope"])
+        if st.genre in ("rock", "metal"):
+            chorus, drop = "arena", rng.choice(["burst", "wall", "prism"])
+        elif st.genre in ("pop", "latin", "hiphop"):
+            chorus, drop = rng.choice(["wall", "burst"]), "arena"
+        else:
+            chorus, drop = rng.sample(["arena", "tunnel", "wall", "prism"], 2)
+    return {"intro": rest, "breakdown": rest, "chorus": chorus, "drop": drop}.get(role, verse)
 
 
 class VisController(QObject):
@@ -23,12 +41,13 @@ class VisController(QObject):
         self.fs: list[VisWindow] = []
         if self.settings.get("vis_look") not in LOOK_KEYS:
             self.settings["vis_look"] = LOOK_KEYS[0]
-        # the look on screen follows the chosen one through a short dip to black
-        self._shown, self._pending = self.settings["vis_look"], None
-        self._switch_t, self._in_t, self.look_epoch = 0.0, -1e9, 0
+        self._shown = self.settings["vis_look"]
+        self._in_t, self._fade_s, self.look_epoch = -1e9, 0.4, 0
         self.wall_show = WallShow()                # what the light wall plays
-        # Auto: a look per song, a new one on every drop and on a chorus now and then
-        self._a_song, self._a_drops, self._a_peaks, self._a_n, self._a_t = -1, 0, 0, 0, -1e9
+        self._a_song, self._a_drops, self._a_parts, self._a_t = -1, 0, 0, -1e9
+        self._a_bar = 0.0
+        self._a_hold = 0
+        self._a_revisit = False
         self._screens = []
         self.win = VisWindow(self)
         self.win.toggle_fullscreen.connect(self.toggle_fullscreen)
@@ -51,10 +70,16 @@ class VisController(QObject):
         if key not in LOOK_KEYS:
             return
         self.backend.put("vis_look", key)
-        if key != self._shown or self._pending is not None:
-            if self._pending is None:
-                self._switch_t = time.perf_counter()
-            self._pending = key
+
+    def _switch(self, key: str, now: float, cut: bool = False):
+        if self._shown != key:
+            self.look_epoch += 1
+            self._shown, self._in_t = key, now
+            st = self.state
+            # One beat for a handover, a longer dissolve for quiet music.
+            self._fade_s = max(0.30, min(0.92, (90 if st.calm else 60) / max(40, st.bpm)))
+        if cut:
+            self._in_t = -1e9
 
     @Slot(str)
     def pick_look(self, key: str):
@@ -77,39 +102,54 @@ class VisController(QObject):
 
     def _auto(self, now: float):
         st = self.state
-        go = False
-        if st.song_id != self._a_song:                # a new song: its own first look
-            self._a_song, self._a_n, go = st.song_id, 0, True
-        elif st.drops != self._a_drops:               # every drop
-            go = True
-        elif st.peak_parts != self._a_peaks and now - self._a_t > 24.0:   # a chorus, if the look has had its time
-            go = True
-        self._a_drops, self._a_peaks = st.drops, st.peak_parts
-        if go:
-            import random
-            pool = CALM_LOOKS if st.calm else LOOK_KEYS
-            order = random.Random(st.seed).sample(pool, len(pool))   # the same song, the same looks
-            self._a_n, self._a_t = self._a_n + 1, now
-            self.set_look(order[(self._a_n - 1) % len(order)])
+        if not st.fed or not st.music or not st.live_to:
+            return
+        new = st.song_id != self._a_song
+        drop = st.drops != self._a_drops and now - st.drop_t < 0.4
+        soften = st.calm and self._shown not in CALM_LOOKS
+        bar = 60.0 * st._bar_len / max(st.bpm, 40.0)
+        if not (new or drop or soften or self._a_parts != st.parts):
+            # A verse may have started during a short drop's hold. Reconsider
+            # it on the next downbeat, or by time if the grid has gone away.
+            if not self._a_revisit or 0.12 < now - st.down_t < 1.5 * bar:
+                return
+        self._a_revisit = False
+        self._a_song, self._a_drops, self._a_parts = st.song_id, st.drops, st.parts
+        role = "drop" if drop else st.role
+        peak = role in ("drop", "chorus")
+        # A build keeps the same scenery as it winds up. Leave fills and short
+        # bridges to the lights, and keep the first bars of a drop together.
+        if not (new or soften or role == "drop"):
+            if (role in ("build", "idle", "") or 0 < st.part_len < 1.85 * bar
+                    or 0 <= st.part_left < 1.85 * bar):
+                return
+            elapsed = st.bar_at(now) - self._a_bar
+            if elapsed < 0 or now - st.down_t >= 1.5 * bar:
+                elapsed = (now - self._a_t) / bar
+            if elapsed < max(self._a_hold, 2 if peak else 4) - 0.08:
+                self._a_revisit = True
+                return
+        key = auto_look(st, role)
+        if key == self._shown and not (new or drop):
+            return  # same scenery: don't restart the hold and miss the next chorus
+        self.set_look(key)
+        # A peak can interrupt a dissolve. Don't soften the first hit.
+        self._switch(key, now, cut=peak and not st.calm)
+        self._a_t, self._a_bar = now, st.bar_at(now)
+        self._a_hold = 4 if role == "drop" else 0
 
     def look_state(self, now: float):
-        """(look index, brightness 0..1, epoch) for this frame. A change of look dips to black,
-        swaps (the epoch steps, so the windows clear their trails) and comes back up."""
+        """(incoming look, mix, epoch) shared by all displays. The GPU keeps
+        both looks reacting to the music for the duration of a handover."""
         g = self.state.game
         if g is not None and g.on:                    # the pad game plays in front of the light wall
-            if self._shown != "wall" and self._pending != "wall":
-                self._pending, self._switch_t = "wall", now
-        elif self._pending is None and self._shown != self.settings["vis_look"]:
-            self._pending, self._switch_t = self.settings["vis_look"], now
-        elif self.auto_wanted() and self._pending is None:
-            self._auto(now)
-        if self._pending is not None:
-            a = (now - self._switch_t) / 0.16
-            if a < 1.0:
-                return LOOK_KEYS.index(self._shown), 1.0 - a, self.look_epoch
-            self._shown, self._pending, self._in_t = self._pending, None, now
-            self.look_epoch += 1
-        return LOOK_KEYS.index(self._shown), min(1.0, (now - self._in_t) / 0.3), self.look_epoch
+            self._switch("wall", now, cut=True)
+        else:
+            if self.auto_wanted():
+                self._auto(now)
+            self._switch(self.settings["vis_look"], now)
+        mix = min(1.0, max(0.0, (now - self._in_t) / self._fade_s))
+        return LOOK_KEYS.index(self._shown), mix, self.look_epoch
 
     # ------------------------------------------------------------------ the light wall's patterns
     def wall_key(self) -> str:

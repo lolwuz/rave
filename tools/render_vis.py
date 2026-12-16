@@ -4,6 +4,7 @@
     python tools/render_vis.py --looks scope,burst   # some looks
     python tools/render_vis.py --looks wall --wall all   # the light wall, a row for each of its patterns
     python tools/render_vis.py --top --genre rock    # with a truss strip, another style
+    python tools/render_vis.py --check               # check picture detail and first-frame reactions
 
 Each row is one look at four moments of a synthetic song: verse, the end of the build-up,
 just after the drop, and the chorus. The song runs through the real Director and the real
@@ -30,10 +31,12 @@ from PySide6.QtGui import (QColor, QGuiApplication, QRhi, QRhiColorAttachment, Q
                            QRhiSwapChain, QRhiTexture, QRhiTextureRenderTargetDescription, QSurface, QWindow)
 
 from render_show import FPS, Song                                              # noqa: E402
+from wled_audio.analysis import Features                                       # noqa: E402
 from wled_audio.director import Director                                       # noqa: E402
 from wled_audio.genre import GenreResult                                       # noqa: E402
+from wled_audio.palettes import PALETTES                                       # noqa: E402
 from wled_audio.theme import ThemeStore                                        # noqa: E402
-from wled_audio.visualizer import LOOK_KEYS, LOOKS, WALL_KEYS, WALLS, Pipeline, VisState   # noqa: E402
+from wled_audio.visualizer import LOOK_KEYS, LOOKS, WALL_KEYS, WALLS, Pipeline, VisState, WallShow   # noqa: E402
 
 PARTS = [("verse", 2), ("build", 2), ("drop", 2), ("chorus", 4)]               # bars
 
@@ -109,12 +112,14 @@ def wave(t: float, f, rng) -> np.ndarray:
             + 0.15 * f.treble * rng.standard_normal(1536)).astype(np.float32)
 
 
-def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float, wall: int = 0) -> list:
+def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float, wall: int | None = None,
+             check=False) -> list:
     song = Song(bpm, PARTS)
     beat = song.beat
     marks = {"verse": 6 * beat, "build": 15.5 * beat, "drop": 16.6 * beat, "chorus": 30.3 * beat}
     grabs = {int(t * FPS): name for name, t in marks.items()}
     state = VisState()
+    patterns = WallShow()
     rd.use(state)
     d = Director(n, ThemeStore(os.devnull))
     d.has_top = top
@@ -133,14 +138,61 @@ def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float,
         now = state.t0 + t
         u8 = lambda x: (np.clip(x, 0, 1) * 255).astype(np.uint8)
         state.push(now, u8(img), u8(d.top_frame) if d.top_frame is not None else None, f, d.hit, dict(
-            role=d.role, lift=d.lift, calm=False, seed=d.theme.seed, title=d.song_title, scene="Render scene",
+            role=d.role, lift=d.lift, calm=d.calm or not d.profile().hits, seed=d.theme.seed,
+            genre=genre, title=d.song_title, scene="Render scene", build=d.build, breath=d.breath, impact=d.impact,
             roles=d._current_palette().roles, wave=wave(t, f, rng)))
-        shot = rd.frame(now, LOOK_KEYS.index(look), grab=i in grabs, title=1.0 if grabs.get(i) == "verse" else 0.0,
-                        wall=wall)
+        if wall is None:
+            patterns.run(state, now)
+        else:
+            patterns.solo(wall, state, now)
+        shot = rd.frame(now, LOOK_KEYS.index(look), grab=i in grabs, title=float(not check and grabs.get(i) == "verse"),
+                        wall=patterns.state(now))
         if shot is not None:
-            assert np.isfinite(shot).all()
             shots[grabs[i]] = shot
+    if check:
+        # A GPU readback is already 8-bit. Even a failed pass can return
+        # finite values, so check the picture and its response to the song.
+        for part, shot in shots.items():
+            if shot.max(axis=2).std() < 3 or (shot.min(axis=2) >= 250).mean() > 0.6:
+                raise RuntimeError(f"{look} has too little detail or clipped highlights during {part}")
+        delta = np.abs(shots["drop"].astype(np.int16) - shots["verse"]).mean()
+        if delta < 3:
+            raise RuntimeError(f"{look} shows almost no change from verse to drop")
     return [shots[k] for k in ("verse", "build", "drop", "chorus")]
+
+
+def check_attacks(rd: Renderer, looks: list[str]):
+    """Isolate an attack from camera motion, changes to the strip and the beat clock."""
+    pal = PALETTES["neon"]
+    x = np.linspace(0, 1, 96)
+    leds = np.uint8(255 * pal(x) * (.2 + .42 * np.cos(x * 6) ** 2)[:, None])
+    samples = .3 * np.sin(2 * np.pi * 90 * np.arange(1536) / 48000)
+    bands = np.linspace(.56, .18, 24, dtype=np.float32)
+    show = dict(music=True, role="verse", seed=372, genre="edm", wave=samples, roles=pal.roles, strobe=False)
+    baseline = {}
+    for event in ("", "kick", "snare", "onset"):
+        state = VisState()
+        state.t0 = 0.
+        state.set_style(pal.lut)
+        # Settle the spectrum and opening fade. Change only the last event.
+        for i in range(-FPS, 1):
+            t = 5. + i / FPS
+            hit = event if i == 0 else ""
+            f = Features(t=t, silent=False, volume=.42, bass=.41, mid=.23, treble=.22,
+                         bands=bands, bands_fast=bands, beat_count=10, beat_lock=True, beat_conf=.88,
+                         intensity=.43, kick=hit == "kick", kick_strength=.72 if hit == "kick" else 0.,
+                         snare=hit == "snare", onset=hit == "onset", onset_strength=.8 if hit == "onset" else 0.)
+            state.push(t, leds, None, f, 0., show)
+        rd.use(state)
+        for name in looks:
+            shot = rd.frame(5.012, LOOK_KEYS.index(name), grab=True)
+            step = max(1, shot.shape[0] // 270)
+            pixels = shot[::step, ::step]
+            if not event:
+                baseline[name] = pixels.astype(np.int16)
+            elif np.abs(pixels - baseline[name]).mean() < 1:
+                raise RuntimeError(f"{name} barely reacts to an isolated {event} on its first frame")
+    print(f"first-frame kick, snare and note checks passed for {len(looks)} looks")
 
 
 if __name__ == "__main__":
@@ -150,6 +202,7 @@ if __name__ == "__main__":
     ap.add_argument("--leds", type=int, default=60)
     ap.add_argument("--bpm", type=float, default=124.0)
     ap.add_argument("--top", action="store_true", help="with a truss strip above")
+    ap.add_argument("--check", action="store_true", help="test scene detail and response without the title overlay")
     ap.add_argument("--wall", default="", help="light wall patterns, a row each: all, or some of " + ",".join(WALL_KEYS))
     ap.add_argument("--size", default="480x270")
     ap.add_argument("--out", default="vis.png")
@@ -163,10 +216,12 @@ if __name__ == "__main__":
             jobs += [(look, WALL_KEYS.index(k), "Wall: " + dict(WALLS)[k].lower())
                      for k in (WALL_KEYS if a.wall == "all" else a.wall.split(","))]
         else:
-            jobs.append((look, 0, dict(LOOKS)[look]))
+            jobs.append((look, None, dict(LOOKS)[look]))
+    if a.check:
+        check_attacks(rd, list(dict.fromkeys(look for look, _, _ in jobs)))
     for look, wall, name in jobs:
         t = time.time()
-        shots = run_look(rd, look, a.genre, a.leds, a.top, a.bpm, wall)
+        shots = run_look(rd, look, a.genre, a.leds, a.top, a.bpm, wall, check=a.check)
         mean = [float(s.mean()) for s in shots]
         print(f"{name:20s} mean light {' '.join(f'{m:5.1f}' for m in mean)}   ({time.time() - t:.1f} s)")
         rows.append(np.concatenate(shots, axis=1))

@@ -45,7 +45,7 @@ POS_KEYS = ["bottom", "top", "mirror", "left", "right", "behind"]
 EDGE_KEYS = ["", "bottom", "top", "left", "right"]
 MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 # settings the pages use that have no entry in the engine's defaults
-EXTRA_DEFAULTS = {"vis_look": "stage", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
+EXTRA_DEFAULTS = {"vis_look": "arena", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
                   "vis_display": ""}
 _MISSING = object()
 # what drives the lights: the title bar and the tray menu
@@ -793,7 +793,7 @@ class Backend(QObject):
             elif shown == "none":
                 name, ic = "Speech / no music", "speech"
             badge = (ic, pal.lut)
-        np_txt = e.nowplaying.text
+        np_txt = e.learner.recognized_title or e.nowplaying.text
         how = {"ai": "AI", "learned": "learned", "online": "online"}.get(g.source, "heuristic")
         if e.genre.tracker.online and g.source != "online":
             how = f"online + {how}"
@@ -804,7 +804,7 @@ class Backend(QObject):
         L("h_learn_state", learn_state or "info")
         L("h_sub", sub.strip(" ·"))
         L("h_bpm", "— BPM" if (f.silent or f.beat_conf < 0.1) else f"{f.bpm:.0f} BPM")
-        conf = "steady beat" if f.beat_conf > 0.3 else ("loose beat" if f.beat_conf > 0.15 else "no clear beat")
+        conf = "steady beat" if f.beat_locked else ("loose beat" if f.beat_conf > 0.15 else "no clear beat")
         sec_txt = SECTION_TXT.get(f.section, f.section)
         part = ROLE_NAMES.get(d.role, sec_txt) if d.mode != "effect" else sec_txt
         if f.silent:

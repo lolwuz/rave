@@ -39,17 +39,21 @@ void main() {
     vec2 uv = vUV;
     vec2 c0 = uv - 0.5;
     float A = aspect();
-    // build-up: the camera pushes in and starts to tremble
+    // Close in as the rig winds up. A gentle lens pulse follows the bass drum,
+    // with a quick release on the first beat of the chorus. Keep the game still.
     float b = song.z * song.z;
-    uv = 0.5 + c0 * (1.0 - 0.07 * b);
-    uv += 0.0016 * b * vec2(sin(tm.x * 31.0), cos(tm.x * 37.0));
+    float strength = rhythm.w * beat.w * (1.0 - wallfx3.w);
+    float kick = rhythm.y * exp(-ages.x * 9.0 / max(fx2.w, 0.3));
+    float push = 0.080 * b + 0.016 * kick * song.x + 0.021 * cue.x;
+    uv = 0.5 + c0 * (1.0 - push * strength);
+    uv.x += fx.x * 0.22 * push * strength;
     // drop: a shock ring runs out from the centre
     float age = ages.z;
-    if (age < 1.2) {
+    if (age < 1.2 && cue.w > 0.5) {
         float r = length(c0 * vec2(A, 1.0));
         float w = r - age * 1.5;
         vec2 dir = c0 / max(length(c0), 1e-4);
-        uv -= dir * sin(w * 38.0) * exp(-w * w * 55.0) * exp(-age * 3.0) * 0.022;
+        uv -= dir * sin(w * 38.0) * exp(-w * w * 55.0) * exp(-age * 3.0) * 0.022 * strength;
     }
     uv = clamp(uv, vec2(0.001), vec2(0.999));
     vec2 f = fbUV(uv);
@@ -57,16 +61,30 @@ void main() {
     vec3 glow = texture(bloom0, f).rgb * 0.30 + texture(bloom1, f).rgb * 0.26 + texture(bloom2, f).rgb * 0.20
               + texture(bloom3, f).rgb * 0.14 + texture(bloom4, f).rgb * 0.10;
     // more glow in the big parts of the song, a touch more on every kick
-    float k = 0.26 + 0.14 * song.x + 0.08 * exp(-ages.x * 7.0 / max(fx2.w, 0.3));
+    float k = 0.28 + 0.14 * song.x + 0.10 * kick + 0.17 * cue.x;
     vec3 c = scene * (1.0 - 0.35 * k) + glow * k;         // glow spreads the light; it doesn't lift the blacks much
-    c *= fx.y;                                            // switching looks dips through black
+    // The strips already dim before a mapped drop. Let the glow and history
+    // recede too, keeping a trace of colour. No predicted blackout in live mode.
+    c *= 1.0 - 0.82 * cue.y * strength;
+    // Let stage light and bloom settle together, including trails from
+    // earlier notes. Titles, the pad game and screen colours stay legible.
+    c *= sqrt(keyCol.a);
     // song title, bottom left
     if (fx2.z > 0.003) {
-        float h = 0.12;                                   // height of the title box (screen heights)
-        vec2 t = vec2((vUV.x * A - 0.045) / (h * 6.4), (vUV.y - 0.06) / h);
+        float h = min(0.114, A / 7.6);
+        vec2 pos = (vUV * vec2(A, 1.0)) / h;
+        float opacity = smoothstep(0.0, 1.0, fx2.z);
+        float shade = (1.0 - smoothstep(0.6, 8.0, pos.x)) * (1.0 - smoothstep(1.0, 2.5, pos.y));
+        c *= 1.0 - 0.88 * shade * opacity;
+        vec2 t = vec2((pos.x - 0.79) / 6.4, pos.y - 0.52 + 0.16 * (1.0 - opacity));
+        // A narrow light from the current palette marks the lower third.
+        float x = abs(pos.x - 0.56);
+        float line = 1.0 - smoothstep(0.015, 0.015 + 1.1 / (res.y * h), x);
+        line *= 1.0 - smoothstep(0.38, 0.42, abs(t.y - 0.5));
+        c += mix(accCol.rgb, vec3(1.0), 0.28) * line * opacity;
         if (t.x > 0.0 && t.x < 1.0 && t.y > 0.0 && t.y < 1.0) {
             vec4 tx = texture(titleTex, vec2(t.x, 1.0 - t.y));
-            c = mix(c * (1.0 - 0.6 * tx.a * fx2.z), vec3(0.85), tx.r * tx.a * fx2.z);
+            c = mix(c, vec3(0.92), tx.a * opacity);
         }
     }
     // the pad game plays in front of the wall, and the wall plays along

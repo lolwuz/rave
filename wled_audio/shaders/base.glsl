@@ -21,7 +21,7 @@ layout(std140, binding = 0) uniform U {
     vec4 sseed;
     vec4 fx;      // stereo balance -1..1, look fade 0..1, song seed 0..1, variation 0..1 (new per part)
     vec4 fx2;     // light moving on the strip: left half, right half (-1..1); title overlay alpha; tempo scale (1 = 120 BPM)
-    vec4 keyCol;  // the palette's key, fill and accent colour (linear)
+    vec4 keyCol;  // linear key colour, alpha = musical activity (1 for non-audio sources)
     vec4 fillCol;
     vec4 accCol;
     vec4 beat;    // beats counted so far (whole; tm.z is the part after the point), beat in the bar 0..3, light wall pattern, music playing 0..1
@@ -31,6 +31,9 @@ layout(std140, binding = 0) uniform U {
     vec4 wallfx3; // the patterns' own clock in beats: whole, the part after the point; the wall dips to black 0..1; the pad game's overlay 0..1
     vec4 gamefx;  // pad game, the newest hit that lights the wall: seconds ago, where (0..1 across the game's picture), how strong; show time 0..1
     vec4 gamefx2; // the hit before that: seconds ago, where, how strong; free
+    vec4 cue;     // director's impact and pre-drop breath, beat lock (smoothed), allow sharp flashes
+    vec4 rhythm;  // position in bars, kick strength, onset strength, music-driven light source
+    vec4 accents; // bass and pulse, note attack, snare and treble, leading waveform edge
 };
 
 const float PI = 3.14159265;

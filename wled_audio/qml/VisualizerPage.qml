@@ -45,6 +45,20 @@ Item {
             label: "Look"
             options: K.looks
             current: S.vis_look
+            tips: ({
+                "stage": "Moving lights converge on a rotating crystal above the stage",
+                "wall": "A wraparound room of LED tiles with 16 patterns",
+                "tunnel": "Bank through steel arches and curtains of light",
+                "liquid": "Twin currents spiral together as bass ripples through the ink",
+                "curtain": "Three banks of glass lamps ripple and shed light on the snare",
+                "floor": "Ride a glass highway through a valley of light",
+                "eq": "A night skyline shows frequency levels and peak lights",
+                "hive": "Hexagonal columns rise in waves on the beat",
+                "scope": "The live waveform leaves glowing trails of earlier notes",
+                "burst": "Kicks fire jets in pairs and snares open bursts overhead",
+                "arena": "A circular spectrum, moving beams and a mirrored floor  (−)",
+                "prism": "Seven triangular light frames with a kick chase  (=)"
+            })
             wrap: true
             Layout.fillWidth: true
             Layout.maximumWidth: implicitWidth
@@ -82,7 +96,7 @@ Item {
                 onToggled: S.vis_auto = checked
                 Accessible.description: ToolTip.text
                 ToolTip.visible: hovered || visualFocus
-                ToolTip.text: "A look for every song; it changes on drops and big choruses"
+                ToolTip.text: "Bring back each song’s verse and chorus looks, build in place and switch on the drop"
                 ToolTip.delay: 500
             }
             Switch {
@@ -133,7 +147,7 @@ Item {
             }
         }
         Caption {
-            text: "Double-click the picture or press F11 for fullscreen  ·  Esc leaves fullscreen  ·  ← → or 1–9, 0 switch looks  ·  W steps through the wall's patterns  ·  A turns Auto on or off"
+            text: "F11 or double-click for fullscreen  ·  Esc to leave  ·  ← → or 1–9, 0, −, = for looks  ·  W for wall patterns  ·  A for Auto"
             elide: Text.ElideRight
             Layout.fillWidth: true
         }

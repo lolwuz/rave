@@ -72,8 +72,8 @@ PageView {
         title: "Song learning"
         SwitchCard {
             glyph: "education"; title: "Learn songs"
-            content: "Next plays: the show lands exactly on beats and drops"
-            info: "The first time a song plays, RAVE studies it. The next times, the style is known at once and the show runs ahead of time, so it lands exactly on the beats and drops."
+            content: "Remember the beats and drops, and recognise returning songs by sound"
+            info: "RAVE saves a map of each song on this PC. It matches the sound to the map, even if the player gives no title or the wrong one. The map helps prepare choruses and drops. Live audio still drives the effects and takes over the beat if the timing slips."
             key: "learn_songs"
         }
         SliderCard {

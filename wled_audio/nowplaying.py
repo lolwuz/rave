@@ -25,6 +25,8 @@ PLAYING = 4
 _DECOR = re.compile(r"\s*[\(\[【][^\)\]】]*?\b(official|video|videoclip|clip|audio|lyrics?|visuali[sz]er|hd|hq|4k|"
                     r"mv|m/v|full album|premiere|explicit|color coded)\b[^\)\]】]*[\)\]】]", re.I)
 _SEP = re.compile(r"\s+[-–—]\s+")
+_VERSION = re.compile(r"^(?:(?:19|20)\d{2}\s+)?(?:remaster(?:ed)?(?: \d{4})?|radio edit|extended mix|"
+                      r"acoustic(?: version)?|live(?: (?:at|from|in) .+)?|instrumental|demo|mono|stereo|remix)$", re.I)
 
 
 def _alnum(s: str) -> str:
@@ -55,6 +57,8 @@ def song_identity(artist: str, title: str, album: str = "") -> tuple[str, str, b
     if len(parts) == 2 and parts[0].strip() and parts[1].strip():
         a, s = parts[0].strip(), parts[1].strip()
         c = _alnum(ch)
+        if c and c != _alnum(a) and _VERSION.match(s):        # "Song - 2025 Remaster"
+            return ch, t, True
         if c and c == _alnum(s) and c != _alnum(a):            # "Song - Artist"
             a, s = s, a
         return a, s, True
@@ -81,6 +85,7 @@ class NowPlaying(threading.Thread):
         self.duration = 0.0
         self._pos = None            # position (s) reported by the player
         self._pos_wall = 0.0        # wall time (time.time()) of that report
+        self._stale_wall = None
         self.available = _Manager is not None
         self.running = True
         self._seek: float | None = None     # a jump the pad game asked for (s)
@@ -98,11 +103,12 @@ class NowPlaying(threading.Thread):
 
     def position(self):
         """Current song position in seconds (extrapolated), or None if unknown."""
-        if self._pos is None:
+        if self._pos is None or self._pos_wall == self._stale_wall:
             return None
-        if not self.playing:
-            return self._pos
-        return self._pos + (time.time() - self._pos_wall)
+        pos = self._pos + (time.time() - self._pos_wall if self.playing else 0.0)
+        if pos < -0.5 or (self.duration > 0 and pos > self.duration + 2.0):
+            return None
+        return max(0.0, pos)
 
     async def _pick(self, mgr):
         """Prefer a session that is playing; otherwise the system's current one."""
@@ -167,15 +173,19 @@ class NowPlaying(threading.Thread):
                     tl = s.get_timeline_properties()
                     end = tl.end_time.total_seconds() if tl.end_time else 0.0
                     if end > 0:
+                        # Some players publish the new title before updating
+                        # the playhead. Keep the old track out of the new map.
+                        if self.title and (title, artist) != (self.title, self.artist) and app == self.app:
+                            self._stale_wall = self._pos_wall
                         self._pos = tl.position.total_seconds()
                         self._pos_wall = tl.last_updated_time.timestamp()
-                        self.duration = end
+                        self.duration = 0.0 if self._pos_wall == self._stale_wall else end
                     else:
                         self._pos, self.duration = None, 0.0
                 else:
                     title = artist = album = app = ""
                     playing = False
-                    self._pos = None
+                    self._pos, self.duration = None, 0.0
                 changed = (title, artist) != (self.title, self.artist)
                 self.title, self.artist, self.album, self.app, self.playing = title, artist, album, app, playing
                 if changed:
