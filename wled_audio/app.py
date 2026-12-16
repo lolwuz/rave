@@ -108,6 +108,19 @@ def selftest(app: QApplication) -> int:
     try:
         from .downloads import tls_context
         tls_context()  # fail the packaged self-test if the certificate bundle is missing
+        if getattr(sys, "frozen", False):
+            import json
+            import subprocess
+            from . import fullsong
+            ok, reason = fullsong.available()
+            if not ok:
+                raise RuntimeError(reason)
+            worker = subprocess.run([sys.executable, "--fullsong-child"], input='{"selftest":true}\n',
+                                    capture_output=True, encoding="utf-8", timeout=30, check=True,
+                                    cwd=fullsong._ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
+            result = json.loads(worker.stdout)
+            if not result["ok"]:
+                raise RuntimeError(result["msg"])
         setup(app)
         from .bridge import Backend
         backend = Backend(run=False)

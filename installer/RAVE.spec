@@ -9,6 +9,8 @@ from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, collect_s
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 datas = [
+    (os.path.join(ROOT, "build", "node", "node.exe"), "node"),
+    (os.path.join(ROOT, "build", "node", "LICENSE"), "node"),
     (os.path.join(ROOT, "wled_audio", "shaders", "*.qsb"), os.path.join("wled_audio", "shaders")),
     (os.path.join(ROOT, "wled_audio", "fonts"), os.path.join("wled_audio", "fonts")),
     (os.path.join(ROOT, "wled_audio", "qml"), os.path.join("wled_audio", "qml")),      # the pages (Qt Quick)

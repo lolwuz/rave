@@ -32,6 +32,8 @@ if (-not (Test-Path "models\beat_this.onnx")) {
     Write-Warning "models\beat_this.onnx not found: the installer will ship without the Beat This! model"
 }
 
+python -m installer.prepare_node
+if ($LASTEXITCODE -ne 0) { throw "Could not prepare Node.js for whole-song pre-learning" }
 python tools\make_icon.py
 python -m PyInstaller --noconfirm --clean --distpath dist --workpath build installer\RAVE.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }

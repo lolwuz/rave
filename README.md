@@ -28,7 +28,7 @@
 - **Wears the album cover.** A song's lights take the colours of its cover art, so the room matches what's on screen.
 - **Feels the mood.** Mood models tell a party track from a sad ballad: colours and energy follow, and calm songs get no strobes.
 - **Pre-listens.** New songs: the official 30-s preview gives the style, tempo and colours within ~2 s, and that part plays in sync when it comes up.
-- **Pre-learns whole songs** (opt-in). It fetches the album version from YouTube Music (or, when you're watching YouTube, that very video), learns all of it in ~10 s and deletes the audio, so even the first play runs the full learned show.
+- **Pre-learns whole songs** (opt-in). It fetches the album version from YouTube Music (or, when you're watching YouTube, that very video), learns all of it in ~10 s and deletes the audio, so even the first play runs the full learned show. The Windows installer includes a private copy of Node.js for this feature.
 - **Screen mode.** HyperHDR-style ambient light from your monitor, with real **HDR** capture, black-bar and taskbar detection.
 - **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
 - **The whole house joins in.** Hue, IKEA, WiZ and every other light in **Home Assistant** take the show's colours room by room and swell with the song (or go dark), and get their own state back afterwards.
@@ -92,7 +92,9 @@ python RAVE.pyw
 
 Needs Python 3.13. For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
 
-To build the installer yourself: `pip install pyinstaller`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. The setup lands in `installer\Output\`.
+When running from source, optional whole-song pre-learning needs Node.js 22+ or Deno 2.3+.
+
+To build the installer yourself, run `pip install pyinstaller`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. The build downloads and verifies the pinned Windows x64 Node.js archive on first use and caches it in `build/node`. The setup lands in `installer\Output\`.
 
 For the updater, publish a stable GitHub release tagged `vX.Y.Z` matching `wled_audio/__init__.py`, attach `RAVE-Setup-X.Y.Z.exe` and mark it as latest. RAVE requires the SHA-256 digest GitHub supplies for the uploaded asset.
 

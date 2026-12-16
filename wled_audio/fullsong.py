@@ -17,8 +17,8 @@ The right recording is made sure of in three ways:
     downloaded audio; when there is no preview, only an official album upload
     (YouTube Music song result, same length) is trusted.
 
-Needs `yt-dlp[default]`, a JavaScript runtime for YouTube (Deno, `pip install deno`,
-or Node.js) and `av` (PyAV) to decode. Opt-in: downloading from YouTube is against
+The Windows app ships yt-dlp, Node.js and PyAV. Source runs can also use Deno.
+Opt-in: downloading from YouTube is against
 YouTube's terms, so it is off by default (Settings > Pre-learn whole songs).
 Only artist and title are sent.
 
@@ -47,6 +47,8 @@ import numpy as np
 from .analysis import HOP_RATE
 
 SR = 48000
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_BUNDLED_NODE = os.path.join(_ROOT, "node", "node.exe")
 BASE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio")
 MISS_FILE = os.path.join(BASE, "fullsong_misses.json")
 RETRY_DAYS = 14                     # a song not found is tried again after two weeks
@@ -82,10 +84,12 @@ def available() -> tuple[bool, str]:
         res = False, "needs yt-dlp (pip install \"yt-dlp[default]\")"
     elif importlib.util.find_spec("av") is None:
         res = False, "needs PyAV (pip install av)"
-    elif not (_deno() or shutil.which("node")):
-        res = False, "needs Deno (pip install deno) or Node.js for YouTube"
+    elif not _js_runtimes():
+        res = False, "needs Deno 2.3+ or Node.js 22+ for YouTube"
     else:
         res = True, ""
+    if not res[0] and getattr(sys, "frozen", False):
+        res = False, "is missing a component. Reinstall RAVE to restore it."
     _avail = (now, res)
     return res
 
@@ -108,14 +112,22 @@ def _deno() -> str | None:
     return p
 
 
-def _ydl_opts(**kw) -> dict:
+def _js_runtimes() -> dict:
+    # The window and the worker must agree, even on a PC with no developer tools.
+    if getattr(sys, "frozen", False) and os.path.isfile(_BUNDLED_NODE):
+        return {"node": {"path": _BUNDLED_NODE}}
     rt = {}
     d = _deno()
     if d:
         rt["deno"] = {"path": d}
-    if shutil.which("node"):
-        rt["node"] = {}
-    o = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True, js_runtimes=rt,
+    node = shutil.which("node")
+    if node:
+        rt["node"] = {"path": node}
+    return rt
+
+
+def _ydl_opts(**kw) -> dict:
+    o = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True, js_runtimes=_js_runtimes(),
              socket_timeout=15, retries=2, logger=_Quiet())
     o.update(kw)
     return o
@@ -501,7 +513,6 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
 
 
 # ----------------------------------------------------------------------------- worker process
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CHILD = "import sys; sys.path.insert(0, sys.argv[1]); from wled_audio.fullsong import _child; _child()"
 _procs: dict = {}                    # running worker process -> song key
 _latest = [""]                      # the newest song asked for: older jobs give way to it
@@ -513,7 +524,7 @@ def _child():
     import queue
     # Move the message pipes off the standard handles (private, non-inheritable copies) and
     # point stdin/stdout at NUL: stray prints can't corrupt the messages, and the processes
-    # yt-dlp starts (Deno) don't inherit a pipe that a thread here is blocked reading - on
+    # yt-dlp starts (Node.js or Deno) don't inherit a pipe that a thread here is blocked reading - on
     # Windows that makes their start hang.
     inp = os.fdopen(os.dup(0), "r", encoding="utf-8")
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
@@ -538,6 +549,23 @@ def _child():
     if not first.strip():                    # parent gone before sending a job: nothing to do
         return
     job = json.loads(first)
+    if job.get("selftest"):
+        # Offline packaging check. Run before the EOF watcher as the test closes stdin.
+        try:
+            import av
+            import yt_dlp
+            from yt_dlp_ejs.yt import solver
+            with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+                info = ydl._js_runtimes["node"].info
+                if not info or not info.supported or info.path != _BUNDLED_NODE:
+                    raise RuntimeError("yt-dlp could not start the bundled Node.js")
+                if not solver.core() or not solver.lib():
+                    raise RuntimeError("Missing yt-dlp JavaScript files")
+            send(ok=True, msg=info.version)
+        except Exception as exc:
+            send(ok=False, msg=str(exc))
+        out.close()
+        return
 
     def read():
         for line in inp:
