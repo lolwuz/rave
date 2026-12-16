@@ -88,7 +88,7 @@ Needs Python 3.13. For a Start menu or desktop shortcut, point it at `pythonw.ex
 
 To build the installer yourself: `pip install pyinstaller`, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. The setup lands in `installer\Output\`.
 
-To try the show, choose **Music** in the title bar and open **Visualizer**. Pick a look to keep it on screen or turn on **Auto** to follow the sections of the song. **F11** opens fullscreen. Leave **Learn songs** on in Settings to recognise returning tracks by sound.
+To try the show, choose **Music** in the title bar and open **Visualizer**. Pick a look to keep it on screen or turn on **Auto** to follow the sections of the song. **F11** opens fullscreen. Leave **Learn songs** on in Settings to recognise returning tracks by sound. Turn on **Song map** or press **M** in the visualizer to follow a learned song’s sections, colours, drops and playback position across the top of the picture.
 
 ## Check the show
 

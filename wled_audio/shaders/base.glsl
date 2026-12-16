@@ -22,8 +22,8 @@ layout(std140, binding = 0) uniform U {
     vec4 fx;      // stereo balance -1..1, look fade 0..1, song seed 0..1, variation 0..1 (new per part)
     vec4 fx2;     // light moving on the strip: left half, right half (-1..1); title overlay alpha; tempo scale (1 = 120 BPM)
     vec4 keyCol;  // linear key colour, alpha = musical activity (1 for non-audio sources)
-    vec4 fillCol;
-    vec4 accCol;
+    vec4 fillCol; // alpha = song map opacity
+    vec4 accCol;  // alpha = playhead x in the map texture (-1 while finding the position)
     vec4 beat;    // beats counted so far (whole; tm.z is the part after the point), beat in the bar 0..3, light wall pattern, music playing 0..1
     vec4 peaks[6]; // the spectrum bands' peaks: they jump up with the band and sink slowly
     vec4 wallfx;  // light wall hand-over: the pattern that is leaving, how far the hand-over is (0..1, 1 = done), its kind, how intense this turn is 0..1

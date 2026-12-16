@@ -12,6 +12,7 @@ layout(binding = 5) uniform sampler2D bloom3;   // 1/16
 layout(binding = 6) uniform sampler2D bloom4;   // 1/32
 layout(binding = 7) uniform sampler2D titleTex; // song title, white on transparent
 layout(binding = 8) uniform sampler2D gameTex;  // the pad game: the middle of the picture, 1.2 x its height wide
+layout(binding = 9) uniform sampler2D mapTex;   // static song timeline, premultiplied sRGB
 
 vec3 finish(vec3 c, vec2 uv) {
     vec2 v = (uv - 0.5) * vec2(1.0, 1.15);
@@ -117,5 +118,25 @@ void main() {
             c = c * (1.0 - gx.a) + lin * (cfg.y > 0.5 ? 1.25 : 1.0);
         }
     }
-    fragColor = vec4(finish(c, vUV), 1.0);
+    c = finish(c, vUV);
+    // Keep the map above the camera effects and the title. Only the playhead moves.
+    if (fillCol.a > 0.0) {
+        float h = clamp(0.94 * A * 110.0 / 1200.0, 0.08, 0.19);
+        vec2 uvMap = vec2((vUV.x - 0.03) / 0.94, (0.975 - vUV.y) / h);
+        if (all(greaterThan(uvMap, vec2(0.0))) && all(lessThan(uvMap, vec2(1.0)))) {
+            vec4 m = texture(mapTex, uvMap);
+            vec3 ink = m.rgb / max(m.a, 1e-4);
+            if (accCol.a >= 0.0) {
+                vec2 px = (uvMap - vec2(accCol.a, 15.0 / 110.0)) * vec2(0.94, h) * res.xy;
+                float scale = h * res.y / 110.0;
+                float stem = length(vec2(px.x, max(0.0, abs(px.y - 36.0 * scale) - 35.0 * scale)));
+                float dist = min(length(px) - 5.0 * scale, stem - max(1.0, 1.25 * scale));
+                ink *= 0.25 + 0.75 * smoothstep(0.5, 0.5 + 2.0 * scale, dist);
+                ink = mix(ink, vec3(1.0, 0.68, 0.22), 1.0 - smoothstep(-0.5, 0.5, dist));
+            }
+            if (cfg.y > 0.5) ink = pow(ink, vec3(2.2)) * cfg.z;
+            c = mix(c, ink, m.a * fillCol.a);
+        }
+    }
+    fragColor = vec4(c, 1.0);
 }

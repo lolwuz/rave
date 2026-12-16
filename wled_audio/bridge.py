@@ -46,7 +46,7 @@ EDGE_KEYS = ["", "bottom", "top", "left", "right"]
 MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 # settings the pages use that have no entry in the engine's defaults
 EXTRA_DEFAULTS = {"vis_look": "arena", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
-                  "vis_display": ""}
+                  "vis_display": "", "vis_song_map": False}
 _MISSING = object()
 # what drives the lights: the title bar and the tray menu
 POWER = (("music", "Music"), ("screen", "Screen"), ("both", "Screen + music"), ("midi", "MIDI"), ("off", "Off"))
@@ -125,6 +125,7 @@ class Backend(QObject):
         self.devices = []
         self.monitors = []
         self._tick_n = 0
+        self._timeline = None
         self._wled_seen = set()
         self._discovered = None
         self._discover_auto = False
@@ -165,6 +166,7 @@ class Backend(QObject):
             "vis_auto": self.vis.set_auto,
             "vis_hdr": lambda v: self.vis.rebuild(),
             "vis_titles": lambda v: None,
+            "vis_song_map": lambda v: None,
             "game_sound": self.game.sound_changed,
             "game_sound_vol": lambda v: self.save(),
             "game_surge": self.game.surge_changed,
@@ -675,12 +677,16 @@ class Backend(QObject):
                 colors = [QColor(int(c[0]), int(c[1]), int(c[2])) for c in cols]
                 for it in spec:
                     it.set_data(f.bands, colors, f.beat, f.kick)
-            if n % 6 == 0:                       # song map at ~10 Hz (only the playhead repaints)
-                self._refresh_map(f)
             steady = not f.silent and (f.beat_lock if f.beat_lock is not None else f.beat_conf > 0.15)
             self.live("h_bar", f.bar_beat % 4 if steady else -1)      # the lit beat dot under the BPM
-        if self.vis.wants_data():                # GPU visualizer: frames come from the engine itself
+        showing_vis = self.vis.wants_data()
+        if showing_vis:                          # GPU visualizer: frames come from the engine itself
             self.vis.set_style(pal.lut, self.settings.get("brightness", 1.0))
+        overlay = showing_vis and self.settings["vis_song_map"]
+        if not overlay:
+            self.vis.state.timeline = None
+        if n % 6 == 0 and (page == "home" or overlay):
+            self._refresh_map(f, overlay)
         if page == "screen" and n % 2 == 0:
             st = self.settings
             for it in items.each("band"):
@@ -710,13 +716,18 @@ class Backend(QObject):
         if n % 6 == 0 and (shown or n % 30 == 0):    # text at ~10 Hz keeps the layout calm (in the tray: 2 Hz)
             self._refresh_text(f, pal)
 
-    def _refresh_map(self, f):
+    def _refresh_map(self, f, overlay=False):
         e = self.engine
         d = e.director
         lr = e.learner
         song = lr.song
         maps = items.each("songmap")
-        if self.settings.get("source", "music") in ("screen", "midi"):
+        music = self.settings.get("source", "music") in ("music", "both")
+        if not music or song is None:
+            self._timeline = self.vis.state.timeline = None
+            if not maps:
+                return
+        if not music:
             for m in maps:
                 m.set_placeholder("Song map", "Switch to Music or Screen + music to see the light map of the song that's playing")
             self.live("h_map", "")
@@ -748,11 +759,20 @@ class Backend(QObject):
         try:
             specs = dict(t.group_palettes) if t is not None else {}
         except RuntimeError:                    # changed by the engine thread mid-copy; next tick
-            specs = None
+            specs = self._timeline.specs if self._timeline and self._timeline.song is song else {}
+        fallback = (t.palette if t is not None else "") or d.pal_name
+        prev = self._timeline
+        if prev is None or prev.song is not song or prev.specs != specs or prev.fallback != fallback:
+            self._timeline = items.SongTimeline(song, specs, fallback)
         sy = lr.sync
         pos = sy.time(time.perf_counter()) if (sy is not None and sy.locked) else None
+        if overlay:
+            self.vis.state.timeline = self._timeline
+            self.vis.state.map_pos = pos
+        if not maps:
+            return
         for m in maps:
-            m.set_song(song, m.specs if specs is None else specs, (t.palette if t is not None else "") or d.pal_name)
+            m.set_song(self._timeline)
             m.set_pos(pos)
         info = f"{len(song.sections)} parts · {len(song.movements)} movements"
         if len(song.drops):

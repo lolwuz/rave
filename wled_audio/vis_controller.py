@@ -213,6 +213,9 @@ class VisController(QObject):
     def titles_wanted(self) -> bool:
         return bool(self.settings.get("vis_titles", True))
 
+    def toggle_song_map(self):
+        self.backend.put("vis_song_map", not self.settings.get("vis_song_map", False))
+
     # ------------------------------------------------------------------ HDR, displays
     def hdr_wanted(self) -> bool:
         return bool(self.settings.get("vis_hdr", True))
@@ -333,8 +336,18 @@ class VisController(QObject):
         else:
             out = "SDR" + ("  ·  HDR off" if not self.hdr_wanted() else "")
         where = f"fullscreen on {len(self.fs)} display{'s' if len(self.fs) > 1 else ''}  ·  " if self.fs else ""
+        hint = ""
+        if self.settings.get("vis_song_map"):
+            if self.state.game is not None and self.state.game.on:
+                hint = "  ·  Song map hidden during pad game"
+            elif self.settings.get("source") not in ("music", "both"):
+                hint = "  ·  Switch to Music or Screen + music for the song map"
+            elif self.state.timeline is None:
+                hint = "  ·  Waiting for a learned song"
+            elif self.state.map_pos is None:
+                hint = "  ·  Finding song position…"
         self.backend.live("v_info", f"Direct3D 11  ·  {out}  ·  {where}{w.fps:.0f} fps  ·  "
-                                    f"{w.cpu_ms:.2f} ms CPU per frame")
+                                    f"{w.cpu_ms:.2f} ms CPU per frame{hint}")
 
     def shutdown(self):
         self.leave_fullscreen()

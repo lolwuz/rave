@@ -514,81 +514,28 @@ def fmt_time(t: float) -> str:
     return f"{m}:{s:02d}"
 
 
-class SongMap(Painted):
-    """The learned light show of the current song as a 2D timeline.
+class SongTimeline:
+    """Static artwork shared by Now playing and the visualizer. Only the playhead moves."""
+    OVERLAY_SIZE = (2400, 220)   # 1200 x 110 logical pixels at 2x
+    PAD = 16
 
-    Horizontal axis is song time. From top to bottom: drop markers, the song parts (intro /
-    verse / chorus ...), one colour band per movement painted with that movement's palette,
-    accent ticks and a time axis. Everything except the playhead is painted once into a
-    cached pixmap (per size / song / palettes / theme), so the 10 Hz playhead updates stay
-    cheap."""
-    KIND = "songmap"
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setImplicitHeight(MAP_HEIGHT)
-        self.setAcceptHoverEvents(True)
-        self.song = None
-        self.specs: dict = {}            # movement group -> palette spec
-        self.fallback = ""
-        self.pos = None                  # playhead, song seconds (None = unknown)
-        self.placeholder = ("", "", None)   # (title, text, progress 0..1 or None)
-        self._pm = None
-        self._key = None
+    def __init__(self, song, specs: dict, fallback: str):
+        self.song, self.specs, self.fallback = song, specs, fallback
         self._luts: dict = {}
-        self._font = ui_font(11)
-        self._font_num = num_font(7.5)          # time axis: fixed-width digits
-        self._font_b = ui_font(11, True)
-        self._font_t = ui_font(13.5, True)
 
-    # ------------------------------------------------------------------ state
-    def set_song(self, song, specs: dict, fallback: str):
-        """Show a learned song. specs: {group: palette spec}; fallback for groups without one."""
-        if song is not self.song or specs != self.specs or fallback != self.fallback:
-            self.song, self.specs, self.fallback = song, dict(specs), fallback
-            self._key = None
-            self.update()
-
-    def set_placeholder(self, title: str, text: str, progress=None):
-        if progress is not None:
-            progress = round(max(0.0, min(1.0, float(progress))), 3)
-        ph = (title, text, progress)
-        if self.song is not None or ph != self.placeholder:
-            self.song, self.pos = None, None
-            self.placeholder = ph
-            self._key = None
-            self.update()
-
-    def set_pos(self, t):
-        """Move the playhead (repaints just the strip around the old and new position)."""
-        if self.song is None:
-            return
-        if t is not None:
-            t = float(min(max(t, self.song.pos0), self.song.end))
-        old = self.pos
-        if t == old:
-            return
-        self.pos = t
-        if old is None or t is None or self._key is None:
-            self.update()
-            return
-        xa, xb = self._x(old), self._x(t)
-        if abs(xb - xa) < 0.05:
-            return
-        self.update(QRect(int(min(xa, xb)) - 8, 0, int(abs(xb - xa)) + 17, Y_ACC + H_ACC + 2))
-
-    # ------------------------------------------------------------------ geometry
-    def _span(self):
+    def span(self):
         s = self.song
         return s.pos0, max(s.pos0 + 1.0, s.end)
 
-    def _x(self, t: float) -> float:
-        a, b = self._span()
-        return (t - a) / (b - a) * self.width()
+    def fraction(self, t):
+        a, b = self.span()
+        return (t - a) / (b - a)
 
-    def _t(self, x: float) -> float:
-        a, b = self._span()
-        return a + x / max(1.0, self.width()) * (b - a)
+    def overlay_x(self, t):
+        if t is None:
+            return -1.0
+        pad = self.PAD / (self.OVERLAY_SIZE[0] / 2)
+        return pad + min(1.0, max(0.0, self.fraction(t))) * (1 - 2 * pad)
 
     def _lut(self, group):
         spec = self.specs.get(str(group)) or self.fallback
@@ -599,58 +546,23 @@ class SongMap(Painted):
                 self._luts[spec] = None
         return self._luts[spec]
 
-    # ------------------------------------------------------------------ painting
-    def paint(self, p: QPainter):
-        w, h = self.width(), self.height()
-        dpr = self.dpr()
-        acc = accent()
-        key = (w, h, dpr, is_dark(), acc.rgb(), id(self.song), tuple(sorted(self.specs.items())),
-               self.fallback, self.placeholder)
-        if key != self._key or self._pm is None:
-            self._pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
-            self._pm.setDevicePixelRatio(dpr)
-            self._pm.fill(Qt.GlobalColor.transparent)
-            bp = QPainter(self._pm)
-            bp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            bp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            if self.song is None:
-                self._paint_placeholder(bp, w, h)
-            else:
-                self._paint_static(bp, w)
-            bp.end()
-            self._key = key
-        p.drawPixmap(0, 0, self._pm)
-        if self.song is not None and self.pos is not None:
+    def overlay_image(self):
+        image = QImage(*self.OVERLAY_SIZE, QImage.Format.Format_RGBA8888_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        w, h = image.width() / 2, image.height() / 2
+        with QPainter(image) as p:
+            p.scale(2, 2)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            self._paint_playhead(p, acc)
+            p.setPen(QPen(QColor(255, 255, 255, 42), 1))
+            p.setBrush(QColor(10, 10, 17, 222))
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 12, 12)
+            p.translate(self.PAD, (h - MAP_HEIGHT) / 2)
+            self.paint(p, w - 2 * self.PAD)
+        return image
 
-    def _paint_placeholder(self, p: QPainter, w, h):
-        title, text, prog = self.placeholder
-        r = QRectF(0.5, 0.5, w - 1, h - 1)
-        p.setBrush(_ink(8))
-        pen = QPen(_ink(40), 1, Qt.PenStyle.DashLine)
-        pen.setDashPattern([4, 3])
-        p.setPen(pen)
-        p.drawRoundedRect(r, 8, 8)
-        ty = h / 2 - (24 if prog is not None else 18)
-        p.setFont(self._font_t)
-        p.setPen(_ink(215))
-        p.drawText(QRectF(16, ty, w - 32, 20), Qt.AlignmentFlag.AlignCenter, title)
-        p.setFont(self._font)
-        p.setPen(_ink(140))
-        p.drawText(QRectF(16, ty + 21, w - 32, 16), Qt.AlignmentFlag.AlignCenter, text)
-        if prog is not None:
-            bw = min(360.0, w * 0.5)
-            x0, y0 = (w - bw) / 2, ty + 44
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(_ink(30))
-            p.drawRoundedRect(QRectF(x0, y0 + 1, bw, 2), 1, 1)
-            p.setBrush(accent())
-            p.drawRoundedRect(QRectF(x0, y0, max(4.0, bw * prog), 4), 2, 2)
-
-    def _paint_static(self, p: QPainter, w):
+    def paint(self, p: QPainter, w):
         s = self.song
-        x = self._x
+        x = lambda t: self.fraction(t) * w
         dark = is_dark()
         left, vcenter = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignVCenter
         p.setPen(Qt.PenStyle.NoPen)
@@ -674,8 +586,9 @@ class SongMap(Painted):
                 p.drawRect(QRectF(xx - 0.5, Y_SEC, 1, Y_ACC + H_ACC - Y_SEC))
 
         # song parts
-        fm = QFontMetricsF(self._font_b)
-        p.setFont(self._font_b)
+        font = ui_font(11, True)
+        fm = QFontMetricsF(font)
+        p.setFont(font)
         for t0, t1, role in s.sections:
             r = QRectF(x(t0) + 1, Y_SEC, max(1.0, x(t1) - x(t0) - 2), H_SEC)
             c = QColor(ROLE_COLORS.get(role, "#8f9bb3"))
@@ -765,12 +678,13 @@ class SongMap(Painted):
             p.drawPath(tri)
 
         # time axis
-        a, b = self._span()
+        a, b = self.span()
         dur = b - a
-        fm = QFontMetricsF(self._font_num)
+        font = num_font(7.5)
+        fm = QFontMetricsF(font)
         lw = fm.horizontalAdvance("00:00") + 26
         step = next((st for st in (5, 10, 15, 30, 60, 120, 300, 600) if st / dur * w >= lw), 1200)
-        p.setFont(self._font_num)
+        p.setFont(font)
         t = (int(a // step) + 1) * step if a > 0.5 else step
         p.setPen(_ink(130))
         p.drawText(QRectF(0, Y_AXIS, 60, H_AXIS), left | vcenter, fmt_time(a))
@@ -784,6 +698,121 @@ class SongMap(Painted):
                 p.drawText(QRectF(xx - 30, Y_AXIS, 60, H_AXIS), Qt.AlignmentFlag.AlignCenter, txt)
             t += step
         p.drawText(QRectF(w - 60, Y_AXIS, 60, H_AXIS), Qt.AlignmentFlag.AlignRight | vcenter, end_txt)
+
+
+class SongMap(Painted):
+    """The learned light show of the current song as a 2D timeline.
+
+    Horizontal axis is song time. From top to bottom: drop markers, the song parts (intro /
+    verse / chorus ...), one colour band per movement painted with that movement's palette,
+    accent ticks and a time axis. Everything except the playhead is painted once into a
+    cached pixmap (per size / song / palettes / theme), so the 10 Hz playhead updates stay
+    cheap."""
+    KIND = "songmap"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setImplicitHeight(MAP_HEIGHT)
+        self.setAcceptHoverEvents(True)
+        self.timeline = None
+        self.pos = None                  # playhead, song seconds (None = unknown)
+        self.placeholder = ("", "", None)   # (title, text, progress 0..1 or None)
+        self._pm = None
+        self._key = None
+        self._font = ui_font(11)
+        self._font_t = ui_font(13.5, True)
+
+    # ------------------------------------------------------------------ state
+    def set_song(self, timeline: SongTimeline):
+        if timeline is not self.timeline:
+            self.timeline = timeline
+            self._key = None
+            self.update()
+
+    def set_placeholder(self, title: str, text: str, progress=None):
+        if progress is not None:
+            progress = round(max(0.0, min(1.0, float(progress))), 3)
+        ph = (title, text, progress)
+        if self.timeline is not None or ph != self.placeholder:
+            self.timeline, self.pos = None, None
+            self.placeholder = ph
+            self._key = None
+            self.update()
+
+    def set_pos(self, t):
+        """Move the playhead (repaints just the strip around the old and new position)."""
+        if self.timeline is None:
+            return
+        if t is not None:
+            s = self.timeline.song
+            t = float(min(max(t, s.pos0), s.end))
+        old = self.pos
+        if t == old:
+            return
+        self.pos = t
+        if old is None or t is None or self._key is None:
+            self.update()
+            return
+        xa, xb = self._x(old), self._x(t)
+        if abs(xb - xa) < 0.05:
+            return
+        self.update(QRect(int(min(xa, xb)) - 8, 0, int(abs(xb - xa)) + 17, Y_ACC + H_ACC + 2))
+
+    # ------------------------------------------------------------------ geometry
+    def _x(self, t: float) -> float:
+        return self.timeline.fraction(t) * self.width()
+
+    def _t(self, x: float) -> float:
+        a, b = self.timeline.span()
+        return a + x / max(1.0, self.width()) * (b - a)
+
+    # ------------------------------------------------------------------ painting
+    def paint(self, p: QPainter):
+        w, h = self.width(), self.height()
+        dpr = self.dpr()
+        acc = accent()
+        key = (w, h, dpr, is_dark(), acc.rgb(), self.timeline, self.placeholder)
+        if key != self._key or self._pm is None:
+            self._pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
+            self._pm.setDevicePixelRatio(dpr)
+            self._pm.fill(Qt.GlobalColor.transparent)
+            bp = QPainter(self._pm)
+            bp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            bp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            if self.timeline is None:
+                self._paint_placeholder(bp, w, h)
+            else:
+                self.timeline.paint(bp, w)
+            bp.end()
+            self._key = key
+        p.drawPixmap(0, 0, self._pm)
+        if self.timeline is not None and self.pos is not None:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self._paint_playhead(p, acc)
+
+    def _paint_placeholder(self, p: QPainter, w, h):
+        title, text, prog = self.placeholder
+        r = QRectF(0.5, 0.5, w - 1, h - 1)
+        p.setBrush(_ink(8))
+        pen = QPen(_ink(40), 1, Qt.PenStyle.DashLine)
+        pen.setDashPattern([4, 3])
+        p.setPen(pen)
+        p.drawRoundedRect(r, 8, 8)
+        ty = h / 2 - (24 if prog is not None else 18)
+        p.setFont(self._font_t)
+        p.setPen(_ink(215))
+        p.drawText(QRectF(16, ty, w - 32, 20), Qt.AlignmentFlag.AlignCenter, title)
+        p.setFont(self._font)
+        p.setPen(_ink(140))
+        p.drawText(QRectF(16, ty + 21, w - 32, 16), Qt.AlignmentFlag.AlignCenter, text)
+        if prog is not None:
+            bw = min(360.0, w * 0.5)
+            x0, y0 = (w - bw) / 2, ty + 44
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_ink(30))
+            p.drawRoundedRect(QRectF(x0, y0 + 1, bw, 2), 1, 1)
+            p.setBrush(accent())
+            p.drawRoundedRect(QRectF(x0, y0, max(4.0, bw * prog), 4), 2, 2)
 
     def _paint_playhead(self, p: QPainter, acc: QColor):
         xx = self._x(self.pos)
@@ -799,22 +828,23 @@ class SongMap(Painted):
 
     # ------------------------------------------------------------------ hover info
     def hoverMoveEvent(self, e):
-        s = self.song
-        if s is None:
+        if self.timeline is None:
             return
+        s = self.timeline.song
         t = self._t(e.position().x())
         part = next((r for a, b, r in s.sections if a <= t < b), "")
         mv = next(((g, sh) for a, b, g, sh in s.movements if a <= t < b), None)
         lines = [fmt_time(t) + (f"  ·  {ROLE_NAMES.get(part, part)}" if part else "")]
         if mv is not None:
-            spec = self.specs.get(str(mv[0])) or self.fallback
+            spec = self.timeline.specs.get(str(mv[0])) or self.timeline.fallback
             if spec.startswith("blend:"):
                 _, pa, pb, f = spec.split(":")
                 col = f"{label(pa)} → {label(pb)} ({float(f):.0%})"
             else:
                 col = label(spec)
             lines.append(f"Movement {mv[0]}  ·  {col}")
-        px = (self._span()[1] - self._span()[0]) / max(1.0, self.width())     # seconds per pixel
+        a, b = self.timeline.span()
+        px = (b - a) / max(1.0, self.width())     # seconds per pixel
         if len(s.drops) and np.min(np.abs(np.asarray(s.drops, np.float64) - t)) < 6 * px:
             lines.append("Drop")
         QToolTip.showText(e.globalPosition().toPoint(), "\n".join(lines))

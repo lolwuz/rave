@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from wled_audio.analysis import Features
+from wled_audio.bridge import Backend, EXTRA_DEFAULTS
 from wled_audio.vis_controller import VisController, auto_look
 from wled_audio.visualizer import CALM_LOOKS, LOOK_KEYS, UBUF_SIZE, Pipeline, VisState, WallShow
 
@@ -208,6 +209,45 @@ class VisualizerTests(unittest.TestCase):
             ctl = VisController(backend)
         ctl.state = self.st
         return ctl
+
+    def test_map_shortcut_toggles_the_saved_setting(self):
+        ctl = self.auto_controller()
+        self.assertFalse(EXTRA_DEFAULTS["vis_song_map"])
+        ctl.toggle_song_map()
+        self.assertTrue(ctl.settings["vis_song_map"])
+        ctl.toggle_song_map()
+        self.assertFalse(ctl.settings["vis_song_map"])
+
+    def test_song_map_tracks_sync_without_a_home_page(self):
+        song = SimpleNamespace(pos0=10, end=130)
+        sync = SimpleNamespace(locked=False, time=lambda now: 70)
+        learner = SimpleNamespace(song=song, sync=sync)
+        theme = SimpleNamespace(group_palettes={}, palette="neon")
+        engine = SimpleNamespace(learner=learner, director=SimpleNamespace(theme=theme))
+        backend = SimpleNamespace(engine=engine, settings={"source": "both"}, _timeline=None,
+                                  vis=SimpleNamespace(state=self.st))
+
+        def refresh():
+            Backend._refresh_map(backend, Features(), overlay=True)
+            return self.uniforms(10)[[95, 99]]  # opacity, playhead
+
+        self.assertEqual(self.uniforms(10)[95], 0)
+        np.testing.assert_array_equal(refresh(), [1, -1])
+        first = self.st.timeline
+        sync.locked = True
+        np.testing.assert_array_equal(refresh(), [1, .5])
+        self.assertIs(first, self.st.timeline)
+        sync.time = lambda now: 160
+        self.assertAlmostEqual(refresh()[1], first.overlay_x(song.end))
+        theme.group_palettes["1"] = "fire"
+        refresh()
+        self.assertIsNot(first, self.st.timeline)
+        backend.settings["source"] = "screen"
+        self.assertEqual(refresh()[0], 0)
+        backend.settings["source"] = "music"
+        self.assertEqual(refresh()[0], 1)
+        learner.song = None
+        self.assertEqual(refresh()[0], 0)
 
     def test_auto_returns_to_a_long_verse_after_the_drop_hold(self):
         ctl = self.auto_controller()

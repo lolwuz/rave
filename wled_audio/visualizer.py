@@ -44,6 +44,7 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication
                            QRhiTextureUploadEntry, QRhiVertexInputLayout, QRhiViewport, QShader, QSurface, QWindow)
 
 from .game_view import GAME_SIZE, GameView
+from .items import SongTimeline
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
 # a frame that fails is written here (the app has no console), and the picture carries on
@@ -232,6 +233,8 @@ class VisState:
         self.seed = 0                         # the song's theme seed: each song gets its own variations
         self.title, self.scene = "", ""
         self.title_ver = 0
+        self.timeline: SongTimeline | None = None
+        self.map_pos = None
         self.calm = False
         self.song_id = self.parts = self.peak_parts = self.drops = 0     # counters the Auto look follows
         self.motion_id = 0
@@ -641,6 +644,8 @@ class VisState:
         u[80:84] = (0.0 if quiet else self.pan, fade, variation, (variation * 7.0 + self.parts * 0.381) % 1.0)
         u[84:88] = (self.flow[0], self.flow[1], title, self._tscale)
         u[88:91], u[92:95], u[96:99] = self.roles[0], self.roles[1], self.roles[2]
+        if self.timeline is not None:
+            u[95], u[99] = 1.0 - game, self.timeline.overlay_x(self.map_pos)
         activity = self.activity if self.music and game == 0 else 1.
         u[91] = activity
         u[16] *= activity
@@ -915,10 +920,12 @@ class Pipeline:
         self.data_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, 4))
         self.hist_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, VisState.H))
         self.title_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*TITLE_SIZE))
+        self.map_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*SongTimeline.OVERLAY_SIZE))
+        self._timeline = None
         self.game_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*GAME_SIZE))
         self.game_view = GameView()
         self.game_a = 0.0                     # how much of the pad game shows (it fades in and out)
-        for t in (self.data_tex, self.hist_tex, self.title_tex, self.game_tex):
+        for t in (self.data_tex, self.hist_tex, self.title_tex, self.game_tex, self.map_tex):
             t.create()
         clamp = QRhiSampler.AddressMode.ClampToEdge
         lin_f, none_f = QRhiSampler.Filter.Linear, QRhiSampler.Filter.None_
@@ -958,7 +965,7 @@ class Pipeline:
                          for i, t in enumerate(self.light)]
         self.srb_light = [self.srb_comp[i ^ 1] for i in range(4)]  # reads the other light buffer of this pair
         self.srb_down = [[srb(b, (src, self.smp)) for src in [self.scene] + self.bloom[:-1]] for b in range(2)]
-        final = [self.scene] + self.bloom + [self.title_tex, self.game_tex]
+        final = [self.scene] + self.bloom + [self.title_tex, self.game_tex, self.map_tex]
         self.srb_final = [srb(b, *[(t, self.smp) for t in final]) for b in range(2)]
         self.p_light = self._pipeline(self.rp, fs["light"], self.srb_light[0])
         self.p_comp = self._pipeline(self.rp, fs["composite"], self.srb_comp[0], blend=True)
@@ -1032,6 +1039,12 @@ class Pipeline:
             self._title_ver = st.title_ver
             d = QRhiTextureSubresourceUploadDescription(st.title_image())
             u.uploadTexture(self.title_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+        if self._timeline is not st.timeline:
+            if st.timeline is not None:
+                image = st.timeline.overlay_image()
+                d = QRhiTextureSubresourceUploadDescription(bytes(image.constBits()))
+                u.uploadTexture(self.map_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
+            self._timeline = st.timeline
         new = st.rows - self._hist_rows
         if new <= 0:
             return
@@ -1121,7 +1134,7 @@ class Pipeline:
 
     def release(self):
         for name in ("p_light", "p_comp", "p_down", "srbs", "rt", "rp", "tex", "ubuf", "data_tex", "hist_tex",
-                     "title_tex", "game_tex", "smp", "hist_smp"):
+                     "title_tex", "game_tex", "map_tex", "smp", "hist_smp"):
             obj = getattr(self, name, None)
             for o in (obj if isinstance(obj, list) else [obj]):
                 try:
@@ -1381,6 +1394,9 @@ class VisWindow(QWindow):
             self.step_look.emit(100 + LOOK_KEYS.index("arena" if k == Qt.Key.Key_Minus else "prism"))
         elif k == Qt.Key.Key_A:
             self.page.set_auto(not self.page.auto_wanted())
+        elif k == Qt.Key.Key_M:
+            if not e.isAutoRepeat():
+                self.page.toggle_song_map()
         elif k == Qt.Key.Key_W:
             self.page.step_wall()
         else:

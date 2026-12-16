@@ -109,6 +109,15 @@ Item {
                 ToolTip.delay: 500
             }
             Switch {
+                text: "Song map"
+                checked: !!S.vis_song_map
+                onToggled: S.vis_song_map = checked
+                Accessible.description: ToolTip.text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: "Show the timeline and playhead over the visualizer for learned songs, including in fullscreen (M)"
+                ToolTip.delay: 500
+            }
+            Switch {
                 text: "HDR"
                 checked: !!S.vis_hdr
                 onToggled: S.vis_hdr = checked
@@ -147,7 +156,7 @@ Item {
             }
         }
         Caption {
-            text: "F11 or double-click for fullscreen  ·  Esc to leave  ·  ← → or 1–9, 0, −, = for looks  ·  W for wall patterns  ·  A for Auto"
+            text: "F11 or double-click for fullscreen  ·  Esc to leave  ·  ← → or 1–9, 0, −, = for looks  ·  W for wall patterns  ·  A for Auto  ·  M for song map"
             elide: Text.ElideRight
             Layout.fillWidth: true
         }
