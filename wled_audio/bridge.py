@@ -649,9 +649,9 @@ class Backend(QObject):
         if key == getattr(self, "_tray_key", None):
             return
         self._tray_key = key
-        self.tray_modes[key].setChecked(True)
-        tips = dict(screen="Screen light", music="Music light show", midi="MIDI controller", off="Off")
-        self.tray.setToolTip(f"RAVE · {tips[key]}")
+        action = self.tray_modes[key]
+        action.setChecked(True)
+        self.tray.setToolTip(f"RAVE · {action.text()}")
 
     # --------------------------------------------------------------------- refresh
     def _tick(self):
