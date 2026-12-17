@@ -46,6 +46,7 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication
                            QRhiTextureUploadEntry, QRhiVertexInputLayout, QRhiViewport, QShader, QSurface, QWindow)
 
 from .game_view import GAME_SIZE, GameView
+from .hdr10plus import GamingOutput
 from .items import SongTimeline
 from .visual_score import VisualScore
 
@@ -156,7 +157,7 @@ def output_for_window(hwnd: int) -> dict | None:
         hmon = u.MonitorFromWindow(wintypes.HWND(hwnd), 2)
         mi = _MONITORINFOEX()
         mi.cbSize = ctypes.sizeof(_MONITORINFOEX)
-        if not u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        if not u.GetMonitorInfoW(wintypes.HMONITOR(hmon), ctypes.byref(mi)):
             return None
         for o in dxgi_outputs():
             if o["name"] == mi.szDevice:
@@ -955,7 +956,7 @@ class VisState:
         return bytes(img.constBits())[: w * h * 4]
 
     def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0, wall=0,
-                 game=0.0, game_fx=None, outgoing=None, reset_particles=False) -> bytes:
+                 game=0.0, game_fx=None, outgoing=None, reset_particles=False, gaming=False) -> bytes:
         u = np.zeros(UBUF_SIZE // 4, np.float32)
         pos = self.beat_at(now)
         whole = int(np.floor(pos))
@@ -969,7 +970,7 @@ class VisState:
         quiet = now - self.fed > 0.5                     # no data (page just opened, engine stalled)
         u[12:16] = self.audio * (0.0 if quiet else 1.0)
         u[16:20] = (self.hit, self.intensity, self.n, 1.0 if self.has_top else 0.0)
-        u[20:24] = (look, 1.0 if hdr else 0.0, white, peak)
+        u[20:24] = (look, (2.0 if gaming else 1.0) if hdr else 0.0, white, peak)
         u[24:28] = (self.head(now), self.H, self.RATE, 1.0 if fb_up else 0.0)
         u[28:32] = self.avg
         u[32:56] = self.bands
@@ -1488,7 +1489,7 @@ class Pipeline:
 
     def draw(self, cb, target, p_final, now: float, dt: float, look: int, fade: float = 1.0, epoch=None,
              hdr: bool = False, white: float = 1.0, peak: float = 1.0, title: float = 0.0, after=None,
-             wall=0):
+             wall=0, gaming=False):
         """Record one frame into `target` (already sized like the last ensure()). `after` is a
         resource batch to run when the final pass ends (a readback)."""
         r = self.rhi
@@ -1505,7 +1506,7 @@ class Pipeline:
             now, dt, (size.width(), size.height()), (ls.width(), ls.height()), look, hdr, white, peak,
             r.isYUpInFramebuffer(), fade, title, wall, self.game_a,
             (self.game_view.bursts, self.game_view.show) if self.game_a > 0.0 else None,
-            outgoing=self._outgoing, reset_particles=self.clear and look == NEBULA)
+            outgoing=self._outgoing, reset_particles=self.clear and look == NEBULA, gaming=gaming)
         u.updateDynamicBuffer(self.ubuf[bank], 0, values)
         if self._outgoing is not None:
             old = np.frombuffer(values, np.float32).copy()
@@ -1591,6 +1592,10 @@ class VisWindow(QWindow):
         self.error = ""
         self.active = True
         self.hdr = False
+        self.gaming = GamingOutput()
+        self._gaming_display = ""
+        self._gaming_attempted = False
+        self.last_output = ""
         self.white = 1.0                  # scRGB value of SDR white
         self.peak = 4.0                   # highlight peak in SDR-white units
         self.white_nits = 80.0
@@ -1603,6 +1608,7 @@ class VisWindow(QWindow):
         self.profile = None              # list -> per-frame timings (tests)
         self.screenChanged.connect(lambda *_: self._mark_sc_dirty())
         if fullscreen:
+            QGuiApplication.instance().applicationStateChanged.connect(self._app_state_changed)
             self._cursor_timer = QTimer(self)
             self._cursor_timer.setSingleShot(True)
             self._cursor_timer.timeout.connect(lambda: self.setCursor(QCursor(Qt.CursorShape.BlankCursor)))
@@ -1612,6 +1618,16 @@ class VisWindow(QWindow):
     def _mark_sc_dirty(self):
         self._sc_dirty = True
         self.requestUpdate()
+
+    def _suspend_gaming(self):
+        self.gaming.stop()
+        self._gaming_attempted = False
+
+    def _app_state_changed(self, state):
+        if state != Qt.ApplicationState.ApplicationActive:
+            self._suspend_gaming()
+        elif self.active:
+            self.requestUpdate()
 
     def _init(self) -> bool:
         try:
@@ -1658,13 +1674,17 @@ class VisWindow(QWindow):
         sc.setRenderPassDescriptor(self.rp2)
         self.sc = sc
         self.hdr = hdr_ok
+        self._gaming_display = o["name"] if hdr_ok and self.fullscreen and self.page.gaming_wanted() else ""
         self.white = self.white_nits / 80.0 if hdr_ok else 1.0
-        self.peak = max(1.25, self.peak_nits / max(self.white_nits, 1.0)) if hdr_ok else 1.0
+        # The regular HDR shader applies its own minimum headroom. Gaming
+        # should respect the calibrated peak even when SDR white is high.
+        self.peak = max(1.0, self.peak_nits / max(self.white_nits, 1.0)) if hdr_ok else 1.0
         self._sc_ok = sc.createOrResize()
         self.p2 = self.pipe.final_pipeline(self.rp2)
         self._sc_dirty = False
 
     def _drop_swapchain(self):
+        self._suspend_gaming()
         for name in ("p2", "sc", "rp2"):
             obj = getattr(self, name, None)
             if obj is not None:
@@ -1726,6 +1746,11 @@ class VisWindow(QWindow):
         size = sc.currentPixelSize()
         if size.isEmpty():
             return
+        # Try once per foreground session, outside beginFrame/endFrame.
+        if self._gaming_display and not self._gaming_attempted and (
+                QGuiApplication.applicationState() == Qt.ApplicationState.ApplicationActive):
+            self._gaming_attempted = True
+            self.gaming.start(self._gaming_display)
         t_b = time.perf_counter()
         try:
             self.pipe.ensure(size, self.page.full_detail_wanted())
@@ -1756,7 +1781,10 @@ class VisWindow(QWindow):
             look, fade, epoch = self.page.look_state(now)
             title = self.state.title_alpha(now) if (self.fullscreen and self.page.titles_wanted()) else 0.0
             self.pipe.draw(sc.currentFrameCommandBuffer(), sc.currentFrameRenderTarget(), self.p2, now, dt, look,
-                           fade, epoch, self.hdr, self.white, self.peak, title, wall=self.page.wall_state(now))
+                           fade, epoch, self.hdr, self.white, self.peak, title, wall=self.page.wall_state(now),
+                           gaming=self.gaming.active)
+            if self.fullscreen and (self._gaming_attempted or not self._gaming_display):
+                self.last_output = "HDR10+ Gaming" if self.gaming.active else ("HDR" if self.hdr else "SDR")
             self._cpu_acc = getattr(self, "_cpu_acc", 0.0) + (time.perf_counter() - t_cpu)
         finally:
             t_e = time.perf_counter()
@@ -1783,6 +1811,8 @@ class VisWindow(QWindow):
                 if not self._init():
                     return
             self.render()
+        else:
+            self._suspend_gaming()
 
     def resizeEvent(self, e):
         if self.rhi is not None and self.isExposed():

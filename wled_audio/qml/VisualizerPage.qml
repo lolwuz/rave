@@ -118,7 +118,7 @@ Item {
                 onToggled: S.vis_song_map = checked
                 Accessible.description: ToolTip.text
                 ToolTip.visible: hovered || visualFocus
-                ToolTip.text: "Show the timeline and playhead over the visualizer for learned songs, including in fullscreen (M)"
+                ToolTip.text: "Show a compact timeline and playhead over the visualizer for learned songs, including in fullscreen (M)"
                 ToolTip.delay: 500
             }
             Switch {
@@ -128,6 +128,16 @@ Item {
                 Accessible.description: ToolTip.text
                 ToolTip.visible: hovered || visualFocus
                 ToolTip.text: "Brighter-than-white lamps and flashes on displays with HDR turned on"
+                ToolTip.delay: 500
+            }
+            Switch {
+                text: "HDR10+"
+                enabled: !!S.vis_hdr
+                checked: !!S.vis_hdr10plus
+                onToggled: S.vis_hdr10plus = checked
+                Accessible.description: ToolTip.text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: "Try HDR10+ Gaming in fullscreen on supported NVIDIA HDMI displays. Other HDR displays keep regular HDR."
                 ToolTip.delay: 500
             }
             Switch {

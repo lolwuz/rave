@@ -14,10 +14,18 @@ layout(binding = 7) uniform sampler2D titleTex; // song title, white on transpar
 layout(binding = 8) uniform sampler2D gameTex;  // the pad game: the middle of the picture, 1.2 x its height wide
 layout(binding = 9) uniform sampler2D mapTex;   // static song timeline, premultiplied sRGB
 
-vec3 finish(vec3 c, vec2 uv) {
+vec3 finish(vec3 c, vec2 uv, float surroundLight) {
     vec2 v = (uv - 0.5) * vec2(1.0, 1.15);
     c *= 1.0 - (0.5 + 0.25 * song.z) * smoothstep(0.3, 0.9, length(v));   // the build-up closes in
     float m = max(max(c.r, c.g), c.b);
+    if (cfg.y > 1.5) {
+        // HDR10+ Gaming uses source-side tone mapping. Preserve hue and
+        // SDR white. Give isolated sparks more headroom than broad washes.
+        float room = max(.001, cfg.w - 1.);
+        room *= 1. - .32 * smoothstep(.18, 1.6, surroundLight);
+        if (m > 1.) c *= (1. + room * (1. - exp(-(m - 1.) / room))) / m;
+        return c * cfg.z;
+    }
     if (cfg.y > 0.5) {
         // HDR: 1.0 = SDR white; very hot light turns white and rolls off softly towards the peak
         c += vec3(max(m - 2.0, 0.0) * 0.10);
@@ -80,7 +88,8 @@ void main() {
     vec3 nearby = texture(bloom1, f).rgb;
     vec3 nearGlow = local * .30 + nearby * .26;
     vec3 middle = texture(bloom2, f).rgb;
-    vec3 haze = middle * .20 + texture(bloom3, f).rgb * .14 + texture(bloom4, f).rgb * .10;
+    vec3 wide = texture(bloom4, f).rgb;
+    vec3 haze = middle * .20 + texture(bloom3, f).rgb * .14 + wide * .10;
     // Separate the broad halo from fine detail. A sparse line stays in
     // focus while bright distant highlights spread as the room opens.
     float air = .30 + .46 * arrange.x + .57 * motif.w;
@@ -160,24 +169,37 @@ void main() {
             c = c * (1.0 - gx.a) + lin * (cfg.y > 0.5 ? 1.25 : 1.0);
         }
     }
-    c = finish(c, vUV);
-    // Keep the map above the camera effects and the title. Only the playhead moves.
+    c = finish(c, vUV, luma(wide));
+    // The map stays fixed while the diffuse colour behind it follows the camera.
     if (fillCol.a > 0.0) {
-        float h = clamp(0.94 * A * 110.0 / 1200.0, 0.08, 0.19);
-        vec2 uvMap = vec2((vUV.x - 0.03) / 0.94, (0.975 - vUV.y) / h);
+        float width = mix(.94, .84, smoothstep(980., 1700., res.x));
+        vec2 dims = vec2(textureSize(mapTex, 0)) * .5;
+        float h = clamp(width * A * dims.y / dims.x, min(40. / res.y, .10), .10);
+        vec2 uvMap = vec2((vUV.x - .5) / width + .5, (.982 - vUV.y) / h);
         if (all(greaterThan(uvMap, vec2(0.0))) && all(lessThan(uvMap, vec2(1.0)))) {
+            vec2 size = vec2(width, h) * res.xy;
+            float scale = size.y / dims.y;
+            float radius = 9. * scale;
+            vec2 q = abs(uvMap - .5) * size - .5 * size + radius;
+            float edge = length(max(q, vec2(0.))) + min(0., max(q.x, q.y)) - radius;
+            float rim = smoothstep(-1. - .55 * scale, -.35, edge);
+            // Reuse two blurred scene levels. Compress the tint to keep
+            // small white labels readable even during full-screen flashes.
+            vec3 tint = mix(middle, wide, .73) * sqrt(keyCol.a);
+            tint /= .28 + max(tint.r, max(tint.g, tint.b));
+            vec3 glass = vec3(.088, .10, .14) + .25 * tint + .068 * (1. - uvMap.y);
+            glass += rim * mix(.32, .12, uvMap.y);
             vec4 m = texture(mapTex, uvMap);
-            vec3 ink = m.rgb / max(m.a, 1e-4);
+            vec3 ink = glass * (1. - m.a) + m.rgb;
             if (accCol.a >= 0.0) {
-                vec2 px = (uvMap - vec2(accCol.a, 15.0 / 110.0)) * vec2(0.94, h) * res.xy;
-                float scale = h * res.y / 110.0;
-                float stem = length(vec2(px.x, max(0.0, abs(px.y - 36.0 * scale) - 35.0 * scale)));
-                float dist = min(length(px) - 5.0 * scale, stem - max(1.0, 1.25 * scale));
+                vec2 px = (uvMap - vec2(accCol.a, 28. / dims.y)) * size;
+                float stem = length(vec2(px.x, max(0., abs(px.y) - 7. * scale)));
+                float dist = min(length(px) - 4.2 * scale, stem - max(.9, 1.1 * scale));
                 ink *= 0.25 + 0.75 * smoothstep(0.5, 0.5 + 2.0 * scale, dist);
                 ink = mix(ink, vec3(1.0, 0.68, 0.22), 1.0 - smoothstep(-0.5, 0.5, dist));
             }
             if (cfg.y > 0.5) ink = pow(ink, vec3(2.2)) * cfg.z;
-            c = mix(c, ink, m.a * fillCol.a);
+            c = mix(c, ink, (1. - smoothstep(-1., 0., edge)) * fillCol.a);
         }
     }
     fragColor = vec4(c, 1.0);

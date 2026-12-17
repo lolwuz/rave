@@ -643,6 +643,18 @@ class VisualizerTests(unittest.TestCase):
         ctl.state = self.st
         return ctl
 
+    def test_hdr10plus_requires_hdr_and_uses_a_separate_shader_mode(self):
+        ctl = self.auto_controller()
+        self.assertTrue(ctl.gaming_wanted())
+        ctl.settings["vis_hdr"] = False
+        self.assertFalse(ctl.gaming_wanted())
+        ctl.settings.update(vis_hdr=True, vis_hdr10plus=False)
+        self.assertFalse(ctl.gaming_wanted())
+        for hdr, gaming, expected in [(False, True, 0), (True, False, 1), (True, True, 2)]:
+            data = self.st.uniforms(10, 1 / 60, (1920, 1080), (1280, 720), 0,
+                                    hdr, 4.5, 940 / 360, False, gaming=gaming)
+            self.assertEqual(np.frombuffer(data, np.float32)[21], expected)
+
     def test_map_shortcut_toggles_the_saved_setting(self):
         ctl = self.auto_controller()
         self.assertFalse(EXTRA_DEFAULTS["vis_song_map"])

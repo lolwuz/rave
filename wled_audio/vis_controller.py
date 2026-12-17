@@ -54,6 +54,7 @@ class VisController(QObject):
         self.settings = backend.settings
         self.state = VisState()
         self.fs: list[VisWindow] = []
+        self._last_output = ""
         if self.settings.get("vis_look") not in LOOK_KEYS:
             self.settings["vis_look"] = LOOK_KEYS[0]
         self._shown = self.settings["vis_look"]
@@ -235,6 +236,9 @@ class VisController(QObject):
     def hdr_wanted(self) -> bool:
         return bool(self.settings.get("vis_hdr", True))
 
+    def gaming_wanted(self) -> bool:
+        return self.hdr_wanted() and bool(self.settings.get("vis_hdr10plus", True))
+
     def full_detail_wanted(self) -> bool:
         return bool(self.settings.get("vis_full_detail", True))
 
@@ -315,6 +319,7 @@ class VisController(QObject):
         ws, self.fs = self.fs, []
         if not ws:
             return
+        self._last_output = " + ".join(dict.fromkeys(w.last_output for w in ws if w.last_output))
         for w in ws:
             w.active = False
             w.hide()
@@ -341,16 +346,21 @@ class VisController(QObject):
         self.backend.live("v_info", "GPU renderer unavailable")
 
     def refresh_info(self):
+        for window in self.fs:
+            window.gaming.verify()
         w = self.fs[0] if self.fs else self.win
         if w.error or w.rhi is None:
             return
         if w.hdr:
-            out = f"HDR  ·  SDR white {w.white_nits:.0f} nits  ·  peak {w.peak_nits:.0f} nits"
+            mode = "HDR10+ Gaming" if w.gaming.active else "HDR"
+            out = f"{mode}  ·  SDR white {w.white_nits:.0f} nits  ·  peak {w.peak_nits:.0f} nits"
         elif self.hdr_wanted() and w.peak_nits:
             out = "SDR (the display didn't accept HDR)"
         else:
             out = "SDR" + ("  ·  HDR off" if not self.hdr_wanted() else "")
         where = f"fullscreen on {len(self.fs)} display{'s' if len(self.fs) > 1 else ''}  ·  " if self.fs else ""
+        if not self.fs and self._last_output:
+            where = f"Last fullscreen {self._last_output}  ·  "
         detail = ""
         if w.pipe is not None and not w.pipe.light_size.isEmpty() and w.pipe.light_size != w.pipe.size:
             size = w.pipe.light_size

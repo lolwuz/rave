@@ -47,7 +47,8 @@ EDGE_KEYS = ["", "bottom", "top", "left", "right"]
 MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 # settings the pages use that have no entry in the engine's defaults
 EXTRA_DEFAULTS = {"vis_look": "arena", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
-                  "vis_display": "", "vis_song_map": False, "vis_full_detail": True, "check_updates": True}
+                  "vis_hdr10plus": True, "vis_display": "", "vis_song_map": False, "vis_full_detail": True,
+                  "check_updates": True}
 _MISSING = object()
 # what drives the lights: the title bar and the tray menu
 POWER = (("music", "Music"), ("screen", "Screen"), ("both", "Screen + music"), ("midi", "MIDI"), ("off", "Off"))
@@ -171,6 +172,7 @@ class Backend(QObject):
             "midi": self.ctl.set_on,
             "vis_auto": self.vis.set_auto,
             "vis_hdr": lambda v: self.vis.rebuild(),
+            "vis_hdr10plus": lambda v: self.vis.rebuild(),
             "vis_full_detail": lambda v: None,
             "vis_titles": lambda v: None,
             "vis_song_map": lambda v: None,

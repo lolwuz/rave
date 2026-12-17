@@ -100,7 +100,9 @@ To build the installer yourself, run `pip install pyinstaller`, install [Inno Se
 
 For the updater, publish a stable GitHub release tagged `vX.Y.Z` matching `wled_audio/__init__.py`, attach `RAVE-Setup-X.Y.Z.exe` and mark it as latest. RAVE requires the SHA-256 digest GitHub supplies for the uploaded asset.
 
-To try the show, choose **Music** in the title bar and open **Visualizer**. Pick a look to keep it on screen or turn on **Auto** to follow the sections of the song. **F11** opens fullscreen. Adjust **Show → Speed** to change how quickly the camera and patterns move. This also changes the speed of the LED effects. Leave **Learn songs** on in Settings to recognise returning tracks by sound. Turn on **Song map** or press **M** in the visualizer to follow a learned song’s sections, colours, drops and playback position across the top of the picture.
+To try the show, choose **Music** in the title bar and open **Visualizer**. Pick a look to keep it on screen or turn on **Auto** to follow the sections of the song. **F11** opens fullscreen. Adjust **Show → Speed** to change how quickly the camera and patterns move. This also changes the speed of the LED effects. Leave **Learn songs** on in Settings to recognise returning tracks by sound. Turn on **Song map** or press **M** in the visualizer to follow a learned song’s sections, colours, drops and playback position on a slim frosted strip at the top of the picture.
+
+With Windows HDR on, leave **HDR** and **HDR10+** enabled to try **HDR10+ Gaming** in fullscreen on a compatible NVIDIA HDMI display. RAVE adapts highlights to the surrounding light and the display’s peak brightness. If the driver cannot confirm Gaming mode, RAVE keeps regular HDR. Press **Esc** and check **Last fullscreen** in the status line to see which mode ran. Switching away from RAVE or leaving fullscreen releases the display override.
 
 ## Check the show
 

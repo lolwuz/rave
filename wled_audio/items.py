@@ -516,8 +516,8 @@ def fmt_time(t: float) -> str:
 
 class SongTimeline:
     """Static artwork shared by Now playing and the visualizer. Only the playhead moves."""
-    OVERLAY_SIZE = (2400, 220)   # 1200 x 110 logical pixels at 2x
-    PAD = 16
+    OVERLAY_SIZE = (2400, 104)   # 1200 x 52 logical pixels at 2x
+    PAD = 12
 
     def __init__(self, song, specs: dict, fallback: str):
         self.song, self.specs, self.fallback = song, specs, fallback
@@ -547,17 +547,59 @@ class SongTimeline:
         return self._luts[spec]
 
     def overlay_image(self):
+        """Only the ink. The live picture behind it is frosted in final.frag."""
         image = QImage(*self.OVERLAY_SIZE, QImage.Format.Format_RGBA8888_Premultiplied)
         image.fill(Qt.GlobalColor.transparent)
-        w, h = image.width() / 2, image.height() / 2
+        w = image.width() / 2 - 2 * self.PAD
+        x = lambda t: self.fraction(t) * w
         with QPainter(image) as p:
             p.scale(2, 2)
+            p.translate(self.PAD, 0)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setPen(QPen(QColor(255, 255, 255, 42), 1))
-            p.setBrush(QColor(10, 10, 17, 222))
-            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 12, 12)
-            p.translate(self.PAD, (h - MAP_HEIGHT) / 2)
-            self.paint(p, w - 2 * self.PAD)
+            font = ui_font(13, True)
+            p.setFont(font)
+            fm = QFontMetricsF(font)
+            for start, end, role in self.song.sections:
+                r = QRectF(x(start) + 1, 4, max(1., x(end) - x(start) - 2), 18)
+                tint = QColor(ROLE_COLORS.get(role, "#8f9bb3"))
+                tint.setAlpha(54)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(tint)
+                p.drawRoundedRect(r, 4, 4)
+                name = ROLE_NAMES.get(role, role.title())
+                for label in (name, SHORT_ROLE.get(role, name), name[:1]):
+                    if fm.horizontalAdvance(label) + 8 <= r.width():
+                        p.setPen(QColor(255, 255, 255, 245))
+                        p.drawText(r, Qt.AlignmentFlag.AlignCenter, label)
+                        break
+
+            p.setPen(Qt.PenStyle.NoPen)
+            p.save()
+            band = QPainterPath()
+            band.addRoundedRect(QRectF(0, 24, w, 8), 4, 4)
+            p.setClipPath(band)
+            for start, end, group, sharp in self.song.movements:
+                lut = self._lut(group)
+                a, b = x(start), x(end)
+                p.setBrush(_lut_gradient(lut, a, b) if lut is not None else QColor(255, 255, 255, 70))
+                p.drawRect(QRectF(a, 24, max(1., b - a + .5), 8))
+                if sharp > .4:
+                    p.fillRect(QRectF(a, 24, 1.5, 8), QColor(255, 255, 255, 215))
+            p.restore()
+            for t in self.song.downbeats[::4]:
+                p.fillRect(QRectF(x(t) - .5, 24, 1, 8), QColor(255, 255, 255, 85))
+            for t in self.song.accents:
+                p.fillRect(QRectF(x(t) - .75, 32, 1.5, 3), QColor(255, 255, 255, 185))
+            for t in self.song.drops:
+                xx = x(t)
+                marker = QPainterPath()
+                marker.moveTo(xx - 5, 16)
+                marker.lineTo(xx + 5, 16)
+                marker.lineTo(xx, 24)
+                marker.closeSubpath()
+                p.fillPath(marker, QColor(ROLE_COLORS["drop"]))
+                p.fillRect(QRectF(xx - .75, 24, 1.5, 8), QColor(ROLE_COLORS["drop"]))
+            self._axis(p, w, 35, QColor(240, 246, 255, 200))
         return image
 
     def paint(self, p: QPainter, w):
@@ -677,7 +719,11 @@ class SongTimeline:
             p.setBrush(drop_c)
             p.drawPath(tri)
 
-        # time axis
+        self._axis(p, w, Y_AXIS, _ink(130))
+
+    def _axis(self, p, w, y, ink):
+        left, vcenter = Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignVCenter
+        x = lambda t: self.fraction(t) * w
         a, b = self.span()
         dur = b - a
         font = num_font(7.5)
@@ -686,8 +732,8 @@ class SongTimeline:
         step = next((st for st in (5, 10, 15, 30, 60, 120, 300, 600) if st / dur * w >= lw), 1200)
         p.setFont(font)
         t = (int(a // step) + 1) * step if a > 0.5 else step
-        p.setPen(_ink(130))
-        p.drawText(QRectF(0, Y_AXIS, 60, H_AXIS), left | vcenter, fmt_time(a))
+        p.setPen(ink)
+        p.drawText(QRectF(0, y, 60, H_AXIS), left | vcenter, fmt_time(a))
         end_txt = fmt_time(b)
         ew = fm.horizontalAdvance(end_txt)
         while t < b:
@@ -695,9 +741,9 @@ class SongTimeline:
             txt = fmt_time(t)
             tw = fm.horizontalAdvance(txt)
             if xx - tw / 2 > fm.horizontalAdvance("0:00") + 10 and xx + tw / 2 < w - ew - 10:
-                p.drawText(QRectF(xx - 30, Y_AXIS, 60, H_AXIS), Qt.AlignmentFlag.AlignCenter, txt)
+                p.drawText(QRectF(xx - 30, y, 60, H_AXIS), Qt.AlignmentFlag.AlignCenter, txt)
             t += step
-        p.drawText(QRectF(w - 60, Y_AXIS, 60, H_AXIS), Qt.AlignmentFlag.AlignRight | vcenter, end_txt)
+        p.drawText(QRectF(w - 60, y, 60, H_AXIS), Qt.AlignmentFlag.AlignRight | vcenter, end_txt)
 
 
 class SongMap(Painted):
