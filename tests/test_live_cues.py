@@ -67,8 +67,10 @@ class LiveCueTests(unittest.TestCase):
         self.song.flags[[500, 550, 575, 600, 650]] = 6
         first = self.frame(5.01, lead=.025, kick=True, snare=True)
         self.assertTrue(first.kick and first.snare)
+        self.assertEqual(first.kick_lead, 0.)
         predicted = self.frame(5.48, lead=.025)
         self.assertTrue(predicted.kick and predicted.snare)
+        self.assertAlmostEqual(predicted.kick_lead, .02)
         heard = self.frame(5.52, lead=.025, kick=True, snare=True, hihat=True)
         self.assertFalse(heard.kick or heard.snare)
         self.assertTrue(heard.hihat)

@@ -41,6 +41,70 @@ class VisualScoreTests(unittest.TestCase):
         self.assertGreater(self.play(1, chroma=np.roll(c, 2))[6], .95)
         self.assertLess(self.play(60, chroma=np.roll(c, 2))[6], .12)
 
+    def test_short_break_ignores_single_dips_and_recovers_on_a_drop(self):
+        band = dict(bass=.65, mid=.61, treble=.53, level_db=-13.)
+        pause = dict(bass=.05, mid=.61, treble=.31, level_db=-23.)
+        self.play(260, **band)
+        self.play(4, **pause)
+        self.assertEqual(self.score.rest, 0.)
+        self.play(3, **pause)
+        self.assertGreater(self.score.rest, 0.)
+        self.play(kick=True, **pause)
+        self.assertEqual(self.score.rest, 0.)
+        self.play(12, **band)
+        self.play(15, bass=.1, mid=.61, treble=.53, level_db=-13.)
+        self.assertEqual(self.score.rest, 0.)
+        self.play(35, **band)
+        self.play(12, **pause)
+        self.assertEqual(self.score.rest, 1.)
+        self.assertGreater(self.score.backing, .5)
+        self.assertEqual(self.score.returning, 0.)
+        # A louder vocal alone cannot reopen the full stage.
+        self.play(6, bass=.1, mid=.81, treble=.51, level_db=-11., kick=True)
+        self.assertEqual(self.score.rest, 1.)
+        self.play(drop=True, **band)
+        self.assertEqual(self.score.rest, 0.)
+        self.play(13, bass=.06, treble=.07, level_db=-13.)
+        self.assertEqual(self.score.rest, 1.)
+        self.play(audible=False)
+        self.assertEqual(self.score.rest, 0.)
+
+    def test_two_quick_cuts_keep_the_pickup_between_them(self):
+        band = dict(bass=.56, mid=.76, treble=.71, level_db=-10., volume=.9)
+        # Neither cut lasts long enough to lose the backing. The bass
+        # is still near its reference as the rest of the mix falls.
+        dip = dict(bass=.42, mid=.34, treble=.23, level_db=-21., volume=.51)
+        self.play(240, **band)
+        for _ in range(2):
+            self.play(3, **dip)
+            self.assertEqual(self.score.rest, 0.)
+            self.play(3, **dip)
+            self.assertGreater(self.score.rest, .9)
+            self.assertGreater(self.score.backing, .95)
+            self.play(kick=True, **dip)
+            self.assertEqual(self.score.rest, 0.)
+            self.play(3, **band)
+            self.assertEqual(self.score.returning, 0.)
+
+    def test_quick_cut_needs_a_sustained_mix_and_multiple_registers(self):
+        dip = dict(bass=.42, mid=.34, treble=.23, level_db=-21., volume=.51)
+        self.play(240, bass=.56, mid=.56, treble=.56, level_db=-10., volume=.55)
+        self.play(7, **dip)
+        self.assertEqual(self.score.rest, 0.)
+        band = dict(bass=.56, mid=.76, treble=.71, level_db=-10., volume=.9)
+        self.play(240, **band)
+        self.play(7, **dict(dip, mid=.65))
+        self.assertEqual(self.score.rest, 0.)
+        self.play(240, **band)
+        self.play(7, **dict(dip, level_db=-12.))
+        self.assertEqual(self.score.rest, 0.)
+        self.play(240, **band)
+        self.play(7, **dip)
+        self.assertGreater(self.score.rest, .9)
+        self.play(audible=False)
+        self.play(1, **dip)
+        self.assertEqual(self.score.rest, 0.)
+
     def test_return_needs_a_sustained_hole_and_fires_once(self):
         backing = dict(bass=.56, treble=.53, mid=.51)
         self.assertEqual(self.play(300, **backing)[5], 0.)
@@ -117,7 +181,7 @@ class VisualScoreTests(unittest.TestCase):
 
         def display(key):
             raw = st.uniforms(st.fed, 1 / 60, (800, 450), (400, 225), LOOK_KEYS.index(key), False, 1, 1, False)
-            return np.frombuffer(raw, np.float32)[292:]
+            return np.frombuffer(raw, np.float32)[292:324]
 
         trace = display("afterimage")
         self.assertGreater(trace[-2], .25)

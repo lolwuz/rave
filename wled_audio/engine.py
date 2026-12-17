@@ -585,6 +585,10 @@ class Engine(threading.Thread):
         # Keep its no-flash policy separate from the speed of the picture.
         show = dict(role=d.role if music else "", lift=d.lift, calm=d.calm or not d.profile().hits,
                     song_calm=d.calm, speed=self.s["speed"],
+                    # In Screen + Music the screen owns brightness, but the
+                    # sound still sets the pace of the visualizer.
+                    music_motion=source in ("music", "both") and not self.midi.active and not self.game.on,
+                    meter=sy.song.meta.get("beats_per_bar") if f.mapped_grid and locked else None,
                     audio_driven=source == "music" and not self.midi.active and not self.game.on
                                  and not (idle_look and mode == "idle"),
                     seed=d.theme.seed if d.theme else 0, title=d.song_title, scene=d.scene_title(),

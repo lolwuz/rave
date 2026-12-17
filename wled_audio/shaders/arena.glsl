@@ -6,9 +6,10 @@ vec2 complexRoot(vec2 z) {
 }
 
 vec4 recursionOrbit(vec2 z, vec2 k, float zoom, float t) {
-    float orbit = .47 + .13 * sin(.93 * drift.x + 6.28 * motif.x) + .066 * flex.x;
+    vec4 flow = backingDrift();
+    float orbit = .47 + .13 * sin(.93 * flow.x + 6.28 * motif.x) + .066 * flex.x * backingMotion();
     float lead = .16 * leadAt(.0) + .093 * leadAt(.21);
-    float turn = .44 * drift.y + .94 * motif.y;
+    float turn = .44 * flow.y + .94 * motif.y;
     float body = mix(1., arrange.x, music());
     vec2 trap = vec2(5.);
     float age = 0., stripe = 0., slope = 0.;
@@ -31,20 +32,24 @@ vec4 recursionOrbit(vec2 z, vec2 k, float zoom, float t) {
     float colour = .022 * age + .023 * stripe + .14 * score.w;
     float glint = exp(-trap.y * (46. + 22. * body - 12. * flex.z));
     float lace = exp(-trap.x * 22.);
-    float detail = .5 + .5 * sin(1.47 * age + stripe * .93 + .76 * drift.z);
+    float detail = .5 + .5 * sin(1.47 * age + stripe * .93 + .76 * flow.z);
     // Keep height independent of feedback. The orbit makes shelves that
     // can block light from reaching the valley behind them. Where a note
     // climbs a shelf, a short vein of light runs along its contour.
-    float terrace = .5 + .5 * sin(.91 * slope + .41 * age - .29 * drift.x);
+    float terrace = .5 + .5 * sin(.91 * slope + .41 * age - .29 * flow.x);
     float band = clamp(.48 + .039 * stripe + .12 * sin(.39 * slope), 0., 1.);
     vec3 v = voice(band);
     float rim = exp(-abs(terrace - .32 - .26 * v.x) * 37.);
     float relief = clamp(.10 + .47 * terrace + .13 * detail + .22 * lace + .12 * glint + .12 * v.x, .0, 1.);
-    relief = mix(.29 + .48 * glint + .14 * terrace, relief, body);
+    // Let the cliffs flatten around a still-raised melodic vein. Each
+    // kick lifts a fresh ridge through the valleys as the drums return.
+    relief = mix(.29 + .48 * glint + .14 * terrace, relief, backingMotion());
+    float uplift = bell(terrace - 1.68 * ages.x / tscale(), .16);
+    relief += .22 * (1. - relief) * uplift * rhythm.y * backingMotion() * music();
     vec3 c = dye(colour) * (.006 + .087 * pow(detail, 4.) + .66 * lace * lace);
     // Let a hit light just the part of the orbit that carries its note.
     // Global gain here would hit again in the bloom and hide the valleys.
-    float sweep = pow(.5 + .5 * cos(4. * slope + 7. * band - drift.y * 1.8), 3.);
+    float sweep = pow(.5 + .5 * cos(4. * slope + 7. * band - flow.y * 1.8), 3.);
     c += dye(.22 + colour) * rim * (.11 + v.z * .73) * (.48 + .74 * sweep);
     c *= .12 + .88 * body;
     vec3 tracer = mix(dye(.49 + colour), keyCol.rgb, .33 * (1. - body));
@@ -60,10 +65,12 @@ vec4 recursionOrbit(vec2 z, vec2 k, float zoom, float t) {
 
 vec3 recursionLight(vec2 uv, out float relief) {
     vec2 p = plane(uv);
-    float t = .19 * drift.w + 6.28 * fx.z;
+    vec4 flow = backingDrift();
+    vec2 motion = backingTravel().xy;
+    float t = .19 * flow.w + 6.28 * fx.z;
     vec2 centre = .144 * vec2(sin(t * 1.53), cos(t * 1.2));
     centre += vec2(.15 * motif.z, .059 * (leadAt(.33) + leadAt(.55)));
-    vec2 q = spin2(.72 * t + .31 * sin(t) + .11 * travel.x) * (p - centre);
+    vec2 q = spin2(.72 * t + .31 * sin(t) + .11 * motion.x) * (p - centre);
     q /= max(.61, 1. - .55 * q.y);
     vec2 k = vec2(-.749 + .043 * sin(t * 1.27 + motif.x * PI), .139 + .084 * cos(t * .91));
     // A preimage of a repelling fixed point stays on the Julia boundary.
@@ -74,12 +81,21 @@ vec3 recursionLight(vec2 uv, out float relief) {
     focus = complexRoot(focus - k);
     focus = -complexRoot(-focus - k);
     focus = -complexRoot(focus - k);
-    q += .019 * (sin(q.yx * 5. + drift.y * .43) - sin(drift.y * .43)) * (1. + fx.x);
+    q += .019 * (sin(q.yx * 5. + flow.y * .43) - sin(flow.y * .43)) * (1. + fx.x);
 
-    // Join successive magnifications from the inside out. At a wrap the
-    // incoming scale is precisely the outgoing scale, in both directions.
-    float phase = fract(.39 * travel.x + .17);
-    float zoom = (1.52 + .16 * flex.w - .072 * aim.w + .31 * motif.w - .25 * arrange.w) * exp2(-2.2 * phase);
+    // Linger on a terrace, then dive to the next one and land on the
+    // beat. Subtract the linear advance already in the camera path so
+    // the correction meets zero at both ends, including in reverse.
+    float period = .5 * tscale();
+    float stride = clamp(.06 * backingMotion() + .33 * motion.y * period, -.26, .36);
+    stride *= cue.z * music() * (1. - .68 * arrange.w);
+    float u = clamp((tm.z - .38) / .62, 0., 1.);
+    float descent = u * u * (3. - 2. * u) - tm.z;
+    float phase = fract(.39 * motion.x + .17 + stride * descent);
+    // Pull back for the build. On the bass return the lens plunges
+    // inside the lit vein, with the same scale on either side of a wrap.
+    float zoom = (1.52 + .16 * flex.w - .072 * aim.w + .31 * motif.w
+                + .12 * arrange.w - .31 * arrange.y) * exp2(-2.2 * phase);
     float r = length((p - centre) / vec2(aspect(), 1.));
     float seam = phase - .43 * min(r, 1.);
     float blend = smoothstep(.18, .56, seam);
@@ -90,19 +106,25 @@ vec3 recursionLight(vec2 uv, out float relief) {
         field = mix(field, recursionOrbit(focus + inner * q, k, inner, t), blend);
     }
     relief = field.a;
-    vec2 offset = spin2(-.12 * tm.y) * (p - centre) * exp(-tm.y * (.59 * travel.y + .22 * thump()));
+    // Carry the previous image at the speed of the dive. The scale is
+    // exponential in phase, so the radial speed is 2.2 ln(2) times its rate.
+    float rate = .39 * motion.y + stride * (6. * u * (1. - u) / .62 - 1.) / period;
+    vec2 offset = spin2(-.12 * tm.y * backingMotion()) * (p - centre);
+    offset *= exp(-tm.y * (1.525 * rate + .22 * thump() * backingMotion()));
     vec2 back = .5 + (centre + offset) / vec2(aspect(), 1.);
     return max(field.rgb, echoAt(back, 9.2 + 5. * (1. - arrange.x)));
 }
 
 vec3 recursionSharp(vec2 uv, vec4 field) {
-    float t = .46 * drift.w + 6.28 * fx.z;
+    vec4 flow = backingDrift();
+    float camera = backingTravel().x;
+    float t = .46 * flow.w + 6.28 * fx.z;
     vec2 size = vec2(aspect(), 1.);
     vec2 p = plane(uv);
     // A short, oblique ray through the height in the light buffer's alpha.
     // Interpolate the first crossing of the surface rather than snapping
     // between steps when the virtual camera crosses the ridge.
-    vec2 eye = vec2(.65 * sin(t + .64 * travel.x) + fx.x * .37, .47 * cos(.74 * t + .47 * travel.x));
+    vec2 eye = vec2(.65 * sin(t + .64 * camera) + fx.x * .37, .47 * cos(.74 * t + .47 * camera));
     vec2 stepUV = (eye - p) * ((.043 + .014 * aim.w + .018 * motif.w) / 5.) / size;
     vec4 sample0 = field;
     vec2 hit = uv;
@@ -122,7 +144,7 @@ vec3 recursionSharp(vec2 uv, vec4 field) {
     }
     // Sweep a grazing source round the shelves. Long shadows tighten on
     // the kick, while the opposing light catches fine treble ridges.
-    float angle = t * 1.44 + 2.6 * motif.z;
+    float angle = t * 1.44 + 2.6 * motif.z + .48 * snareEnv() * backingMotion() * music();
     vec2 lampDir = vec2(cos(angle), sin(angle));
     vec2 px = 1.24 / res.zw;
     vec2 dx = vec2(px.x, 0.), dy = vec2(0., px.y);
@@ -138,7 +160,7 @@ vec3 recursionSharp(vec2 uv, vec4 field) {
     float shine = pow(max(dot(n, normalize(l + vec3(0., 0., 1.))), .0), 22.);
     float edge = min(1., length(hi.rgb - lo.rgb));
     vec3 foil = dye(.11 + sample0.a * .48 + .12 * motif.x);
-    float lines = sample0.a * 15. + .27 * drift.z;
+    float lines = sample0.a * 15. + .27 * flow.z;
     float contour = bell(fract(lines) - .5, .067) * (1. - smoothstep(.04, .39, fwidth(lines)));
     vec3 stone = sample0.rgb * (.18 + 1.08 * sun + .13 * flex.y);
     float crest = bell(sample0.a - .29 - .51 * ages.x / tscale(), .046) * rhythm.y;

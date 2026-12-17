@@ -130,6 +130,15 @@ Item {
                 ToolTip.text: "Brighter-than-white lamps and flashes on displays with HDR turned on"
                 ToolTip.delay: 500
             }
+            Switch {
+                text: "Full detail"
+                checked: !!S.vis_full_detail
+                onToggled: S.vis_full_detail = checked
+                Accessible.description: ToolTip.text
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: "Render particles, trails and surfaces at display resolution up to 4K. Turn off to reduce GPU load."
+                ToolTip.delay: 500
+            }
         }
 
         Rectangle {

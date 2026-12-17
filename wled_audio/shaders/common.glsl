@@ -77,8 +77,36 @@ float note() { return accents.y; }
 float snapLight() { return accents.z; }
 float strike() { return max(accents.w, 0.74 * max(accents.y, accents.z)); }
 float music() { return beat.w * rhythm.w; }
+// Keep the strip's own movement for non-audio sources.
+float backingMotion() { return mix(1., bedPath.z, rhythm.w); }
+vec4 backingDrift() { return mix(drift, bedDrift, rhythm.w); }
+vec4 backingTravel() { return vec4(mix(travel.xy, bedPath.xy, rhythm.w), travel.zw); }
+// Horizon and Glitch can settle before the slower arrangement catches up.
+float stageMotion() { return min(backingMotion(), 1. - restPath.z); }
+vec2 stageTravel() { return mix(travel.xy, restPath.xy, rhythm.w); }
+float stageTime() { return mix(drift.w, restPath.w, rhythm.w); }
 float barPhase() { return rhythm.x * 2.0 * PI; }
 float bell(float d, float width) { float q = d / width; return exp(-q * q); }
+
+// Tighten resolved highlights without thinning the antialiasing footprint.
+// The width ratio keeps the integral of a line constant as the lens narrows.
+float fineLine(float d, float width, float aa) {
+    float original = width + aa;
+    float focused = original - .21 * detailScale() * width * (width / original);
+    return bell(d, focused) * (original / focused);
+}
+
+// Slopes amplify the rounding of half-float heights into moving speckles.
+// Integrate each height sample over a small patch before taking differences.
+// The colour and the feedback itself still use the original texels.
+vec4 surfaceSample(vec2 uv) {
+    vec2 p = fbUV(uv);
+    if (res.w <= 720.) return textureLod(prevTex, p, 0.);
+    vec2 d = .66 / res.zw;
+    vec2 e = vec2(d.x, -d.y);
+    return .25 * (textureLod(prevTex, p + d, 0.) + textureLod(prevTex, p - d, 0.)
+                + textureLod(prevTex, p + e, 0.) + textureLod(prevTex, p - e, 0.));
+}
 
 vec2 plane(vec2 uv) { return (uv - .5) * vec2(aspect(), 1.); }
 mat2 spin2(float a) { return mat2(cos(a), sin(a), -sin(a), cos(a)); }

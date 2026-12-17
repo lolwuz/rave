@@ -14,7 +14,7 @@ Light wall keeps the physical layout of the LEDs and the pad game.
 
 * Pipeline    – the GPU passes, shared by the windows and tools/render_vis.py.
 
-Per frame: a soft light buffer at reduced resolution (with feedback for haze, trails and
+Per frame: a light buffer at display resolution up to 4K (with feedback for haze, trails and
 the liquid warp, or a particle simulation for Swarm), a full-resolution composite (linear
 HDR light), a five-level bloom chain of that picture, and a final pass that adds the glow,
 moves the camera with the song (push-in on a build-up, shock ring on a drop), draws the
@@ -82,8 +82,8 @@ WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"),
          ("warp", "Warp"))
 WALL_KEYS = [k for k, _ in WALLS]
 CALM_LOOKS = ["stage", "liquid", "eq", "scope", "nebula", "afterimage", "horizon"]
-LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
-UBUF_SIZE = (49 + 24 + 8) * 16       # see shaders/base.glsl
+LIGHT_BUDGETS = (3840 * 2160, 1920 * 1080, 1280 * 720)  # pixels in each of four history textures
+UBUF_SIZE = (49 + 24 + 8 + 1 + 3) * 16   # see shaders/base.glsl
 _RELEASE = np.array([.145, .105, .078, .060], np.float32)
 BLOOM_LEVELS = 5
 TITLE_SIZE = (1024, 160)
@@ -228,19 +228,54 @@ class _Camera:
     """
     def __init__(self):
         self.distance = self.speed = self.drive = self.dolly = 0.
+        self.backing_distance = self.backing_speed = 0.
+        self.rest_distance = self.rest_speed = 0.
         self._tempo = 120.
         self._density = self._baseline = 0.
         self._gain = 1.
         self.flow = self._note_hold = 0.
         self._intro_released = False
+        self.pace = 1.
+        self._level = None
+        self._bass = 0.
+        self._punch = .13
+
+    def _motion_pace(self, f, dt, calm, active, release):
+        """Ease sustained travel without slowing the beat clock or delaying hits."""
+        if not active or f.silent or f.level_db < -62.:
+            self._level = None
+            self._punch = .13
+            if not active:
+                self.pace = 1.
+            return
+        # A sustained bass note can fill the normalized meters and generate
+        # many kick flags. Measure how far each attack stands out from the
+        # preceding sound. A change of playback gain cancels in the dB gap.
+        if self._level is None:
+            self._level, self._bass = f.level_db, f.bass
+        edge = max((f.level_db - self._level - 2.) / 4., (f.bass - self._bass - .08) / .25)
+        follow = 1. - math.exp(-dt / .18)
+        self._level += (f.level_db - self._level) * follow
+        self._bass += (f.bass - self._bass) * follow
+        self._punch += (min(1., max(0., edge)) - self._punch) * (1. - math.exp(-dt / 1.3))
+
+        # A gentle performance may have a quick subdivision as its grid.
+        # Conversely, a slow, punchy groove should keep its momentum.
+        slow = min(1., max(0., (126. - self._tempo) / 22.))
+        soft = min(1., max(0., (.13 - self._punch) / .075))
+        ease = .40 * max(.55, soft) if calm else .56 * slow * soft
+        target = 1. - ease * (1. - release)
+        self.pace += (target - self.pace) * (1. - math.exp(-dt / (.25 if target > self.pace else 1.)))
 
     def step(self, f, dt, activity, level, bar, show, note_rise, score):
         role = show.get("role", "")
         build, impact = show.get("build", 0.), show.get("impact", 0.)
         calm = show.get("song_calm", show.get("calm", False))
         rate = min(2., max(.4, show.get("speed", 1.)))
+        adaptive = show.get("music_motion", show.get("audio_driven", False))
         if not activity:
-            self.speed = 0.
+            self._motion_pace(f, dt, calm, False, 0.)
+            self.speed = self.backing_speed = self.rest_speed = 0.
             self.flow = self._note_hold = 0.
             self._density *= math.exp(-dt / .43)
             self.drive *= math.exp(-dt / .28)
@@ -248,7 +283,14 @@ class _Camera:
             return
 
         bpm = min(190., max(65., f.bpm)) if f.beat_locked and f.bpm > 0 else 120.
+        # A six-count map can mark the subdivisions twice as often as
+        # the live pulse. Pair them for travel only, even before live lock.
+        if adaptive and f.mapped_grid and show.get("meter") == 6 and f.bpm > 190.:
+            bpm = .5 * f.bpm
         self._tempo += (bpm - self._tempo) * (1. - math.exp(-dt / .48))
+        release = min(1., max(impact, score.returning, build, float(f.drop)))
+        self._motion_pace(f, dt, calm, adaptive, release)
+        rate *= self.pace
         tempo = self._tempo / 120.
         # A kick, a hat and a broadband onset in one tick count as one
         # attack. A coasting beat tracker alone never builds up density.
@@ -314,6 +356,16 @@ class _Camera:
         old = self.speed
         self.speed += (goal - old) * (1. - math.exp(-dt / (.13 if impact or f.drop else .29)))
         self.distance += .5 * (old + self.speed) * dt
+        # Integrate the slower path too. Scaling a position by the
+        # current backing would jump backwards as the instruments fade.
+        old_backing = self.backing_speed
+        self.backing_speed = self.speed * score.backing_rate
+        self.backing_distance += .5 * (old_backing + self.backing_speed) * dt
+        # Horizon and Glitch can brake sooner without sliding backwards
+        # or jumping to catch up with the other looks on a bass return.
+        old_speed = self.rest_speed
+        self.rest_speed = self.backing_speed * (1. - score.rest)
+        self.rest_distance += .5 * (old_speed + self.rest_speed) * dt
         # A finite excursion for close-up details that cannot tile to
         # infinity. Keep position independent of instantaneous speed.
         push = .65 * math.sin(.96 * self.distance) + .35 * math.tanh(self.speed * 1.8)
@@ -348,6 +400,8 @@ class VisState:
         self.kick_t = self.beat_t = self.drop_t = self.onset_t = -1e9
         self.snare_t = self.hat_t = self.down_t = self.part_t = self.song_t = -1e9
         self.kick_ts, self.kick_seeds = [-1e9] * 4, [0.0] * 4      # the last four kicks / snares
+        self._kick_audio_ts = [-1e9] * 4
+        self.kick_bass = [0.] * 4
         self.snare_ts, self.snare_seeds = [-1e9] * 4, [0.0] * 4
         self.bpm = 120.0
         self.phase = 0.0
@@ -373,6 +427,8 @@ class VisState:
         self._body_db = self._peak_db = None
         self.audio = np.zeros(4, np.float32)
         self.drift = np.zeros(4, np.float64)
+        self._backing_drift = np.zeros(4, np.float64)
+        self._rest_clock = 0.
         self._speed = np.zeros(4, np.float64)
         self.flex = np.zeros(4, np.float64)
         self._velocity = np.zeros(4, np.float64)
@@ -431,6 +487,8 @@ class VisState:
         self._accents.fill(0)
         self.chroma.fill(0)
         self.drift.fill(0)
+        self._backing_drift.fill(0)
+        self._rest_clock = 0.
         self._speed.fill(0)
         self.flex.fill(0)
         self._velocity.fill(0)
@@ -445,6 +503,8 @@ class VisState:
         self.kick_t = self.snare_t = self.hat_t = self.onset_t = -1e9
         self.beat_t = self.down_t = self.drop_t = -1e9
         self.kick_ts = [-1e9] * 4
+        self._kick_audio_ts = [-1e9] * 4
+        self.kick_bass = [0.] * 4
         self.snare_ts = [-1e9] * 4
         self._bars, self._bar_len, self._bar_ns = 0, 4, []
         self.variation = self._variation()
@@ -552,6 +612,15 @@ class VisState:
             self.kick_t = t
             self.kick_ts = [t] + self.kick_ts[:3]
             self.kick_seeds = [kick_seed] + self.kick_seeds[:3]
+            self._kick_audio_ts = [t + f.kick_lead] + self._kick_audio_ts[:3]
+            self.kick_bass = [0.] + self.kick_bass[:3]
+        if audible:
+            # Start each wave on the show clock, but measure its low end
+            # on the input clock. A forecast may precede the audio by
+            # more than one hit when latency compensation is high.
+            for i, at in enumerate(self._kick_audio_ts):
+                if at <= t <= at + .05:
+                    self.kick_bass[i] = max(self.kick_bass[i], f.bass)
         if f.snare and audible:
             self.snare_t = t
             self.snare_ts = [t] + self.snare_ts[:3]
@@ -618,6 +687,9 @@ class VisState:
         target = (.20 + 1.18 * self.audio + .85 * self._accents) * pace
         self._speed += (target - self._speed) * (1. - np.exp(-dt * 9.))
         self.drift += self._speed * dt
+        if audible and self.music:
+            self._backing_drift += self._speed * (dt * self.score.backing_rate)
+            self._rest_clock += self._speed[3] * dt * self.score.backing_rate * (1. - self.score.rest)
         self.peaks = np.maximum(self.bands, self.peaks - 0.7 * dt)
         self.intensity = float(f.intensity)
         self.hit = float(hit)
@@ -920,7 +992,7 @@ class VisState:
         u[100:104] = (whole % 4096, (whole - self._bar0) % 4, cur, 0.0 if quiet else self.live)
         u[104:128] = self.peaks
         u[128:132] = (prev, handover, kind, inten)
-        u[132:136] = (layer, layer_amt, 0.0, rich)
+        u[132:136] = (layer, layer_amt, self.camera.pace if self.music and not game else 1., rich)
         cw = int(np.floor(clock))
         u[136:140] = (cw % 4096, clock - cw, dip, game)
         if game_fx is not None:                       # the pad game's hits and show time light the wall
@@ -954,9 +1026,22 @@ class VisState:
             u[180:183] *= (.4, .25, 0.)
         u[184:188] = self.drift + self._speed * ahead
         if self.music and game < 1:
-            u[288:292] = self.camera.sample(ahead, not quiet and self.live_to)
+            running = not quiet and self.live_to
+            u[288:292] = self.camera.sample(ahead, running)
+            # Advance on the engine clock, even when this look isn't
+            # selected. Both halves of a dissolve read the same phases.
+            speed = self.camera.backing_speed if running else 0.
+            rate = self.score.backing_rate if running else 0.
+            u[328:332] = self._backing_drift + self._speed * (rate * ahead)
+            u[332:336] = (self.camera.backing_distance + speed * ahead, speed,
+                          self.score.backing if running else 0., rate)
+            speed = self.camera.rest_speed if running else 0.
+            rest = self.score.rest if running else 0.
+            u[336:340] = (self.camera.rest_distance + speed * ahead, speed, rest,
+                          self._rest_clock + self._speed[3] * rate * (1. - rest) * ahead)
             if not quiet:
                 self.score.write(u[292:324])
+                u[324:328] = self.kick_bass
         return u.tobytes()
 
 
@@ -1187,10 +1272,22 @@ def _load_shader(name: str) -> QShader:
     return s
 
 
+def _light_sizes(size: QSize, full_detail: bool):
+    """Keep pixel centres aligned up to UHD, including portrait and ultrawide displays."""
+    w, h = size.width(), size.height()
+    previous = None
+    for pixels in LIGHT_BUDGETS if full_detail else LIGHT_BUDGETS[-1:]:
+        scale = min(1., math.sqrt(pixels / (w * h)))
+        candidate = QSize(max(1, round(w * scale)), max(1, round(h * scale)))
+        if candidate != previous:
+            yield candidate
+            previous = candidate
+
+
 class Pipeline:
     """Everything the visualizer draws with, except the place the picture ends up (a window's
     swapchain, or a texture in tools/render_vis.py). Per frame:
-    light (soft, reduced size, feedback) -> composite (full size, linear HDR) -> bloom chain
+    light (particles, surfaces, feedback) -> composite (full size, linear HDR) -> bloom chain
     (1/2 .. 1/32) -> final (glow, camera, title, tone map) into the target."""
 
     def __init__(self, rhi: QRhi, state: VisState):
@@ -1262,6 +1359,7 @@ class Pipeline:
         self.p_down = self._pipeline(self.rp, fs["down"], self.srb_down[0][0])
         self.size = QSize()
         self.light_size = QSize()
+        self._full_detail = True
         self.bloom_sizes = [QSize(16, 16)] * BLOOM_LEVELS
         self.clear = True                 # start the feedback from black (new buffers, new look)
         self._cur = 0
@@ -1293,26 +1391,41 @@ class Pipeline:
         """The final pass for one kind of target (a swapchain's or a texture's render pass)."""
         return self._pipeline(rp, self.fs_final, self.srb_final[0])
 
-    def ensure(self, size: QSize):
-        """Size the buffers for a w x h picture."""
-        if size == self.size:
+    def ensure(self, size: QSize, full_detail: bool = True):
+        """Allocate once per output size and quality choice, including after a fallback."""
+        if size == self.size and full_detail == self._full_detail:
             return
-        self.size = QSize(size)
         w, h = size.width(), size.height()
-        k = min(1.0, LIGHT_MAX / max(w, h, 1))
-        # the light buffer resizes in steps of 16 px: smooth window resizing doesn't rebuild it every frame
-        lw, lh = (max(16, int(w * k + 0.5)) + 15) // 16 * 16, (max(16, int(h * k + 0.5)) + 15) // 16 * 16
-        if QSize(lw, lh) != self.light_size:
-            self.light_size = QSize(lw, lh)
-            self.clear = True
-        sizes = [self.light_size] * 4 + [self.size]
         self.bloom_sizes = [QSize(max(8, w >> (i + 1)), max(8, h >> (i + 1))) for i in range(BLOOM_LEVELS)]
-        for t, sz in zip(self.tex, sizes + self.bloom_sizes):
+        # Reserve the native scene first. Only the history textures can step
+        # down on a memory-constrained GPU. Both banks must have the same size
+        # so a change of look never reallocates or drops the outgoing image.
+        for t, sz in zip([self.scene] + self.bloom, [size] + self.bloom_sizes):
             if t.pixelSize() != sz:
                 t.setPixelSize(sz)
-                t.create()
+                if not t.create():
+                    raise RuntimeError("Couldn't allocate the visualizer scene")
+        for candidate in _light_sizes(size, full_detail):
+            if candidate == self.light_size:
+                break
+            self.clear = True
+            for t in self.light:
+                t.setPixelSize(candidate)
+            if all(t.create() for t in self.light):
+                self.light_size = candidate
+                break
+            # A failed create() leaves pixelSize() set to the requested size.
+            # Release partial allocations before trying the next smaller set.
+            for t in self.light:
+                t.destroy()
+            self.light_size = QSize()
+        else:
+            raise RuntimeError("Couldn't allocate visualizer effects")
         for o in self.rt + self.srbs:
-            o.create()
+            if not o.create():
+                raise RuntimeError("Couldn't bind visualizer textures")
+        self.size = QSize(size)
+        self._full_detail = full_detail
 
     def _upload(self, u, now: float = 0.0, dt: float = 0.0):
         st = self.state
@@ -1614,16 +1727,19 @@ class VisWindow(QWindow):
         if size.isEmpty():
             return
         t_b = time.perf_counter()
-        self.pipe.ensure(size)
+        try:
+            self.pipe.ensure(size, self.page.full_detail_wanted())
+        except RuntimeError as e:
+            self._fail(str(e))
+            self.release()
+            return
         r = self.rhi
         t_c = time.perf_counter()
         res = r.beginFrame(sc)
         t_d = time.perf_counter()
         if res == QRhi.FrameOpResult.FrameOpSwapChainOutOfDate:
             self._sc_ok = sc.createOrResize()
-            if not self._sc_ok:
-                return
-            res = r.beginFrame(sc)
+            return  # the next update sizes every pass for the new swapchain
         if res == QRhi.FrameOpResult.FrameOpDeviceLost:
             self.release()
             self._init()

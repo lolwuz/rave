@@ -1,5 +1,5 @@
 #version 440
-// Light pass: the soft, glowing part of each look at reduced resolution, with feedback
+// Light pass: the particles, surfaces and glowing parts of each look, with feedback
 // (the previous light buffer) for recursive trails and material simulations.
 #include "common.glsl"
 #include "arena.glsl"
@@ -33,7 +33,7 @@ void main() {
     else if (look == 11) c = kaleidoLight(vUV);
     else if (look == 12) c = afterLight(vUV);
     else if (look == 13) c = swarmLight(vUV);
-    else if (look == 14) c = mercuryLight(vUV);
+    else if (look == 14) c = mercuryLight(vUV, relief);
     else c = horizonLight(vUV);
     fragColor = vec4(max(c, vec3(0.0)), relief);
 }

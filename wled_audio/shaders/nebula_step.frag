@@ -36,7 +36,7 @@ void main() {
         fragColor = vec4(grain, life);
         return;
     }
-    float dt = min(tm.y, 0.05) * (0.51 + 0.65 * song.x + 0.29 * audio.x + 0.28 * accents.x);
+    float dt = min(tm.y, 0.05) * motionRate() * (0.51 + 0.65 * song.x + 0.29 * audio.x + 0.28 * accents.x);
     float age = old.w + dt;
     vec3 p = old.xyz;
     if (aim.z > 0.5) {

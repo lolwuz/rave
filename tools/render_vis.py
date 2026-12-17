@@ -334,7 +334,7 @@ def check_travel(rd: Renderer, looks: list[str]):
         shots = []
         for distance in (.17, 1.53):
             st.motion_id += 1
-            st.camera.distance = distance
+            st.camera.distance = st.camera.backing_distance = st.camera.rest_distance = distance
             for _ in range(5):
                 rd.frame(st.fed, look)
             shots.append(rd.frame(st.fed, look, grab=True).astype(np.int16))
@@ -345,6 +345,148 @@ def check_travel(rd: Renderer, looks: list[str]):
         elif (diff > 8).mean() < .01:
             raise RuntimeError(f"{key} lost its response to camera position")
     print(f"camera movement checks passed for {len(looks)} looks")
+
+
+def check_groove(rd: Renderer, looks: list[str]):
+    """Keep the strip, camera, spectrum and latest hit fixed across each comparison."""
+    # Swarm sweeps in bar time, independent of the individual beat.
+    clocked = [key for key in looks if key != "nebula"]
+    if not clocked:
+        return
+    st = VisState()
+    st.t0 = 0.
+    pal = PALETTES["neon"]
+    st.set_style(pal.lut)
+    leds = np.full((60, 3), 98, np.uint8)
+    bands = np.linspace(.59, .25, 24, dtype=np.float32)
+    for i in range(FPS + 1):
+        f = Features(silent=False, volume=.53, bass=.5, mid=.42, treble=.31, intensity=.65,
+                     bands=bands, bands_fast=bands, kick=i == FPS, kick_strength=.8,
+                     bpm=120., beat_lock=True, beat_conf=1.)
+        st.push(1. + i / FPS, leds, None, f, 0., dict(role="chorus", seed=673, roles=pal.roles))
+    rd.use(st)
+
+    def shot(key):
+        st.motion_id += 1  # restart feedback from the same empty buffer
+        look = LOOK_KEYS.index(key)
+        for _ in range(4):
+            rd.frame(st.fed, look)
+        return rd.frame(st.fed, look, grab=True).astype(np.int16)
+
+    def changed(a, b):
+        return (np.abs(a - b).max(axis=2) > 8).mean()
+
+    for key in clocked:
+        for locked in (0., 1.):
+            st.groove = locked
+            poses = []
+            for phase in (.32, .98):
+                st.phase = phase
+                st._bar_pos = st._beats + phase  # isolate the beat from slower bar sweeps
+                poses.append(shot(key))
+            delta = changed(*poses)
+            if locked and delta < .025:
+                raise RuntimeError(f"{key} lost its beat movement ({delta:.1%} changed)")
+            if not locked and delta > .001:
+                raise RuntimeError(f"{key} still follows an unlocked beat")
+        # A build and the return of the bass should read differently
+        # even at the same volume, palette and point in the beat.
+        st.phase = .32
+        st._bar_pos = st._beats + st.phase
+        st.build = st.score.anticipation = .9
+        build = shot(key)
+        st.build = st.score.anticipation = 0.
+        st.score.returning = .8
+        release = changed(build, shot(key))
+        st.score.returning = 0.
+        if release < .025:
+            raise RuntimeError(f"{key} lost the transition out of a build ({release:.1%} changed)")
+        print(f"{dict(LOOKS)[key]:20} beat movement {delta:.1%}, build to return {release:.1%} of picture")
+
+        if key not in ("wall", "tunnel", "ferrofluid"):
+            # Change only the backing, holding camera position, palette,
+            # current note, drums and exposure cues fixed. Remove global
+            # brightness and contrast so fading alone cannot pass.
+            images = []
+            saved = st.score.backing
+            for amount in (0., 1.):
+                st.score.backing = amount
+                gray = shot(key).mean(axis=2)
+                images.append((gray - gray.mean()) / max(1., gray.std()))
+            st.score.backing = saved
+            shape = np.abs(images[1] - images[0]).mean()
+            if shape < .035:
+                raise RuntimeError(f"{key} lost its change of shape on a break ({shape:.3f})")
+
+    # Isolate short breaks from the slower change of backing. Leave
+    # the camera and the rest of the arrangement completely still.
+    for key in ("horizon", "curtain"):
+        if key in clocked:
+            playing = shot(key)
+            st.score.rest = 1.
+            stopped = shot(key)
+            st.score.rest = 0.
+            if changed(playing, stopped) < .05:
+                raise RuntimeError(f"{key} lost its response to a short break")
+
+    if "afterimage" in clocked:
+        # With no drum events, the ink should open once and gather
+        # again before the next count. Measure the vertical spread of
+        # light around its own centre, independent of overall exposure.
+        st.kick_t = st.kick_ts[0] = -1e9
+        widths = []
+        for phase in (0., .22, .62, .99):
+            st.phase = phase
+            st._bar_pos = st._beats + phase
+            profile = shot("afterimage").mean(axis=(1, 2))
+            y = np.arange(len(profile))
+            centre = np.average(y, weights=profile)
+            widths.append(np.sqrt(np.average((y - centre) ** 2, weights=profile)))
+        start, opened, gathering, end = widths
+        if not (opened > gathering > end and opened > 1.1 * start and abs(end - start) < .05 * start):
+            raise RuntimeError(f"Afterimage lost the continuous pulse {widths}")
+        st.phase = .32
+        st._bar_pos = st._beats + st.phase
+
+        # Compare the shapes 33 ms into each stroke with identical
+        # light envelopes and empty feedback. Ignore global brightness.
+        contours = []
+        for kick, snare in ((False, False), (True, False), (False, True)):
+            st.kick_t = st.kick_ts[0] = st.fed - .033 if kick else -1e9
+            st.snare_t = st.snare_ts[0] = st.fed - .033 if snare else -1e9
+            gray = shot("afterimage").mean(axis=2)
+            contours.append((gray - gray.mean()) / max(1., gray.std()))
+        st.kick_t = st.kick_ts[0] = st.fed
+        st.snare_t = st.snare_ts[0] = -1e9
+        for a, b in ((0, 1), (0, 2), (1, 2)):
+            if np.abs(contours[a] - contours[b]).mean() < .08:
+                raise RuntimeError("Afterimage lost the distinct kick and snare shapes")
+
+    for key in ("ferrofluid", "stage"):
+        if key not in clocked:
+            continue
+        # A double kick must keep the previous wave. A beat at 90 BPM
+        # should carry it as far across the lake as a beat at 150 BPM.
+        st.bpm = 120.
+        st.kick_ts[1] = -1e9
+        single = shot(key)
+        st.kick_bass[1] = .8
+        pairs = []
+        for bpm in (90., 150.):
+            st.bpm = bpm
+            st.kick_ts[1] = st.fed - 60. / bpm
+            pairs.append(shot(key))
+        delta = changed(single, pairs[0])
+        if delta < .01 or changed(*pairs) > .005:
+            raise RuntimeError(f"{key} lost a kick or its waves drifted with tempo")
+        if key == "ferrofluid":
+            # Keep both kick times fixed. A weak earlier hit should
+            # leave a smaller crest even if the latest kick was loud.
+            st.kick_bass[1] = .1
+            weak = shot(key)
+            if np.abs(weak - single).mean() > .5 * np.abs(pairs[1] - single).mean():
+                raise RuntimeError("Mercury lost the strength of the previous kick")
+        print(f"{dict(LOOKS)[key]:20} previous kick {delta:.1%} of picture")
 
 
 def check_history(rd: Renderer, looks: list[str]):
@@ -416,6 +558,7 @@ if __name__ == "__main__":
         check_melody(rd, looks)
         check_palette(rd, looks)
         check_travel(rd, looks)
+        check_groove(rd, looks)
         check_history(rd, looks)
     for look, wall, name in jobs:
         t = time.time()

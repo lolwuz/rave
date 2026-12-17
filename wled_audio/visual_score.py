@@ -72,7 +72,10 @@ class VisualScore:
         self._chord_hold = self.change = 0.
         self.bass = self.mid = self.high = self.impact = 0.
         self._bass_ref = self._high_ref = self._absence = self._return_level = 0.
-        self.fullness = 1.
+        self.fullness = self.backing = 1.
+        self._level_ref = None
+        self._rest_age = self.rest = 0.
+        self._volume_ref = self._dip_age = 0.
         self.returning = self.anticipation = 0.
         self._part = None
         self._visits = {}
@@ -172,6 +175,58 @@ class VisualScore:
             self.returning = 1.
             self._absence = 0.
 
+        # A vocal or a cymbal can keep the level high through a bass
+        # rest. Settle the backing independently of the soloist. Use a
+        # lower threshold on songs that have little bass to begin with.
+        floor = min(.36, max(.14, 1.15 * self._bass_ref))
+        weight = _ease((self.bass / floor - .30) / .70)
+        bed = _ease((self.fullness - .46) / .46) * (.19 + .81 * weight)
+        target = max(self.returning, bed)
+        self.backing = _follow(self.backing, target, dt, .060 if target > self.backing else .14)
+        self._short_break(f, dt)
+
+    def _short_break(self, f, dt):
+        # A short band stop can end before the slower fullness and backing
+        # envelopes settle. Check the live low end against this song and
+        # require a loss of level or treble too. A vocal can keep playing.
+        db = f.level_db
+        if self._level_ref is None:
+            self._level_ref = db
+        self._level_ref = _follow(self._level_ref, db, dt, 1.2)
+        low = f.bass / max(.16, self._bass_ref)
+        loss = self._level_ref - db
+        thin = (low < .67 and loss > 4.) or (low < .26 and f.treble < .24)
+        # A kick can arrive just before the bass meter rises. Cancel
+        # a pending stop then. During a settled solo, wait for the band
+        # itself so a vocal transient cannot restart the whole scene.
+        if f.drop or (f.kick and self._rest_age < .19):
+            self._rest_age = 0.
+        elif self._bass_ref > .16 and (thin or (self._rest_age > .07 and low < .53)):
+            self._rest_age = min(.19, self._rest_age + dt)
+        else:
+            self._rest_age = max(0., self._rest_age - 2. * dt)
+
+        # A quick cut across the whole mix can be over before the bass
+        # meter has fallen. Use the level drop and all three registers,
+        # but only after a sustained loud passage. Let the next pickup
+        # through without arming a full break or a bass return.
+        self._volume_ref = _follow(self._volume_ref, f.volume, dt, 1.2)
+        if f.kick or f.drop:
+            self._dip_age = 0.
+        elif self._bass_ref > .16 and loss > 5.5 and f.mid < .5 and max(f.bass, f.treble) < .6:
+            self._dip_age = min(.10, self._dip_age + dt)
+        else:
+            self._dip_age = max(0., self._dip_age - 2. * dt)
+        dip = _ease((self._dip_age - .05) / .05) * _ease((loss - 6.) / 4.)
+        dip *= _ease((self._volume_ref - .70) / .07)
+        self.rest = max(dip, _ease((self._rest_age - .08) / .11))
+
+    @property
+    def backing_rate(self):
+        # Leave a slow current under isolated notes. Start to accelerate
+        # on the very first frame of a bass return.
+        return .075 + .925 * max(self.backing * self.backing, self.returning)
+
     def _direction(self, f, dt, seed, role, calm, build):
         # A learned group may span several section labels. Its shape
         # comes back even in a manually pinned look. With live input,
@@ -234,6 +289,10 @@ class VisualScore:
                 self.bass = self.mid = self.high = self.impact = 0.
                 self.returning = self.anticipation = self.opening = 0.
                 self.fullness = 1.
+                self.backing = 0.
+                self._level_ref = None
+                self._rest_age = self.rest = 0.
+                self._volume_ref = self._dip_age = 0.
             return
         self._running = True
         self._lead(f, dt)

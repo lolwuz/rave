@@ -235,6 +235,9 @@ class VisController(QObject):
     def hdr_wanted(self) -> bool:
         return bool(self.settings.get("vis_hdr", True))
 
+    def full_detail_wanted(self) -> bool:
+        return bool(self.settings.get("vis_full_detail", True))
+
     def rebuild(self):
         for w in [self.win] + self.fs:
             w.rebuild()
@@ -348,6 +351,10 @@ class VisController(QObject):
         else:
             out = "SDR" + ("  ·  HDR off" if not self.hdr_wanted() else "")
         where = f"fullscreen on {len(self.fs)} display{'s' if len(self.fs) > 1 else ''}  ·  " if self.fs else ""
+        detail = ""
+        if w.pipe is not None and not w.pipe.light_size.isEmpty() and w.pipe.light_size != w.pipe.size:
+            size = w.pipe.light_size
+            detail = f"Effects {size.width()}×{size.height()}  ·  "
         hint = ""
         if self.settings.get("vis_song_map"):
             if self.state.game is not None and self.state.game.on:
@@ -358,8 +365,8 @@ class VisController(QObject):
                 hint = "  ·  Waiting for a learned song"
             elif self.state.map_pos is None:
                 hint = "  ·  Finding song position…"
-        self.backend.live("v_info", f"Direct3D 11  ·  {out}  ·  {where}{w.fps:.0f} fps  ·  "
-                                    f"{w.cpu_ms:.2f} ms CPU per frame{hint}")
+        self.backend.live("v_info", f"Direct3D 11  ·  {out}  ·  {where}{w.cpu_ms:.2f} ms CPU{hint}  ·  "
+                                    f"{detail}{w.fps:.0f} fps")
 
     def shutdown(self):
         self.leave_fullscreen()

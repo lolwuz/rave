@@ -92,6 +92,7 @@ class Features:
     lead_note: float = 0.0      # MIDI pitch of a distinct melodic line, 0 when unclear
     lead_conf: float = 0.0      # 0..1, independent of overall volume
     movement_visit: int = 0     # 1 on a movement's first visit, 2 on its return, 0 if unknown
+    kick_lead: float = 0.0      # seconds until this anticipated kick reaches the live input
 
     @property
     def pulse(self) -> bool:

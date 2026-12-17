@@ -54,6 +54,7 @@ class SongCues:
                     due.append(expected)
                     setattr(f, name, True)
                     if name == "kick":
+                        f.kick_lead = max(0., expected - now)
                         f.kick_strength = max(f.kick_strength, float(sg.kstr[hop]) / 255.)
 
     def _grid(self, f, sg, t, tp, offline):

@@ -1,15 +1,16 @@
 """Check musical timing before the Direct3D passes, without a display or player."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
+from PySide6.QtCore import QSize
 
 from wled_audio.analysis import Features
 from wled_audio.bridge import Backend, EXTRA_DEFAULTS
 from wled_audio.vis_controller import VisController, auto_look
 from wled_audio.visualizer import (CALM_LOOKS, LENSES, LOOK_KEYS, LOOK_SHORTCUTS, UBUF_SIZE, Pipeline,
-                                   VisState, VisWindow, WallShow)
+                                   VisState, VisWindow, WallShow, _light_sizes)
 
 
 class VisualizerTests(unittest.TestCase):
@@ -89,6 +90,69 @@ class VisualizerTests(unittest.TestCase):
         self.assertGreater(soft[288], .6 * loud[288])
         self.assertGreater(soft[187], .6 * loud[187])
 
+    def test_sustained_bass_eases_travel_but_keeps_the_same_drum_clock(self):
+        # Two equally loud grooves with identical hit flags and tempo.
+        # The second has a distinct bass attack on each count.
+        soft, punchy = VisState(), VisState()
+        for i in range(420):
+            pos = i / 35.
+            kick = i % 35 == 0
+            for st, bass in ((soft, .70), (punchy, .94 if i % 35 < 11 else .59)):
+                f = Features(silent=False, level_db=-16., volume=.88, bass=bass, mid=.61,
+                             bpm=3600 / 35, beat_lock=True, beat_count=int(pos), beat_phase=pos % 1,
+                             kick=kick, kick_strength=.8, snare=i % 17 == 0, hihat=i % 8 == 0)
+                st.push(1. + i / 60, self.frame, None, f, 0., dict(audio_driven=True, role="chorus"))
+        self.assertLess(soft.camera.distance, .75 * punchy.camera.distance)
+        self.assertLess(soft.drift[3], .75 * punchy.drift[3])
+        self.assertGreater(punchy.camera.pace, .95)
+        self.assertEqual(soft.beat_at(soft.fed), punchy.beat_at(punchy.fed))
+        self.assertEqual(soft.kick_ts, punchy.kick_ts)
+        self.assertEqual(soft.snare_ts, punchy.snare_ts)
+        self.assertEqual(soft.activity, punchy.activity)
+
+    def test_screen_plus_music_shares_pacing_without_changing_screen_exposure(self):
+        # Playing the song at a different gain should not change its pace.
+        def replay(db):
+            self.st = VisState()
+            for i in range(360):
+                f = Features(silent=False, level_db=db, volume=.88, bass=.74, bpm=103.,
+                             beat_lock=True, kick=i % 18 == 0, snare=i % 30 == 0)
+                self.st.push(1. + i / 60, self.frame, None, f, 0., dict(music_motion=True))
+            u = self.uniforms(self.st.fed)
+            self.assertEqual(u[91], 1.)
+            self.assertLess(u[134], .6)
+            self.st.push(self.st.fed + 1 / 60, self.frame, None, f, 0., dict(music_motion=False))
+            self.assertEqual(self.uniforms(self.st.fed)[134], 1.)
+            return u[134]
+
+        self.assertEqual(replay(-16.), replay(-40.))
+
+    def test_build_releases_gentle_pacing_then_eases_back_into_the_groove(self):
+        # A build can start over the same held bass note, before the next drum.
+        pace = []
+        for i in range(540):
+            f = Features(silent=False, level_db=-18., volume=.73, bass=.69, bpm=97., beat_lock=True)
+            show = dict(audio_driven=True, build=float(300 <= i < 330))
+            self.st.push(1. + i / 60, self.frame, None, f, 0., show)
+            pace.append(self.st.camera.pace)
+        self.assertLess(pace[299], .55)
+        self.assertGreater(pace[329], .9)   # opens in half a second
+        self.assertGreater(pace[359], .7)   # softer landing
+        self.assertLess(pace[-1], .55)
+
+    def test_fast_six_count_map_pairs_camera_steps_without_retiming_beats(self):
+        for meter in (4, 6):
+            self.st = VisState()
+            for i in range(180):
+                pos = i / 17.4
+                f = Features(silent=False, mapped_grid=True, level_db=-18., volume=.74,
+                             bass=.65, bpm=3600 / 17.4, beat_lock=True,
+                             beat_count=int(pos), beat_phase=pos % 1)
+                self.st.push(1. + i / 60, self.frame, None, f, 0., dict(audio_driven=True, meter=meter))
+            self.assertAlmostEqual(self.st.beat_at(self.st.fed), pos)
+            self.assertAlmostEqual(self.st.bpm, f.bpm)
+            self.assertAlmostEqual(self.st.camera._tempo, 190. if meter == 4 else f.bpm / 2., delta=1.)
+
     def test_new_notes_move_the_camera_without_drums_or_a_grid(self):
         def travel(changing):
             self.st = VisState()
@@ -141,6 +205,8 @@ class VisualizerTests(unittest.TestCase):
             self.push(1. + i / 60, "drop", volume=.77, bass=.55, kick=i % 15 == 0)
         now = self.st.fed
         point = self.uniforms(now)[288:292]
+        backing = self.uniforms(now)[328:333]
+        stage = self.uniforms(now)[336:340]
         self.assertGreater(point[0], .6)
         ahead = self.uniforms(now + .01)[288:292]
         self.assertAlmostEqual(ahead[0], point[0] + .01 * point[1], places=5)
@@ -148,8 +214,55 @@ class VisualizerTests(unittest.TestCase):
         for t in (now + .1, now + .3):
             self.st.push(t, self.frame, None, Features(silent=True), 0., dict(seed=5))
             np.testing.assert_array_equal(self.uniforms(t)[288:292], [point[0], 0, 0, point[3]])
+            np.testing.assert_array_equal(self.uniforms(t)[328:333], backing)
+            np.testing.assert_array_equal(self.uniforms(t)[333:336], 0.)
+            np.testing.assert_array_equal(self.uniforms(t)[336:340], [stage[0], 0, 0, stage[3]])
         self.push(now + .32, beat_count=90)
         self.assertLess(abs(self.uniforms(now + .32)[288]), .01)
+        self.assertLess(np.abs(self.uniforms(now + .32)[328:333]).max(), .01)
+        # A new frame has a speed of its own, but no inherited travel.
+        self.assertLess(np.abs(self.uniforms(now + .32)[[336, 339]]).max(), .01)
+
+    def test_short_break_pauses_stage_motion_without_skipping_on_return(self):
+        samples = []
+        for i in range(300):
+            pause = 240 <= i < 261
+            self.push(1. + i / 60, bass=.06 if pause else .6, mid=.53, treble=.4,
+                      level_db=-22. if pause else -13., volume=.65, beat_lock=True)
+            samples.append(self.uniforms(self.st.fed))
+        u = np.array(samples)
+        np.testing.assert_array_equal(u[252:261, 338], 1.)
+        np.testing.assert_array_equal(u[252:261, 337], 0.)
+        self.assertGreater(u[252, 333], 0.)
+        self.assertGreater(u[-1, 337], 0.)
+        self.assertEqual(u[252, 339], u[260, 339])
+        self.assertGreater(u[-1, 339], u[260, 339])
+        np.testing.assert_allclose(np.diff(u[:, 336]), (u[1:, 337] + u[:-1, 337]) / 120, atol=1e-6)
+        predicted = self.uniforms(self.st.fed + .01)
+        self.assertAlmostEqual(predicted[336], u[-1, 336] + .01 * u[-1, 337], places=5)
+        np.testing.assert_array_equal(self.uniforms(self.st.fed), u[-1])
+
+    def test_backing_slows_through_a_vocal_break_without_rewinding(self):
+        samples = []
+        for i in range(390):
+            full = i < 240 or i >= 360
+            self.push(1. + i / 60, bass=.61 if full else .04, treble=.53,
+                      volume=.62, mid=.61, lead_note=67., lead_conf=.9,
+                      beat_lock=False, kick=i % 30 == 0, drop=i == 360)
+            samples.append(self.uniforms(self.st.fed))
+        u = np.array(samples)
+        # The vocal, hats, level and kick flags continue across the break.
+        self.assertGreater(u[345, 293], .85)
+        self.assertLess(u[345, 334], .1)
+        self.assertGreater(u[360, 335], .95)
+        self.assertGreater(u[-1, 334], .9)
+        self.assertLess(u[350, 329] - u[320, 329], .2 * (u[230, 329] - u[200, 329]))
+        self.assertGreaterEqual(np.diff(u[:, 329]).min(), 0.)
+        # Changing the speed must never scale the accumulated distance.
+        np.testing.assert_allclose(np.diff(u[:, 332]), (u[1:, 333] + u[:-1, 333]) / 120, atol=1e-6)
+        ahead = self.uniforms(self.st.fed + .01)
+        self.assertAlmostEqual(ahead[332], u[-1, 332] + .01 * u[-1, 333], places=5)
+        np.testing.assert_array_equal(self.uniforms(self.st.fed), u[-1])
 
     def test_camera_respects_calm_and_non_music(self):
         for i in range(110):
@@ -376,6 +489,31 @@ class VisualizerTests(unittest.TestCase):
         np.testing.assert_array_equal(hit[173:175], -1.)
         np.testing.assert_array_equal(hit, self.uniforms(10.3))
 
+    def test_kick_waves_keep_their_own_bass_peak_and_reset_on_seek(self):
+        # Two equally confident detections, only the first has a strong low end.
+        self.push(1., kick=True, kick_strength=1., bass=.19)
+        np.testing.assert_allclose(self.uniforms(1.)[324:328], [.19, 0., 0., 0.])
+        self.push(1.04, bass=.83)
+        self.push(1.08, bass=.98)
+        self.push(1.2, kick=True, kick_strength=1., bass=.21)
+        self.push(1.24, bass=.14)
+        u = self.uniforms(1.24)
+        np.testing.assert_allclose(u[64:66], [.04, .24])
+        np.testing.assert_allclose(u[324:328], [.21, .83, 0., 0.])
+        np.testing.assert_array_equal(self.uniforms(1.9)[324:328], 0.)
+        self.push(2., beat_count=12, bass=.8)
+        np.testing.assert_array_equal(self.uniforms(2.)[324:328], 0.)
+
+    def test_anticipated_kick_samples_the_input_when_the_audio_arrives(self):
+        self.push(1., kick=True, kick_lead=.18, bass=.97)
+        self.push(1.13, kick=True, kick_lead=.18, bass=.16)
+        self.push(1.2, bass=.78)
+        u = self.uniforms(1.2)
+        np.testing.assert_allclose(u[64:66], [.07, .2])
+        np.testing.assert_allclose(u[324:326], [0., .78])
+        self.push(1.33, bass=.25)
+        np.testing.assert_allclose(self.uniforms(1.33)[324:326], [.25, .78])
+
     def test_forecast_never_fires_a_drum_and_lost_sync_cancels_the_launch(self):
         self.push(2., mapped_grid=True, snare_in=.27, kick_in=.27)
         self.assertGreater(self.uniforms(2.1)[173], 0.)
@@ -567,6 +705,44 @@ class VisualizerTests(unittest.TestCase):
             self.push(t, role, beat=True, beat_count=beat, downbeat=beat % 4 == 0, bar_beat=beat % 4)
             look, _, _ = ctl.look_state(t)
         self.assertEqual(LOOK_KEYS[look], auto_look(self.st, "chorus"))
+
+    def test_effects_match_physical_pixels_through_uhd(self):
+        self.assertTrue(EXTRA_DEFAULTS["vis_full_detail"])
+        for w, h in ((835, 471), (1920, 1080), (2560, 1440), (5120, 1440), (2160, 3840), (3840, 2160)):
+            size = QSize(w, h)
+            self.assertEqual(next(_light_sizes(size, True)), size)
+        self.assertEqual(list(_light_sizes(QSize(7680, 4320), True)),
+                         [QSize(3840, 2160), QSize(1920, 1080), QSize(1280, 720)])
+        self.assertEqual(list(_light_sizes(QSize(2160, 3840), False)), [QSize(720, 1280)])
+        self.assertEqual(list(_light_sizes(QSize(640, 360), True)), [QSize(640, 360)])
+
+    def test_effects_fallback_and_live_switch_keep_the_scene_native(self):
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.size = pipe.light_size = QSize()
+        pipe._full_detail = True
+        pipe.scene = Mock()
+        pipe.light = [Mock() for _ in range(4)]
+        pipe.bloom = [Mock() for _ in range(5)]
+        pipe.rt, pipe.srbs = [Mock()], [Mock()]
+        size = QSize(3840, 2160)
+        # A partial allocation must never mix resolutions in a dissolve.
+        pipe.light[2].create.side_effect = [False, True, True, True]
+        pipe.ensure(size)
+        for t in pipe.light:
+            t.destroy.assert_called_once()
+            self.assertEqual(t.setPixelSize.call_args.args[0], QSize(1920, 1080))
+        self.assertEqual(pipe.light_size, QSize(1920, 1080))
+        pipe.clear = False
+        pipe.ensure(size)
+        self.assertFalse(pipe.clear)
+        self.assertEqual(pipe.light[2].create.call_count, 2)
+        pipe.scene.pixelSize.return_value = size
+        pipe.ensure(size, False)
+        self.assertTrue(pipe.clear)
+        self.assertEqual(pipe.light_size, QSize(1280, 720))
+        pipe.ensure(size, True)
+        self.assertEqual(pipe.light_size, size)
+        pipe.scene.setPixelSize.assert_called_once_with(size)
 
     def test_handover_keeps_two_histories_until_the_next_beat(self):
         ctl = self.auto_controller()

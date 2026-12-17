@@ -23,8 +23,8 @@ vec3 swarmBand(int lane) {
 }
 
 float grainSpeed(vec3 voice) {
-    return 0.31 + 0.20 * song.x + dot(voice, vec3(0.38, 0.19, 0.34))
-         + 0.71 * rhythm.y * exp(-ages.x * 9.0) + 0.87 * cue.x;
+    return motionRate() * (0.31 + 0.20 * song.x + dot(voice, vec3(0.38, 0.19, 0.34))
+         + 0.71 * rhythm.y * exp(-ages.x * 9.0)) + 0.87 * cue.x;
 }
 
 float grainLaunch(float lane, float jitter) {

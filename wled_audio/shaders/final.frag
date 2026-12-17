@@ -77,13 +77,24 @@ void main() {
     vec2 f = fbUV(uv);
     vec3 scene = texture(sceneTex, f).rgb;
     vec3 local = texture(bloom0, f).rgb;
-    vec3 nearGlow = local * .30 + texture(bloom1, f).rgb * .26;
-    vec3 haze = texture(bloom2, f).rgb * .20 + texture(bloom3, f).rgb * .14 + texture(bloom4, f).rgb * .10;
+    vec3 nearby = texture(bloom1, f).rgb;
+    vec3 nearGlow = local * .30 + nearby * .26;
+    vec3 middle = texture(bloom2, f).rgb;
+    vec3 haze = middle * .20 + texture(bloom3, f).rgb * .14 + texture(bloom4, f).rgb * .10;
     // Separate the broad halo from fine detail. A sparse line stays in
     // focus while bright distant highlights spread as the room opens.
     float air = .30 + .46 * arrange.x + .57 * motif.w;
     vec3 glow = nearGlow + haze * mix(1., air, abstractScene);
     float edgeLight = smoothstep(.015, .40, max(luma(local), luma(scene)));
+    // At high DPI a 2-pixel filter barely reaches across a lit strand.
+    // Reuse the next bloom level to restore contrast across its shoulders.
+    // Limit the gain in linear light and scale RGB together, so bright HDR
+    // edges can't cast dark outlines or false colours into neighbouring haze.
+    float centre = luma(scene);
+    float surround = luma(.30 * local + .46 * nearby + .24 * middle);
+    float contrast = (centre - surround) / (.045 + centre + surround);
+    float focus = detailScale() * (1. - wallfx3.w);
+    scene *= 1. + focus * clamp(.82 * contrast, -.19, .23);
     scene = max(vec3(0.), scene + (scene - local) * (.23 * abstractScene * edgeLight));
     float motion = abstractScene * smoothstep(.39, 1.75, abs(travel.y));
     if (motion > .001) {

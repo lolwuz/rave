@@ -14,9 +14,22 @@ vec2 undertowRay(vec2 uv) {
     return spin2(0.27 * travel.w + 0.41 * motif.z) * p * (1.0 + 0.16 * arrange.w - 0.11 * motif.w);
 }
 
+// Coast up to each constriction, then rush through it. Redistribute
+// part of the actual camera travel within the beat. Both position and
+// speed join across the beat line, even when backing out of the tunnel.
+vec2 undertowTravel() {
+    float period = .5 * tscale();
+    float stride = clamp(.78 * travel.y * period, -.41, .53);
+    stride *= cue.z * music() * arrange.x * (1. - .61 * arrange.w);
+    float u = min(1., tm.z / .44);
+    float advance = u * u * (3. - 2. * u) - tm.z;
+    float rate = (6. * u * (1. - u) / .44 - 1.) / period;
+    return 1.19 * travel.xy + stride * vec2(advance, rate);
+}
+
 // The same winding coordinates drive the Julia field, the raised
 // spectrum and its cast shadow. The groove runs along the current.
-vec3 undertowOrbit(vec2 p, out vec2 wall, out vec3 current) {
+vec3 undertowOrbit(vec2 p, float position, out vec2 wall, out vec4 current) {
     float r = max(0.002, length(p));
     float t = 0.38 * drift.w + 6.28 * fx.z;
     float logRadius = log(r);
@@ -25,18 +38,26 @@ vec3 undertowOrbit(vec2 p, out vec2 wall, out vec3 current) {
     // Keep a little log spacing to preserve the nested Julia details.
     float wallDepth = 0.61 / (r + 0.066);
     float depth = 0.27 * logRadius + 0.73 * (0.68 - wallDepth);
-    depth -= 1.19 * travel.x + 0.23 * travel.w + 0.13 * flex.x - 0.31 * flex.w;
+    depth -= position + 0.23 * travel.w + 0.13 * flex.x - 0.31 * flex.w;
     float a = atan(p.y, p.x + 0.00001) + 0.52 * t;
     // The lead emerges at the eye. Each note bends the current farther
     // out as it ages. A returning bass line heaves the wall beneath it.
     float lag = smoothstep(0.056, 0.96, r);
     float lead = leadAt(1.48 * lag);
     float surge = bell(r - 1.25 * (1.0 - arrange.y), 0.071 + 0.14 * r) * smoothstep(0.0, 0.18, arrange.y);
-    depth -= 0.095 * surge;
+    // Let one rim settle just inside the frame on the beat. It catches
+    // the light, then releases as the current surges through it.
+    float path = 1.18 * wallDepth - 1.47 + .068 * sin(3. * a + lead);
+    float approach = smoothstep(.13, 1., tm.z);
+    float landing = smoothstep(.66, 1., tm.z) + 1. - smoothstep(0., .26, tm.z);
+    float throat = bell(fract(path + approach + .5) - .5, .106) * smoothstep(.09, .29, r);
+    throat *= cue.z * music() * (.07 + .71 * arrange.x + .24 * motif.w + .27 * arrange.y)
+            * (1. - .67 * arrange.w) * (.47 + .84 * landing);
+    depth -= 0.095 * surge + .064 * throat;
     float flow = 4.7 * depth + 0.76 * sin(2.0 * a + depth);
     float coil = a + 1.14 * depth + (0.36 + 0.85 * motif.x) * logRadius + 6.28 * motif.x;
     coil += 0.91 * lead + 0.11 * sin(flow);
-    current = vec3((fract(coil / (2.0 * PI) + 0.5) - 0.5) * 2.0 * PI, flow, surge);
+    current = vec4((fract(coil / (2.0 * PI) + 0.5) - 0.5) * 2.0 * PI, flow, surge, throat);
     // Apply changing curvature to local distance only. Multiplying the
     // accumulated travel by it would spin faster with each passing minute.
     float twist = a + 0.71 * depth + 0.47 * (score.w - 0.5) * logRadius + 0.13 * sin(2.0 * a + depth * 2.1);
@@ -65,16 +86,22 @@ vec3 undertowOrbit(vec2 p, out vec2 wall, out vec3 current) {
 
 // Low notes climb one side and treble the other, in a continuous loop
 // around each fold. The nearer crests replay progressively older sound.
-vec3 undertowRidge(vec2 wall, float r) {
+vec4 undertowRidge(vec2 wall, float r) {
     float bin = abs(fract(wall.x) * 2.0 - 1.0);
     vec3 v = voice(bin);
     float lag = smoothstep(0.12, 0.97, r);
     float past = spectrumAt(bin, 1.3 * lag * tscale());
     float h = mix(v.x, past, lag * 0.59);
-    float front = bell(r - 1.83 * ages.x / tscale(), 0.053 + 0.079 * r) * rhythm.y;
-    float height = 0.091 + 0.061 * arrange.x + 0.21 * h + 0.072 * front;
+    // Kicks throw a crest out of the eye. A snare splits the flutes
+    // lengthwise, opening two opposite banks even between beats.
+    float front = bell(r - .18 - 2.54 * ages.x / tscale(), .086 + .072 * r) * rhythm.y;
+    float seam = abs(sin(2. * PI * wall.x + 6.28 * motif.x));
+    float split = bell(seam - .072 - 4.2 * ages2.x / tscale(), .16) * snareEnv();
+    float support = .19 + .81 * max(arrange.x, arrange.y);
+    float drum = (front + 1.38 * split * keyCol.a) * music() * support;
+    float height = 0.091 + 0.061 * arrange.x + 0.21 * h + 0.091 * drum;
     float cap = height + 0.028 + 0.17 * max(0.0, v.y - v.x);
-    return vec3(height, cap, front + 0.71 * v.z);
+    return vec4(height, cap, drum + 0.71 * v.z, drum);
 }
 
 // A ribbon in the hollow of the whirlpool, just inside the raised
@@ -107,8 +134,9 @@ vec3 undertowLight(vec2 uv) {
     vec2 p = undertowRay(uv);
     float r = length(p);
     vec2 wall;
-    vec3 current;
-    vec3 orbit = undertowOrbit(p, wall, current);
+    vec4 current;
+    vec2 motion = undertowTravel();
+    vec3 orbit = undertowOrbit(p, motion.x, wall, current);
     float depth = log(max(0.002, r));
     float u = motif.x + 0.069 * orbit.z + 0.083 * depth;
     float fog = bell(orbit.x, 0.087);
@@ -116,19 +144,20 @@ vec3 undertowLight(vec2 uv) {
     float light = 0.38 + 0.38 * level() + 0.25 * aim.w + 0.61 * thump();
     vec3 c = dye(u) * fog * (0.32 + 0.19 * sin(2.9 * orbit.z + 0.48 * drift.z));
     c += dye(u + 0.39) * lace * (0.13 + 0.21 * note() + 0.29 * snapLight());
-    vec3 rim = undertowRidge(wall, r);
+    vec4 rim = undertowRidge(wall, r);
     float d = fract(wall.y) - 0.27;
     float shade = bell(d - rim.x + 0.12, 0.11);
     float glow = bell(d - rim.x, 0.061);
     float crest = 0.50 + 0.50 * cos(12.0 * PI * wall.x + drift.z);
     c *= 0.091 + 0.20 * arrange.x + 0.13 * timbre.w;
-    c += undertowStream(current, false);
+    c += undertowStream(current.xyz, false);
     c *= 1.0 - (0.53 + 0.28 * arrange.x) * shade;
-    c += dye(motif.x + wall.x) * glow * (0.064 + 0.13 * crest * arrange.x + 0.24 * rim.z + 0.31 * current.z);
+    c += dye(motif.x + wall.x) * (glow * (0.064 + 0.13 * crest * arrange.x + 0.24 * rim.z + 0.31 * current.z)
+                               + current.w * (.08 + .23 * crest) + rim.w * (.16 + .28 * crest));
     // Convert the signed displacement back to screen space. A given
     // stretch of wall moves much faster when it reaches the foreground.
     float dt = min(tm.y, 0.06);
-    float zoom = 1.19 * travel.y / (0.27 + 0.445 * r / ((r + 0.066) * (r + 0.066)));
+    float zoom = motion.y / (0.27 + 0.445 * r / ((r + 0.066) * (r + 0.066)));
     zoom += 0.37 * thump() + 0.38 * cue.x;
     vec2 ray = plane(uv) - undertowAxis();
     vec2 old = spin2(dt * (0.21 + 0.15 * sin(3.8 * r - drift.w))) * ray * exp(-dt * zoom);
@@ -167,12 +196,13 @@ vec3 undertowSharp(vec2 uv, vec3 base) {
     vec2 p = undertowRay(uv);
     float r = length(p);
     vec2 wall;
-    vec3 current;
-    vec3 orbit = undertowOrbit(p, wall, current);
+    vec4 current;
+    vec2 motion = undertowTravel();
+    vec3 orbit = undertowOrbit(p, motion.x, wall, current);
     float u = motif.x + 0.069 * orbit.z + 0.083 * log(max(0.002, r));
     vec2 aa = 0.45 * fwidth(orbit.xy);
-    float lip = bell(orbit.x - 0.035, 0.007 + aa.x) * (0.012 / (0.012 + aa.x));
-    float vein = bell(orbit.y - 0.018, 0.003 + aa.y) * (0.008 / (0.008 + aa.y));
+    float lip = fineLine(orbit.x - 0.035, 0.007, aa.x) * (0.012 / (0.012 + aa.x));
+    float vein = fineLine(orbit.y - 0.018, 0.003, aa.y) * (0.008 / (0.008 + aa.y));
     float thread = orbit.z * 5.37 + 0.44 * sin(15.0 * orbit.y + drift.z);
     float hairs = bell(fract(thread) - 0.5, 0.087) * (1.0 - smoothstep(0.13, 0.51, fwidth(thread)));
     float focus = smoothstep(0.019, 0.16, r) * (0.61 + 0.39 * level());
@@ -181,35 +211,37 @@ vec3 undertowSharp(vec2 uv, vec3 base) {
     c += dye(u + 0.41) * (vein * (0.65 + 0.77 * snapLight()) + 0.27 * hairs * bell(orbit.x, 0.13));
     c += vec3(music()) * lip * vein * (0.36 + 0.66 * strike());
     c *= 0.041 + 0.12 * arrange.x + 0.21 * snapLight();
-    c += undertowStream(current, true);
+    c += undertowStream(current.xyz, true);
     // Undercut the near edge of a fold. The retained peak separates
     // from the live lip as a fine luminous thread when its note dies.
-    vec3 rim = undertowRidge(wall, r);
+    vec4 rim = undertowRidge(wall, r);
     float d = fract(wall.y) - 0.27;
     float px = clamp(fwidth(wall.y) * 0.53, 0.001, 0.081);
     float face = smoothstep(-px, px, d) * (1.0 - smoothstep(rim.x - px, rim.x + px, d));
     float cell = abs(fract(wall.x * 48.0) - 0.5);
     float rib = smoothstep(0.045, 0.22, cell);
-    float crest = bell(d - rim.x, 0.010 + px) * 0.018 / (0.018 + px);
-    float peak = bell(d - rim.y, 0.005 + px) * 0.010 / (0.010 + px);
+    float crest = fineLine(d - rim.x, 0.010, px) * 0.018 / (0.018 + px);
+    float peak = fineLine(d - rim.y, 0.005, px) * 0.010 / (0.010 + px);
     float shine = 0.5 + 0.5 * cos(12.0 * PI * wall.x + drift.z);
     float depth = smoothstep(0.031, 0.22, r) * (1.0 - smoothstep(0.034, 0.081, px));
     vec3 film = dye(motif.x + wall.x);
     vec3 surface = base * (0.72 + 0.31 * thump()) + c * focus;
-    surface += undertowShell(p, wall, r, rim, film) * (0.28 + 0.72 * depth);
+    surface += undertowShell(p, wall, r, rim.xyz, film) * (0.28 + 0.72 * depth);
     float bevel = smoothstep(0.0, rim.x, d);
     surface *= 1.0 - (0.54 + 0.24 * arrange.x) * depth * face;
     surface += film * depth * (face * rib * bevel * (0.039 + 0.15 * shine + 0.17 * timbre.w)
              + crest * (0.17 + 0.23 * arrange.x + 0.76 * rim.z + 0.61 * current.z));
     vec3 silver = glintColour(film);
     surface += silver * peak * rib * depth * (0.19 + 0.47 * strike());
+    surface += silver * current.w * current.w * depth * (rib * (.14 + .26 * shine) + .61 * crest);
+    surface += silver * rim.w * depth * rib * (.12 + .49 * face);
     // Loose splinters lie inside the wall. Their flight visibly
     // stretches past the viewer during an acceleration.
     float lane = atan(p.y, p.x + 0.00001) * (81.0 / PI);
     float seed = hash12(vec2(mod(floor(lane), 162.0), fx.z + 0.37));
-    float flight = 0.31 / max(0.03, r) + 1.17 * travel.x + 7.0 * seed;
+    float flight = 0.31 / max(0.03, r) + .983 * motion.x + 7.0 * seed;
     float spark = bell(fract(lane) - 0.5, 0.049 + 0.055 * seed)
-                * bell(fract(flight) - 0.5, 0.016 + 0.044 * thump() + 0.033 * cue.x + 0.023 * abs(travel.y));
+                * bell(fract(flight) - 0.5, 0.016 + 0.044 * thump() + 0.033 * cue.x + .019 * abs(motion.y));
     surface += silver * spark * smoothstep(0.59, 0.94, seed)
              * smoothstep(0.16, 0.41, r) * (0.14 + 0.58 * timbre.z + 0.81 * snapLight());
     // Atmospheric perspective merges the last folds into a pool of
@@ -219,6 +251,11 @@ vec3 undertowSharp(vec2 uv, vec3 base) {
     float fog = bell(r, 0.087 + 1.57 * opening);
     vec3 light = source * fog * (0.21 + 0.29 * melody.y + 0.21 * arrange.y);
     light += glintColour(source) * bell(r, opening) * (0.91 + 0.77 * melody.w + 0.45 * thump());
+    // A sparse passage recedes towards the eye. Keep the distant
+    // lead lit as the outer ribs fall away, even over sustained vocals.
+    float backing = smoothstep(.35, .91, arrange.x) * (.35 + .65 * smoothstep(.08, .36, timbre.x));
+    float body = max(arrange.y, backing);
+    surface *= mix(1., .35 + .5 * body + .15 * (1. - smoothstep(.15, .55, r)), music());
     return surface * (1.0 - 0.94 * fog) + light;
 }
 
@@ -232,15 +269,17 @@ const float MOIRE_PITCH = 1.36;
 const float MOIRE_SPEED = 0.39;
 
 vec2 moireRay(vec2 p) {
-    float bank = 0.12 * sin(0.73 * travel.x + fx.z * 6.28) + 0.065 * travel.w + 0.17 * motif.z;
+    float bank = 0.12 * sin(0.73 * backingTravel().x + fx.z * 6.28) + 0.065 * travel.w * backingMotion() + 0.17 * motif.z;
     return spin2(bank) * p;
 }
 
 vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
-    float t = 0.31 * drift.w + 6.28 * fx.z;
+    float backing = backingMotion();
+    vec4 flow = backingDrift();
+    float t = 0.31 * flow.w + 6.28 * fx.z;
     vec2 ray = moireRay(p);
-    float camera = MOIRE_SPEED * travel.x;
-    float altitude = 0.97 - 0.14 * travel.w - 0.12 * travel.z + 0.12 * arrange.w;
+    float camera = MOIRE_SPEED * backingTravel().x;
+    float altitude = 0.97 - 0.14 * travel.w * backing - 0.12 * travel.z + 0.12 * arrange.w;
     // Ease into the horizon even when the bank carries a corner of
     // an ultrawide display past it.
     float horizon = max(0.0, 1.0 - MOIRE_PITCH * ray.y);
@@ -253,12 +292,15 @@ vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
     float lead = leadAt(1.48 * (1.0 - smoothstep(0.58, 1.77, distance)));
     float centre = 0.24 * lead + 0.18 * sin(2.9 * (ray.y * distance + camera) + 6.28 * motif.x);
     pleat.y = bell(ray.y - 1.28 * arrange.y + 0.65, 0.12) * smoothstep(0.0, 0.19, arrange.y);
-    float height = 0.074 + 0.051 * melody.y + 0.037 * melody.w;
+    float height = 0.074 + 0.051 * melody.y + 0.037 * melody.w * backing;
     for (int j = 0; j < 2; ++j) {
         vec2 point = ray * distance;
         float swell = sin(3.6 * (point.y + camera) + 0.83 * sin(3.4 * point.x + t));
         float lift = (0.117 + 0.044 * flex.x) * swell + 0.059 * cos(4.3 * point.x - t);
-        lift += height * bell(point.x - centre, 0.16) + 0.074 * pleat.y;
+        // The large folds settle into one raised thread under a solo.
+        // A returning bass line unrolls the front of the fabric first.
+        lift *= .35 + .65 * backing;
+        lift += height * bell(point.x - centre, 0.16) + 0.11 * pleat.y;
         distance = (altitude - lift) * pitch;
     }
     // Bank into successive pairs of lenses. A sine keeps the centres
@@ -269,35 +311,50 @@ vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
     p.x += 0.14 * sin(2.07 * camera + fx.z * 6.28);
     p = spin2(0.17 * sin(t) + 0.91 * (score.w - 0.5) + 0.69 * (motif.x - 0.5)) * p;
     p *= 1.0 + 0.11 * flex.w - 0.031 * flex.x - 0.023 * cue.x;
-    vec2 q = p + 0.056 * sin(4.8 * p.yx + vec2(t, 0.43 * drift.y));
-    q += (0.008 + 0.025 * flex.x) * cos(8.7 * q + vec2(0.45 * drift.x, -t));
+    vec2 q = p + 0.056 * sin(4.8 * p.yx + vec2(t, 0.43 * flow.y));
+    q += (0.008 + 0.025 * flex.x * backing) * cos(8.7 * q + vec2(0.45 * flow.x, -t));
     // The acoustic lenses move independently in a slowly turning field.
-    vec2 offset = vec2(0.099 * cos(0.41 * drift.x), 0.066 * sin(t * 0.85));
+    vec2 offset = vec2(0.099 * cos(0.41 * flow.x), 0.066 * sin(t * 0.85));
     offset *= 0.53 + 0.34 * motif.w + 0.12 * timbre.x;
+    // Stretch the two weaves together on the beat. Keep them taut
+    // through a build, then spread the lenses apart on the return.
+    float pull = cue.z * music() * smoothstep(.065, .5, abs(tm.z - .5));
+    float tension = mix(pull * backing, 1., .72 * arrange.w);
+    offset *= (.28 + .72 * backing) * (1. - .29 * tension + .34 * arrange.y);
+    // The snare slides one set of fibres past the other. The kick
+    // pushes across the grain instead, even between beats.
+    offset.x += .005 * snareEnv() * backing * music();
     vec2 front = q + offset;
     vec2 rear = q - offset;
     float a = length(front * vec2(0.82, 1.21));
     float b = length(rear * vec2(0.93, 1.06));
-    float pulse = 0.28 * flex.x * cos(9.7 * a) + 0.21 * flex.y * sin(11.9 * b);
-    float fold = sin(6.7 * q.x + 1.27 * cos(5.5 * q.y + t) + 0.53 * drift.y);
-    return vec2(39.0 * a - 1.10 * drift.x + pulse,
-                39.0 * b - 0.91 * drift.y + fold * (0.19 + 0.29 * aim.w) - pulse);
+    float pulse = backing * (0.28 * flex.x + .17 * kickEnv() * music()) * cos(9.7 * a)
+                + 0.21 * flex.y * sin(11.9 * b);
+    float fold = sin(6.7 * q.x + 1.27 * cos(5.5 * q.y + t) + 0.53 * flow.y);
+    vec2 phase = vec2(39.0 * a - 1.10 * flow.x + pulse,
+                      39.0 * b - 0.91 * flow.y + fold * (0.19 + 0.29 * aim.w) - pulse);
+    // Pin nearby crossings to the same thread. Fade the correction
+    // before the nearest thread changes so a long song never skips.
+    float gap = fract(phase.x - phase.y + .5) - .5;
+    float tie = gap * (1. - smoothstep(.20, .5, abs(gap)));
+    return phase + vec2(-.5, .5) * tie * tension;
 }
 
 // Build a low relief under the fine ruled lines. The front layer flexes
 // with the sound now, the lower layer carries the previous beat past it.
 // The backbeat chases the intersections instead of lifting both sheets.
 vec3 moireRelief(vec2 phase, float slow, out vec2 slope) {
+    vec4 flow = backingDrift();
     float u = (phase.x + phase.y) * 0.018;
     float bin = abs(fract(u) * 2.0 - 1.0);
     vec3 v = voice(bin);
     float memory = spectrumAt(bin, (0.25 + 0.36 * bin) * tscale());
     vec2 axis = vec2(0.73, 0.27);
-    float ridge = dot(phase, axis) - 0.21 * drift.y;
+    float ridge = dot(phase, axis) - 0.21 * flow.y;
     float crest = 0.5 + 0.5 * cos(ridge);
     // The carrier phases roll forever. Remove their travel before
     // measuring the distance of each new snare from the optical centre.
-    float radius = u + (1.10 * drift.x + 0.91 * drift.y) * 0.018;
+    float radius = u + (1.10 * flow.x + 0.91 * flow.y) * 0.018;
     float glide = bell(radius - 1.34 * ages2.x / tscale(), 0.072) * exp(-1.9 * ages2.x);
     float lift = 0.012 + 0.014 * v.x + 0.007 * thump();
     float under = 0.026 + 0.027 * memory + 0.018 * glide;
@@ -343,8 +400,8 @@ vec3 moireLight(vec2 uv) {
     float pulse = 0.12 * note() + 0.29 * thump() - 0.13 * song.z;
     // Undo the roll to carry the previous frame along the sightline.
     vec2 along = moireRay(vec2(1.0, 0.0)).yx;
-    vec2 velocity = vec2(-p.y, p.x) * 0.15 + p * pulse;
-    velocity += (MOIRE_PITCH * p - along) * (MOIRE_SPEED * travel.y / distance);
+    vec2 velocity = (vec2(-p.y, p.x) * 0.15 + p * pulse) * backingMotion();
+    velocity += (MOIRE_PITCH * p - along) * (MOIRE_SPEED * backingTravel().y / distance);
     vec2 back = uv - min(tm.y, 0.06) * velocity / vec2(aspect(), 1.0);
     return max(c, echoAt(back, 6.1 + 1.2 * travel.z));
 }
@@ -364,7 +421,7 @@ vec3 moireSharp(vec2 uv, vec3 base) {
     float slow = 0.5 + 0.5 * cos(diff * 2.0 * PI) * (1.0 - smoothstep(0.17, 0.57, fwidth(diff)));
     float weave = line.x * line.y + (1.0 - min(contrast.x, contrast.y)) * (slow - 0.5) * 0.25;
     float u = motif.x + 0.18 * p.y + 0.16 * cos(3.9 * pleat.x);
-    float hold = 0.5 + 0.5 * sin(diff * 1.43 + 0.79 * drift.y);
+    float hold = 0.5 + 0.5 * sin(diff * 1.43 + 0.79 * backingDrift().y);
     float peak = weave * weave * (0.58 + 0.42 * hold);
     float lace = (1.0 - line.x) * (1.0 - line.y) * slow * slow;
     float fringe = abs(line.x - line.y) * (1.0 - slow);
@@ -380,7 +437,7 @@ vec3 moireSharp(vec2 uv, vec3 base) {
     vec2 grad = vec2(dot(slope, dFdx(phase)), dot(slope, dFdy(phase))) * res.y;
     vec2 swell = vec2(dFdx(distance), dFdy(distance)) * res.y;
     vec3 n = normalize(vec3(-0.49 * grad - 0.39 * swell, 1.0));
-    float az = 0.29 * drift.y + 6.28 * motif.x;
+    float az = 0.29 * backingDrift().y + 6.28 * motif.x;
     vec3 key = normalize(vec3(cos(az), sin(az), 0.72));
     vec3 halfVector = normalize(key + vec3(0.0, 0.0, 1.0));
     float diffuse = max(0.0, dot(n, key));
@@ -388,7 +445,9 @@ vec3 moireSharp(vec2 uv, vec3 base) {
     // together. Conserve their energy instead of leaving flashing dots.
     float width = fwidth(diff);
     float focus = 1.0 / (1.0 + 148.0 * width * width);
-    float polish = pow(max(0.0, dot(n, halfVector)), 2.0 + 17.0 * focus) * focus;
+    float gloss = detailScale() * focus;
+    float polish = pow(max(0.0, dot(n, halfVector)), 2.0 + (17.0 + 6.0 * gloss) * focus)
+                 * focus * (1. + .17 * gloss);
     float rim = pow(max(0.0, 1.0 - n.z), 2.0);
     float bright = 0.21 + 0.79 * smoothstep(0.003, 0.053, ridge.x);
     c *= bright * (0.23 + 1.16 * diffuse + 0.39 * ridge.y);
@@ -402,6 +461,9 @@ vec3 moireSharp(vec2 uv, vec3 base) {
     filament *= filament;
     filament *= filament;
     filament *= filament * contrast;
+    // Focus the close threads only where both edges fit on screen.
+    vec2 resolved = 1. - smoothstep(vec2(.025), vec2(.09), px);
+    filament *= 1. + detailScale() * resolved * (1.41 * filament - 1.);
     // A silk thread reflects across its axis. Build the actual tangent
     // on the rolled sheet so the highlight sweeps around each fold.
     vec3 tangent = cross(n, vec3(dFdx(phase.x), dFdy(phase.x), 0.0));

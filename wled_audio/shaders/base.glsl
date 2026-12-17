@@ -29,7 +29,7 @@ layout(std140, binding = 0) uniform U {
     vec4 beat;    // beats counted so far (whole; tm.z is the part after the point), beat in the bar 0..3, light wall pattern, music playing 0..1
     vec4 peaks[6]; // the spectrum bands' peaks: they jump up with the band and sink slowly
     vec4 wallfx;  // light wall hand-over: the pattern that is leaving, how far the hand-over is (0..1, 1 = done), its kind, how intense this turn is 0..1
-    vec4 wallfx2; // a second pattern over the first (0 = none), how strongly 0..1, free, how many of the show's colours are in play 0..1
+    vec4 wallfx2; // second pattern (which, how much), music motion rate, palette richness
     vec4 wallfx3; // the patterns' own clock in beats: whole, the part after the point; the wall dips to black 0..1; the pad game's overlay 0..1
     vec4 gamefx;  // pad game, the newest hit that lights the wall: seconds ago, where (0..1 across the game's picture), how strong; show time 0..1
     vec4 gamefx2; // the hit before that: seconds ago, where, how strong; free
@@ -49,11 +49,20 @@ layout(std140, binding = 0) uniform U {
     vec4 motif;   // recurring shape, reprise strength, signed bank, opening
     vec4 timbre;  // bass, middle and treble presence, bass impact
     vec4 songLine[4]; // the last 1.5 seconds of the lead contour, newest first
+    vec4 kickBass;    // peak low end in the first 50 ms of each hit, in kicks order
+    vec4 bedDrift;    // integrated layer phases that coast when the backing thins
+    vec4 bedPath;     // corresponding distance, signed speed, fullness and clock rate
+    vec4 restPath;    // distance, speed, short break strength, time with short breaks held
 };
 
 const float PI = 3.14159265;
 
 float aspect() { return res.x / max(res.y, 1.0); }
+// Bring out fine detail as the shorter dimension grows beyond HD.
+float detailScale() { return smoothstep(640., 1560., min(res.x, res.y)); }
+// Shorten the journey between beats. Phase, hit ages and light decay
+// stay in real time, as does the response to a new note.
+float motionRate() { return wallfx2.z; }
 // sample a texture we rendered ourselves at the logical position uv (y up)
 vec2 fbUV(vec2 uv) { return vec2(uv.x, hist.w > 0.5 ? uv.y : 1.0 - uv.y); }
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
