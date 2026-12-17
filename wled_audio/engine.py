@@ -63,12 +63,13 @@ DEFAULTS = dict(
     online_genres=True,
     midi=True,                    # a MIDI controller (pads, knobs, keys) plays along with the show
     game_diff="normal",           # pad game: easy / normal / hard
-    game_mode="pads",             # pads / kit / keys / duel
+    game_mode="pads",             # pads / along / kit / keys / duel
     game_part="auto",             # what is played: auto / tune / drums
     game_click=False,             # (before game_sound: a soft click on every pad hit)
     game_sound="",                # what the pads play: off / auto / keys / pluck / lead / bass / drums / click ("" = not chosen yet)
     game_sound_vol=60,            # how loud (0..100)
     game_autoplay=False,          # RAVE plays the notes itself (a demo of the song, no best score)
+    game_teach=True,              # Play Along introduces each returning riff, then hands it to the player
     game_surge=True,              # Surge XT plays the notes when it is installed (and the pedalboard package)
     game_surge_patches={},        # sound (pluck / keys / lead / bass / kick / snare / hat / tom) -> Surge XT patch (.fxp)
     game_duck=True,               # the music player's volume dips when notes are missed

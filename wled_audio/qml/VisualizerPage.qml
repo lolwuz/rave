@@ -31,7 +31,7 @@ Item {
             AppButton {
                 glyph: "game"
                 text: L.g_on ? "Stop game" : "Play pads"
-                tip: "Pad game (settings on Play › Pad game): a learned song's drums fall as notes over the light wall; hit them on pads 1 – 4 of the controller (or D F J K). G starts and stops it in fullscreen"
+                tip: "Choose a mode in Play › Pad game. Play Along follows the melody on pads 1 – 4 or D F J K and lets you improvise between notes. G starts and stops the game in fullscreen."
                 onClicked: vis.toggle_game()
             }
             AppButton {

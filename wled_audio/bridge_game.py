@@ -15,9 +15,12 @@ from PySide6.QtWidgets import QFileDialog
 
 from . import surge
 from .game import DIFF_KEYS, MODES
+from .game_sound import MELODIC
 from .learn import song_file
 
 HOW = {
+    "along": "Follow the melody on pads 1 – 4 of bank A or D F J K in the visualizer. "
+             "Hold notes with tails. Add your own fills or leave the gaps quiet.",
     "pads": "Pads 1 – 4 of bank A are the four lanes; pads 5 – 8 are the same lanes again, for your other hand. "
             "A lane is how the note sounds: low on the left, high on the right. Any bank B pad fires show time.",
     "kit": "A small drum kit on bank A: pad 1 is the kick, 2 the snare, 3 the hi-hat and 4 the crash (pads 5 – 8 the "
@@ -31,6 +34,14 @@ RULES = ("Hit a lane's pad when its note reaches the line; keep it down for a no
          "means: together. Good playing fills the meter beside the lanes: from half full it can be fired as show "
          "time, which doubles the points and turns the lights up for as long as it lasts. On a drop, every pad at once "
          "sets off the blinders. Without a controller: D F J K and the space bar, in the visualizer window.")
+ALONG_RULES = ("Play each note as it reaches the line. The four notes follow the riff, lowest on the left. "
+               "Pads 5 – 8 mirror pads 1 – 4. Extra notes never break your run, even on Hard. "
+               "The music stays at your chosen volume if you miss. "
+               "Once the meter is half full, press Space or a bank B pad for double points and brighter lights.")
+TEACH_RULES = ("Each repeating riff starts with Listen. RAVE plays it for you without scoring. "
+               "Together adds a quiet guide while you play. Your lead dims the notes and silences the guide. "
+               "Freestyle scores only the last note. Play whatever you like before it. "
+               "Changing this setting mid-round turns the round into practice with no best score.")
 PART_TEXT = {
     "auto": "The tune, on the instrument that fits the song: guitar for rock and metal, keys for classical and "
             "pop. Electronic and hip-hop are their drums, and the tune where one stands out. The keys always "
@@ -74,13 +85,17 @@ class GameCtl(QObject):
         self.songsReady.connect(self._got_songs)
         backend.K["gameHow"] = HOW
         backend.K["gameRules"] = RULES
+        backend.K["alongRules"] = ALONG_RULES
+        backend.K["teachRules"] = TEACH_RULES
+        backend.K["alongSounds"] = [s for s in backend.K["sounds"] if s["key"] in ("off", "auto", *MELODIC)]
+        backend.K["alongPatches"] = [surge.NAMES[n] for n in surge.SOUNDS if n in MELODIC]
         self._show_patch()
 
     # ------------------------------------------------------------------ sound
     def sound_changed(self, key: str):
         self.backend.save()
         g = self.game
-        if g.on and g.chart is not None and key != "off":
+        if g.on and key != "off" and (g.chart is not None or g.mode == "along"):
             g._get_sound()
             g._prepare_sound(g.chart)
 
@@ -150,6 +165,8 @@ class GameCtl(QObject):
     @Slot(str)
     def setMode(self, k: str):
         self.game.set_mode(k)
+        if k == "along" and self._patch_sound() in surge.DRUMS:
+            self.setPatchSound(0)
         self.backend.put("game_mode", k)
         self._table_key = None
         self.backend.save()
@@ -209,14 +226,27 @@ class GameCtl(QObject):
         L("g_on", bool(g.on))
         if not slow:
             return
-        title = g.chart.title if g.chart is not None else ""
-        st = {"idle": "The game is off. Start it, then play a song RAVE has learned: its tune and its drums become the "
-                      "notes, over the light wall on the Visualizer page.",
-              "waiting": "Waiting for a song RAVE knows.",
-              "unknown": "RAVE hears this song for the first time. Let it play through once; next time it is a game.",
-              "paused": f"Paused: {title}",
-              "playing": f"Playing {title}" if title and len(g.chart.t) else "That was the song. The next one starts a new round.",
-              }.get(g.status, "")
+        chart = g.chart
+        title = chart.title if chart is not None else ""
+        guided = chart is not None and len(chart.t) > 0
+        if g.mode == "along":
+            st = {"idle": "Start to play freely. Put on a song RAVE knows to follow its melody and riffs.",
+                  "waiting": "Free play · Start a learned song to follow its melody.",
+                  "unknown": "Free play · RAVE hasn't learned this song yet.",
+                  "paused": f"Paused · {title} · You can still play the pads.",
+                  "playing": f"Playing {title} · {g.playing()}" if guided else
+                             "Free play · No melody to follow. Play without a score.",
+                  }.get(g.status, "")
+            if self.settings.get("game_sound") == "off" or self.settings.get("game_sound_vol") == 0:
+                st += " The pads are silent. Check Sound below."
+        else:
+            st = {"idle": "The game is off. Start it, then play a song RAVE has learned: its tune and its drums become the "
+                          "notes, over the light wall on the Visualizer page.",
+                  "waiting": "Waiting for a song RAVE knows.",
+                  "unknown": "RAVE hears this song for the first time. Let it play through once; next time it is a game.",
+                  "paused": f"Paused: {title}",
+                  "playing": f"Playing {title}" if title and guided else "That was the song. The next one starts a new round.",
+                  }.get(g.status, "")
         if g.on and g.calib is not None:
             st = "Timing check: tap any pad on the beat of the song."
         L("g_status", st)
@@ -224,9 +254,9 @@ class GameCtl(QObject):
         L("g_diff", g.diff)
         L("g_part", g.part)
         pt = "The drum kit is always the drums." if g.mode == "kit" else PART_TEXT.get(g.part, "")
-        if g.on and g.chart is not None and len(g.chart.t):
+        if g.on and guided and g.mode != "along":
             sg = g._song
-            pt = f"Now: {g.playing().lower()}. " + ("" if g.chart.led < 0.2 or getattr(sg, "tone", None) is not None else
+            pt = f"Now: {g.playing().lower()}. " + ("" if chart.led < 0.2 or getattr(sg, "tone", None) is not None else
                                                      "This song has no stored notes yet (they come when it has played "
                                                      "once more), so the tune is a rough guess. ") + pt
         L("g_part_text", pt)
@@ -252,23 +282,25 @@ class GameCtl(QObject):
             lt = self._loop_note or LOOP_HELP
         L("g_loop_text", lt)
         L("g_looping", g.loop is not None)
-        key = (len(self._songs), g.mode, json.dumps(g.scores.data, sort_keys=True))
+        key = (len(self._songs), g.score_mode, json.dumps(g.scores.data, sort_keys=True))
         if key != self._table_key:
             self._table_key = key
             self._fill()
 
     def _fill(self):
         g = self.game
+        score_mode = g.score_mode
         songs = self._songs
         L = self.backend.live
         L("g_songs_note", f"{len(songs)} songs  ·  best scores for {MODES[g.mode]['name']}"
+                          + ("  ·  Teach riffs on" if score_mode == "along_teach" else "")
                           + ("  ·  two players keep no best scores" if g.mode == "duel" else ""))
         rows = []
         for s in songs:
             sec = int(s["seconds"])
             cells = [s["title"], f"{sec // 60}:{sec % 60:02d}"]
             for d in DIFF_KEYS:
-                e = g.scores.entry(s["key"], g.mode, d)
+                e = g.scores.entry(s["key"], score_mode, d)
                 cells.append(f"{e.get('grade', '')}   {int(e.get('score', 0)):,}".replace(",", " ") if e else "–")
             rows.append(cells)
         L("g_songs", rows)

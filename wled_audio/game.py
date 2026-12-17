@@ -5,8 +5,11 @@ into notes in lanes that fall towards a line; hit the lane's pad when the note i
 keep it down for a note with a tail. The visualizer draws it over the light wall
 (game_view.py); the strip flashes in the lane's colour on every hit.
 
-Modes: pads (four lanes, a lane is how the hit sounds), kit (kick / snare / hi-hat / crash),
+Modes: pads (four lanes, a lane is how the hit sounds), along (play the lead and improvise),
+kit (kick / snare / hi-hat / crash),
 keys (five lanes on the keyboard: C D E F G) and duel (two players, bank A against bank B).
+
+Play Along takes its phrases straight from the recording.
 
 Everything here runs on the engine thread, except press() / release() / fire() (any thread:
 they wait in a queue with their own time stamp) and what the picture reads.
@@ -23,10 +26,12 @@ import numpy as np
 
 from .analysis import F_HI, F_LO, NB
 from .learn import HOP_RATE
+from .play_along import PadMap, melody
 
 MAX_LANES = 5
 MODES = {
     "pads": dict(name="Pads", lanes=4, players=1, labels=("1", "2", "3", "4")),
+    "along": dict(name="Play Along", lanes=4, players=1, labels=("D", "F", "J", "K")),
     "kit": dict(name="Drum kit", lanes=4, players=1, labels=("KICK", "SNARE", "HI-HAT", "CRASH")),
     "keys": dict(name="Keys", lanes=5, players=1, labels=("C", "D", "E", "F", "G")),
     "duel": dict(name="Two players", lanes=4, players=2, labels=("1", "2", "3", "4")),
@@ -64,6 +69,8 @@ GRADES = ((0.95, "S"), (0.88, "A"), (0.76, "B"), (0.62, "C"), (0.0, "D"))
 METER = {PERFECT: 0.022, GOOD: 0.012, OK: 0.004}
 METER_HOLD, METER_READY, SHOW_SECONDS = 0.04, 0.5, 14.0     # a long note held; how full it must be to fire; a full meter lasts this long
 CALIB_TAPS = 16
+FREE_NOTES = (57, 60, 62, 64, 67)    # A minor pentatonic until the song gives us a key
+LISTEN, TOGETHER, LEAD, FREESTYLE = range(1, 5)   # 0 is an ordinary note outside a lesson
 
 
 def lane_lut(n: int) -> np.ndarray:
@@ -80,7 +87,7 @@ class Chart:
 
     def __init__(self, key: str, title: str, diff: str, t, lane, bars, end: float, dur=None, big=None,
                  lanes: int = 4, mode: str = "pads", beats=None, sections=None, pitch=None, kind=None, scale=None,
-                 led: float = 0.0):
+                 led: float = 0.0, pad_map: PadMap | None = None):
         self.key, self.title, self.diff, self.mode = key, title, diff, mode
         self.lanes = lanes
         self.t = np.asarray(t, np.float64)
@@ -90,8 +97,9 @@ class Chart:
         self.pitch = np.zeros(len(self.t)) if pitch is None else np.asarray(pitch, np.float64)   # the tune's notes (MIDI), 0 = a hit
         self.kind = np.full(len(self.t), 3, np.int8) if kind is None else np.asarray(kind, np.int8)   # kick, snare, hi-hat, other
         self.own_scale = scale is not None                   # the lanes' notes are the song's own
-        self.scale = list(scale) if scale is not None else [57, 60, 62, 64, 67]    # a note per lane, for a hit without one
+        self.scale = list(scale if scale is not None else FREE_NOTES)
         self.led = float(led)                                # how much of the song the tune leads
+        self.pad_map = pad_map
         self.state = np.zeros(len(self.t), np.uint8)
         self.hold = np.zeros(len(self.t), np.uint8)          # a long note: being held, held to the end, let go early
         self.held = self.t.copy()                            # song time up to which it was held
@@ -102,12 +110,44 @@ class Chart:
         self.end = float(end)
         self.lead = DIFFS[diff]["lead"]
         self.by_lane = [np.flatnonzero(self.lane == i) for i in range(MAX_LANES)]
+        if mode == "along":
+            # Each playthrough starts fresh. The cached pad map is immutable.
+            self.riffs = pad_map.riffs if pad_map and len(self.t) else ()
+            self.riff_times = self.t[[r.first for r in self.riffs]]
+            self.riff_first = np.zeros(len(self.t), bool)
+            self.riff_last = np.zeros(len(self.t), bool)
+            self.riff_number = {}
+            for r in self.riffs:
+                self.riff_first[r.first] = self.riff_last[r.stop - 1] = True
+                self.riff_number[r.stop - 1] = r.number
+            self.visits: dict[int, int] = {}
+            self.stage = np.zeros(len(self.t), np.uint8)
+            self.optional = np.zeros(len(self.t), bool)
+            self.teaching = False
+
+    def plan_lessons(self, first: int, enabled: bool):
+        """Preview what each return will teach. Only visits actually heard count
+        when planning again after a seek or a practice loop."""
+        self.teaching = enabled
+        self.stage.fill(0)
+        if enabled:
+            visits = self.visits.copy()
+            for riff in self.riffs:
+                if riff.first < first:
+                    continue
+                stage = min(FREESTYLE, visits.get(riff.number, 0) + 1)
+                self.stage[riff.first:riff.stop] = stage
+                visits[riff.number] = stage
+        # A toggle can arrive in the late-hit window of an already demonstrated
+        # note. Keep that note exempt from misses when the guide switches off.
+        future = self.stage[first:]
+        self.optional[first:] = (future == LISTEN) | ((future == FREESTYLE) & ~self.riff_last[first:])
 
     def fresh(self, key: str = "") -> "Chart":
         """The same notes, not played yet (every player gets their own)."""
         return Chart(key or self.key, self.title, self.diff, self.t, self.lane, self.bars, self.end, self.dur, self.big,
                      self.lanes, self.mode, self.beats, self.sections, self.pitch, self.kind,
-                     self.scale if self.own_scale else None, self.led)
+                     self.scale if self.own_scale else None, self.led, self.pad_map)
 
 
 def _tune(song, idx, n: int, w: int):
@@ -193,6 +233,12 @@ def build_chart(song, diff: str = "normal", mode: str = "pads", part: str = "aut
     title = song.meta.get("title", "").replace(" - Topic", "")     # (a YouTube Music channel name)
     key = song.meta.get("key", "")
     extra = dict(lanes=nl, mode=mode, beats=beats, sections=song.sections)
+    if mode == "along":
+        tone, clarity = getattr(song, "tone", None), getattr(song, "tclr", None)
+        scale = song_scale(tone, clarity) if tone is not None and clarity is not None else None
+        t, lane, dur, pitch, pads = melody(song, diff, scale or FREE_NOTES)
+        return Chart(key, title, diff, t, lane, song.downbeats, song.end, dur, pitch=pitch,
+                     scale=scale, led=1., pad_map=pads, **extra)
     if len(beats) < 8:
         return Chart(key, title, diff, [], [], [], song.end, **extra)
     beat = float(np.median(np.diff(beats)))
@@ -619,6 +665,9 @@ class Player:
         self.shows = 0
         self.auto_next = 0                          # autoplay: the next note it hits
         self.auto_up = [-1.0] * MAX_LANES           # autoplay: song time each lane's pad comes up (-1: it is up)
+        self.guide_next = 0
+        self.guide_until = [-1.] * MAX_LANES        # the guide has its own voices, independent of the pads
+        self.practice_run = False
 
     def multiplier(self) -> int:
         return (1 + min(3, self.combo // 10)) * (2 if self.show > 0 else 1)
@@ -648,6 +697,7 @@ class Game:
         self._scale_open = False      # the song's key may still change with what is heard
         self._key = None              # the key the lanes play in (0..11 major, 12..23 minor), while it may change
         self._charts: dict = {}
+        self._ended = False
         self.gt = 0.0                 # the game's song clock (seconds into the song)
         self.g_now = 0.0              # the engine time it belongs to
         self.running = False          # the song clock runs
@@ -686,16 +736,19 @@ class Game:
             self.mode = mode
             self.s["game_mode"] = mode
         self.dirty = True
+        self._inbox.clear()
         self.players = [Player(i) for i in range(MODES[self.mode]["players"])]
         self._song, self.result, self.calib, self.loop = None, None, None, None
         self.status = "waiting"
         self.on = True
+        self.running = False
         self.duck = 0.0
         if self.s.get("game_sound", "auto") != "off":      # the sound device takes a moment to open: not on the first hit
-            threading.Thread(target=self._get_sound, daemon=True).start()
+            threading.Thread(target=self._start_sound, daemon=True).start()
 
     def stop(self):
         self.on = False
+        self._release_pads()
         self.status = "idle"
         self.duck = 0.0
         if self.volume is not None:
@@ -724,6 +777,9 @@ class Game:
 
     def playing(self) -> str:
         """What the player is playing in this song: "Guitar", "Drums", "Keys and drums"."""
+        if self.mode == "along":
+            from .game_sound import INSTRUMENTS
+            return INSTRUMENTS[self._instrument()]
         c = self.chart
         if c is None:
             return ""
@@ -750,6 +806,34 @@ class Game:
         return bool(self.s.get("game_autoplay", False))
 
     @property
+    def score_mode(self) -> str:
+        """Teaching has fewer scored notes. Keep the two sets of best scores separate."""
+        return "along_teach" if self.mode == "along" and self.s.get("game_teach", True) else self.mode
+
+    @property
+    def teaching(self) -> bool:
+        return self.score_mode == "along_teach" and not self.autoplay
+
+    def lesson(self, t: float):
+        """Current riff or a short advance cue, in the same time as the falling notes."""
+        c = self.chart
+        if not (self.teaching and self.running and self.calib is None and c is not None
+                and c.mode == "along" and c.riffs):
+            return None
+        i = int(c.riff_times.searchsorted(t, side="right"))
+        if i:
+            r = c.riffs[i - 1]
+            last = r.stop - 1
+            if (c.stage[r.first] and t <= c.t[last] + max(.32, c.dur[last])
+                    and (r.stop == len(c.t) or t < c.t[r.stop])):
+                return r, int(c.stage[r.first]), False
+        if i < len(c.riffs) and c.riff_times[i] - t <= min(c.lead, 1.4):
+            r = c.riffs[i]
+            if c.stage[r.first]:
+                return r, int(c.stage[r.first]), True
+        return None
+
+    @property
     def takes_pads(self) -> bool:
         return self.on
 
@@ -764,7 +848,7 @@ class Game:
     # ---------------------------------------------------------------- input
     def press(self, lane: int, vel: float = 1.0, stamp: float | None = None, player: int = 0):
         """A pad went down. stamp: time.perf_counter() of the moment itself."""
-        if self.on and 0 <= lane < MAX_LANES:
+        if self.on and 0 <= lane < MODES[self.mode]["lanes"]:
             self._inbox.append((player, int(lane), True, float(vel), stamp))
             if self.s.get("game_sound", "auto") != "off":
                 self._play(player, int(lane), float(vel), stamp)
@@ -782,6 +866,43 @@ class Game:
             self._inbox.append((player, -1, True, 1.0, None))
 
     # ---------------------------------------------------------------- sound
+    def _start_sound(self):
+        if self._get_sound() is not None and self.on and self.mode == "along":
+            self._prepare_sound(self.chart)
+
+    def _release_pads(self):
+        self._stop_guide()
+        if self.mode == "along" and self.sound is not None:
+            for lane in range(MODES["along"]["lanes"]):
+                self.sound.release((0, lane))
+
+    def _stop_guide(self, t: float = math.inf):
+        """Only release the teacher's notes. The player can hold the same pad."""
+        p = self.players[0]
+        for lane, end in enumerate(p.guide_until):
+            if 0. <= end <= t:
+                p.guide_until[lane] = -1.
+                if self.sound is not None:
+                    self.sound.release(("guide", lane))
+
+    def _instrument(self) -> str:
+        """Play Along keeps a melodic voice even if the last game used drums or clicks."""
+        from .game_sound import MELODIC, instrument_for
+        sound = self.s.get("game_sound", "auto")
+        return sound if sound in MELODIC else instrument_for(self._genre if self.chart is not None else None)
+
+    def pad_notes(self, t: float | None = None) -> tuple:
+        """Sounding pitches of Play Along's four pads, also between targets and before sync."""
+        c = self.chart
+        if c is not None and c.pad_map is not None:
+            notes = c.pad_map.at(self.gt - self.offset if t is None else t)
+        else:
+            notes = (c.scale if c is not None else FREE_NOTES)[:4]
+        # Move the whole line for bass. Folding individual notes into the
+        # instrument's range would turn an upward step into a downward leap.
+        shift = -24 if self._instrument() == "bass" else 0
+        return tuple(m + shift for m in notes)
+
     @staticmethod
     def _recover_volume():
         try:
@@ -814,7 +935,7 @@ class Game:
             was = snd.surge
             snd.use_surge(on, self.s.get("game_surge_patches") or {})
             c = self.chart
-            if snd.surge is not None and snd.surge is not was and c is not None and self.on:
+            if snd.surge is not None and snd.surge is not was and self.on and (c is not None or self.mode == "along"):
                 self._prepare_sound(c)
         except Exception:
             pass
@@ -831,7 +952,7 @@ class Game:
         snd = self.sound
         if snd is not None and snd.surge is not None:
             snd.surge.set_patch(name, path)
-            if self.chart is not None and self.on:
+            if self.on and (self.chart is not None or self.mode == "along"):
                 self._prepare_sound(self.chart)
 
     def _peek(self, p: Player, lane: int, stamp: float | None) -> int:
@@ -852,6 +973,9 @@ class Game:
     def voice(self, c: Chart, i: int, lane: int) -> tuple:
         """What a hit on note i sounds like: ("drum", kind), ("click", lane) or (instrument, MIDI note)."""
         from .game_sound import MELODIC, instrument_for
+        if c.mode == "along":
+            inst = self._instrument()
+            return inst, int(c.pitch[i]) - (24 if inst == "bass" else 0)
         s = self.s.get("game_sound", "auto")
         if s == "click":
             return "click", lane
@@ -873,6 +997,20 @@ class Game:
             c = p.chart
             n = max(1, (c.lanes if c is not None else MODES[self.mode]["lanes"]) - 1)
             pan = (lane / n - 0.5) * 1.2 if len(self.players) == 1 else (-0.7 if player == 0 else 0.7)
+            if self.mode == "along" and self.calib is None:
+                # The player's key-up controls the release, even on an unscored fill.
+                # Near a hand change, honour an early/late hit on its intended note.
+                i = self._peek(p, lane, stamp) if self.running and c is not None else -1
+                if i >= 0:
+                    inst, pitch = self.voice(c, i, lane)
+                    length = max(2, math.ceil(c.dur[i]))
+                else:
+                    t = self.gt - self.offset
+                    if self.running and stamp is not None:
+                        t += stamp - self.g_now
+                    inst, pitch, length = self._instrument(), self.pad_notes(t)[lane], 2
+                snd.note(inst, pitch, length, vel, pan, key=(player, lane), exact=True)
+                return
             if self.calib is not None or c is None or not self.running:
                 snd.click(lane, pan)
                 return
@@ -894,10 +1032,21 @@ class Game:
         except Exception:
             pass
 
-    def _prepare_sound(self, c: Chart):
+    def _prepare_sound(self, c: Chart | None):
         """The notes of this chart, ready before they are played."""
         snd = self.sound
-        if snd is None or self.s.get("game_sound", "auto") in ("off", "click", "drums"):
+        if snd is None or self.s.get("game_sound", "auto") == "off":
+            return
+        if self.mode == "along":
+            inst = self._instrument()
+            notes = {(inst, m, 2) for m in self.pad_notes()}
+            if c is not None and c.pad_map is not None:
+                shift = -24 if inst == "bass" else 0
+                notes.update((inst, m + shift, 2) for pads in c.pad_map.notes for m in pads)
+                notes.update((inst, int(m) + shift, math.ceil(d)) for m, d in zip(c.pitch, c.dur) if d > 2)
+            snd.prepare(notes)
+            return
+        if c is None or self.s.get("game_sound") in ("click", "drums"):
             return
         from .game_sound import fit
         notes = set()
@@ -915,7 +1064,8 @@ class Game:
         if i < 0 or c is None or i >= len(c.t):
             return
         end = c.t[i] + c.dur[i]
-        if t >= end - HOLD_SLACK:
+        slack = min(HOLD_SLACK, .25 * c.dur[i]) if c.mode == "along" else HOLD_SLACK
+        if t >= end - slack:
             c.hold[i], c.held[i] = HELD, end
             p.score += HOLD_BONUS * p.multiplier()
             p.holds_done += 1
@@ -924,9 +1074,10 @@ class Game:
             p.flash[lane] = 1.0
         else:
             c.hold[i], c.held[i] = DROPPED, max(c.t[i], t)
-            self.duck = min(1.0, self.duck + 0.25)
-            if self.sound is not None:
-                self.sound.release((p.idx, lane))
+            if c.mode != "along":
+                self.duck = min(1.0, self.duck + 0.25)
+                if self.sound is not None:
+                    self.sound.release((p.idx, lane))
 
     def _fire(self, p: Player):
         if p.ready:
@@ -970,6 +1121,8 @@ class Game:
         if self.calib is not None:
             self._tap(stamp)
             return
+        if self.mode == "along":
+            p.flash[lane] = max(p.flash[lane], .4 + .45 * min(1., vel))
         if c is None or not self.running or lane >= c.lanes or p.holding[lane] >= 0:
             return
         t = self.gt + ((stamp - now) if stamp is not None else 0.0) - self.offset
@@ -982,10 +1135,12 @@ class Game:
             if 0 <= j < len(ids) and c.state[ids[j]] == PENDING and abs(c.t[ids[j]] - t) < abs(err):
                 best, err = int(ids[j]), float(t - c.t[ids[j]])
         if best < 0 or abs(err) > WIN_MAX:
-            if self.diff == "hard" and p.combo:      # Hard only: a pad with no note under it breaks the run
+            if self.diff == "hard" and p.combo and c.mode != "along":
                 p.combo = 0
                 p.judge = (now, MISSED, lane, 0.0)
             return
+        if c.mode == "along" and c.optional[best]:
+            return                                # play freely without taking the demonstration's place
         for st, (win, _name, pts, _w) in zip((PERFECT, GOOD, OK), WINDOWS):
             if abs(err) <= win:
                 break
@@ -1024,6 +1179,7 @@ class Game:
     def calibrate(self, on: bool = True):
         """Tap any pad on the beat, 16 times: the middle of the taps is the sound's delay."""
         if on and self.on:
+            self._stop_guide()
             self.calib = dict(taps=[])
         elif not on and self.calib is not None:
             self.calib = None
@@ -1044,6 +1200,8 @@ class Game:
         if b - a < 10.0:                                # a very short part: take what follows with it
             b = min(c.end - 1.0, a + 16.0)
         self.loop = (float(a), float(b))
+        if self.mode == "along":
+            self.players[0].practice_run = True
         return True
 
     # ---------------------------------------------------------------- every frame
@@ -1056,6 +1214,7 @@ class Game:
             p.chart = self._charts[ck].fresh()
             p.reset()
         self._song = song
+        self._ended = False
         self._genre = getattr(song, "genre", None)
         self.loop = None
         self._scale_t = 0.0
@@ -1096,17 +1255,66 @@ class Game:
 
     def _skip_to(self, t: float):
         """Start (or land after a seek) at song time t: what is behind doesn't count, what comes does."""
+        self._release_pads()
         for p in self.players:
             c = p.chart
             if c is None:
                 continue
-            ahead = c.t >= t + 1.0
+            # Keep the opening pickup when the song starts with the game already on.
+            opening = c.mode == "along" and t <= .1
+            ahead = c.t >= (0. if opening else t + 1.0)
+            if c.mode == "along":
+                first = 0 if opening else int(c.t.searchsorted(t - self.offset - .01))
+                c.plan_lessons(first, self.teaching)
+                p.guide_next = first
+                # Demonstrations don't require a one-second reaction window.
+                ahead |= c.stage == LISTEN
             c.state[ahead] = PENDING
             c.hold[ahead] = NO_HOLD
             c.hold[c.hold == HOLDING] = DROPPED
             c.state[~ahead & (c.state == PENDING)] = SKIPPED
             p.holding = [-1] * MAX_LANES
-            p.next_miss = int(np.searchsorted(c.t, t))
+            p.next_miss = p.guide_next if c.mode == "along" else int(np.searchsorted(c.t, t))
+            if c.mode == "along":
+                p.auto_next = p.next_miss
+                p.auto_up = [-1.] * MAX_LANES
+
+    def _teach(self, now: float, p: Player, c: Chart, t: float):
+        """Sound the first two passes on a separate voice. No synthetic pad
+        presses, timing samples, points or miss penalties for a demonstration."""
+        self._stop_guide(t)
+        i = p.guide_next
+        while i < len(c.t) and c.t[i] <= t:
+            stage = c.stage[i]
+            if stage and c.riff_last[i]:
+                c.visits[c.riff_number[i]] = int(stage)
+            if stage in (LISTEN, TOGETHER) and t - c.t[i] < WIN_MAX:
+                lane = int(c.lane[i])
+                gate = c.pad_map.gates[i]
+                p.guide_until[lane] = max(t + .04, c.t[i] + gate)
+                if stage == LISTEN:
+                    p.lane_press[lane] = now
+                    p.flash[lane] = .9
+                self._guide_note(c, i, lane, .85 if stage == LISTEN else .30)
+            i += 1
+        p.guide_next = i
+        if i and c.stage[i - 1] == LISTEN:
+            lane = int(c.lane[i - 1])
+            if p.guide_until[lane] > t:
+                p.flash[lane] = max(.55, p.flash[lane])     # keep the strip lit through a held note
+
+    def _guide_note(self, c: Chart, i: int, lane: int, gain: float):
+        snd = self.sound
+        if snd is None or self.s.get("game_sound", "auto") == "off":
+            return
+        try:
+            inst, pitch = self.voice(c, i, lane)
+            snd.volume = float(self.s.get("game_sound_vol", 60)) / 100.
+            snd.note(inst, pitch, max(2, math.ceil(c.dur[i])), pan=(lane / 3 - .5) * 1.2,
+                     key=("guide", lane), exact=True, gain=gain)
+        except Exception:
+            # A failed patch or audio device must not interrupt the show.
+            self.say("Guide sound unavailable")
 
     def _autoplay(self, now: float):
         """Hit every note when it reaches the line, as a player would: the pad goes down on time (its time
@@ -1141,25 +1349,31 @@ class Game:
     def _result(self, p: Player) -> dict | None:
         c = p.chart
         judged = sum(p.counts.values())
-        if c is None or judged < 12:
+        if c is None:
+            return None
+        required = len(c.t) - (int(c.optional.sum()) if c.mode == "along" else 0)
+        minimum = min(12, required) if c.mode == "along" and c.riffs else 12
+        if not judged or judged < minimum:
             return None
         worth = sum(p.counts[st] * w for st, (_, _, _, w) in zip((PERFECT, GOOD, OK), WINDOWS))
         acc = worth / judged
         return dict(title=c.title, diff=c.diff, mode=c.mode, score=int(p.score), acc=acc, max_combo=int(p.max_combo),
-                    counts=dict(p.counts), notes=judged, whole=judged / max(1, len(c.t)) >= 0.8,
+                    counts=dict(p.counts), notes=judged, whole=judged / max(1, required) >= 0.8,
                     holds=(p.holds_done, p.holds_all), grade=next(g for a, g in GRADES if acc >= a), player=p.idx)
 
     def _finish(self):
+        self._release_pads()
         res = [r for r in (self._result(p) for p in self.players) if r is not None]
         key = self.chart.key if self.chart is not None else ""
         if res:
-            out = dict(players=res, mode=self.mode, practice=self.loop is not None or self.autoplay, winner=None)
+            practice = self.loop is not None or self.autoplay or self.players[0].practice_run
+            out = dict(players=res, mode=self.mode, practice=practice, winner=None)
             if len(self.players) > 1 and len(res) > 1 and res[0]["score"] != res[1]["score"]:
                 out["winner"] = max(res, key=lambda r: r["score"])["player"]
             for r in res:
-                r["old_best"] = self.scores.best(key, r["mode"], r["diff"])
+                r["old_best"] = self.scores.best(key, self.score_mode, r["diff"])
                 r["best"] = bool(len(self.players) == 1 and r["whole"] and not out["practice"]
-                                 and self.scores.put(key, r["mode"], r["diff"], r))
+                                 and self.scores.put(key, self.score_mode, r["diff"], r))
             self.result, self.result_t = out, self.g_now
         for p in self.players:
             p.chart = None
@@ -1179,19 +1393,25 @@ class Game:
         for p in self.players:
             p.flash *= math.exp(-dt / 0.22)
         if song is None or song_t is None:
+            if self.running:
+                self._stop_guide()
             if self.chart is not None and song is not self._song:
                 self._finish()
             self.running = False
             self.status = ("unknown" if song_key and song is None else "waiting") if self.chart is None else "paused"
         else:
-            if song is not self._song or self.chart is None:
+            replay = self._ended and self.mode == "along" and song_t < self.gt - .35
+            if song is not self._song or self.chart is None or replay:
                 self._finish()
                 self._load(song, song_key)
                 self.gt = song_t
+                self.running = False
                 self._skip_to(song_t)
             pred = self.gt + (dt if self.running else 0.0)
             err = song_t - pred
             if abs(err) > 0.35:                       # a seek (or the clock found its place)
+                if self.mode == "along" and err < 0:
+                    self.players[0].practice_run = True
                 self.gt = song_t
                 self._skip_to(song_t)
             else:
@@ -1199,6 +1419,18 @@ class Game:
             self.running = True
             self.status = "playing"
             self._find_scale(now)
+            if self.mode == "along" and self.chart is not None:
+                p, c = self.players[0], self.chart
+                t = self.gt - self.offset
+                if self.autoplay:
+                    p.practice_run = True
+                if c.teaching != self.teaching:
+                    self._stop_guide()
+                    p.practice_run = True
+                    p.guide_next = int(c.t.searchsorted(t))
+                    c.plan_lessons(p.guide_next, self.teaching)
+                if self.teaching and self.calib is None and c.riffs:
+                    self._teach(now, p, c, t)
             if self.autoplay and self.calib is None:
                 self._autoplay(now)
         while self._inbox:
@@ -1239,10 +1471,15 @@ class Game:
             i = p.next_miss
             while i < len(c.t) and c.t[i] < t - WIN_MAX:
                 if c.state[i] == PENDING:
+                    if c.mode == "along" and c.optional[i]:
+                        c.state[i] = SKIPPED
+                        i += 1
+                        continue
                     c.state[i] = MISSED
                     p.holds_all += int(c.dur[i] > 0)
                     p.counts[MISSED] += 1
-                    self.duck = min(1.0, self.duck + 0.5)       # the music drops away; two in a row and it is nearly gone
+                    if c.mode != "along":
+                        self.duck = min(1.0, self.duck + 0.5)
                     if p.combo >= 5:
                         p.judge = (now, MISSED, int(c.lane[i]), 0.0)
                         self.dip = 1.0
@@ -1259,17 +1496,23 @@ class Game:
             elif self.gt > b + 6.0:                   # the player didn't jump
                 self.loop = None
                 self.say("This player doesn't let RAVE jump back")
-        if self.gt > min(c.end - 0.3, (c.t[-1] + 2.5) if len(c.t) else 0.0):
+        # A long instrumental break or an unlearned outro is room to keep playing.
+        # An empty chart must stay live for free play and key detection.
+        if not len(c.t):
+            return
+        finish_at = c.end - .05 if c.mode == "along" else min(c.end - .3, c.t[-1] + 2.5)
+        if self.gt >= finish_at:
             end = c.end
             self._finish()
-            self._song = song                          # this song is done: no second round until the next one
+            self._ended = True
             for p in self.players:
-                p.chart = Chart(c.key, c.title, c.diff, [], [], [], end, lanes=c.lanes, mode=c.mode)
+                p.chart = Chart(c.key, c.title, c.diff, [], [], [], end, lanes=c.lanes, mode=c.mode,
+                                scale=c.scale if c.own_scale else None, led=c.led, pad_map=c.pad_map)
 
     def _set_volume(self):
         """A missed note turns the music player down, a hit brings it back (one player only: two
         would turn each other's music down)."""
-        on = (self.s.get("game_duck", True) and len(self.players) == 1 and self.running and self.calib is None
+        on = (self.mode != "along" and self.s.get("game_duck", True) and len(self.players) == 1 and self.running and self.calib is None
               and self.chart is not None)
         level = 1.0 - 0.7 * self.duck if on else 1.0
         if not on:
@@ -1293,10 +1536,10 @@ class Game:
         x = (np.arange(n) + 0.5) / n
         np_ = len(self.players)
         for p in self.players:
-            if float(p.flash.max()) < 0.02 or p.chart is None:
+            if float(p.flash.max()) < 0.02 or (p.chart is None and self.mode != "along"):
                 continue
             out = img.copy() if out is None else out
-            nl = p.chart.lanes
+            nl = MODES[self.mode]["lanes"]
             cols = lut[lane_lut(nl)]
             boost = 1.5 if p.show > 0 else 1.0        # show time: every hit is wider and whiter
             xp = (x - p.idx / np_) * np_ * nl         # this player's part of the strip, in lanes

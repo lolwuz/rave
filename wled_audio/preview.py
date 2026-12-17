@@ -151,6 +151,7 @@ class PreviewSong(LearnedSong):
         self.meta = dict(m, key="preview", title=info.get("title", ""), duration=info.get("duration", 0))
         self.bands, self.vol, self.flags, self.kstr, self.inten = a["bands"], a["vol"], a["flags"], a["kstr"], a["inten"]
         self.env = a["env"].astype(np.float32)
+        self.tone, self.tclr = a.get("tone"), a.get("tclr")
         self.n = len(self.vol)
         self._beats, self._downbeats = a["beats"].astype(np.float64), a["downbeats"].astype(np.float64)
         self._drops = np.array(m["drops"], np.float64)

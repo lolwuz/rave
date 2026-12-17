@@ -44,6 +44,31 @@ Start: double-click **`RAVE.pyw`** (or the RAVE shortcut on the desktop / in the
 | Light wall | The 16 tile patterns cover the back wall, sides, ceiling and floor of a room that opens up with the song. The pad game keeps the wall flat. Each song gets two patterns each for verses, choruses and drops. The quiet parts show the strip’s own recent light. Patterns get denser and more colourful on later choruses. A build accelerates the chase and narrows the opening. The drop expands from the centre. The wall uses the song’s bar lines and can start the next pattern a beat early on a learned map. Choose **Wall: the show** to run this sequence or pick a single pattern. |
 | Output | Effects are drawn in perceptual brightness, then gamma 2.2 with **temporal dithering**: each LED carries its 8-bit rounding error to the next frame, so slow fades and dim glows glide instead of stepping between the lowest LED levels. Below the first LED step there is no dithering (blinking between off and step 1 is a visible flicker): a LED there is on or off and only changes when the level has clearly moved. WLED realtime UDP (DRGB/DNRGB, port 21324) with a 2 s timeout, so WLED returns to its own effect when the app stops or hands back. Several WLEDs can be listed, separated by commas, and frames are stretched to each strip's length. **Strip layout** (Setup › Screen): a picture of the screen with every strip as a bar; drag a bar to the edge it hangs at (bottom, top, left, right), drag its ends to set which stretch of that edge it covers, double-click to mirror it (the dot is LED 1). The bars show the light each strip gets right now. In Screen mode every strip is read from its own stretch of the screen at its own length; left and right read a band down that side of the picture (inside black bars, above the taskbar), LED 1 at the top. The same edge and **Mirrored** choices are on each strip's card in Setup › Strips & audio; mirroring applies in every mode. A strip that was never placed follows the top edge if it is a truss strip and the bottom edge otherwise, over the Screen tab's start / end. In music mode each strip has a place in the show: bottom (stage floor), top (truss), copy (same as bottom), **left / right** (that half of the floor, so two strips form one wide stage and sweeps travel from one onto the other) or **behind** (a soft backlight: the show's colours and energy without the detail). **RGBW strips** (opt-in, Setup › Strips & audio): the white part of each colour goes to the white LEDs over DRGBW (up to 367 LEDs; set WLED's auto-white to None, or it overrides the white RAVE sends). |
 
+## Play Along
+
+Choose **Play › Pad game › Play Along**. Start the game and use **D F J K** in the visualizer or pads **1–4** on bank A. Pads **5–8** repeat those notes for the other hand. The labels show the pitches you can play now, low to high.
+
+**Teach riffs** is on by default. Each recurring riff has its own number. The panel beside the lanes announces the next riff and shows your part.
+
+| Pass | What to play |
+|---|---|
+| 1 · Listen | RAVE plays the riff and lights the pads. Watch the pattern of keys and pad numbers. Try it without affecting your score. |
+| 2 · Together | Play the riff with a quieter guide. Each note counts. |
+| 3 · Your lead | Play from memory with dimmer falling notes. The fingering panel and guide sound drop out. Each note still counts. |
+| 4 and later · Freestyle | Improvise or leave space. Only the last note counts. The panel shows which pad to land on. |
+
+RAVE matches the pitch intervals and rhythm of phrases of four to sixteen notes. A riff can change key or tempo and keep its fingering. New endings and one-off passages keep the full guide and score normally. If a riff plays only twice, you hear **Listen** and **Together**. **Loop this part** lets you practise further passes. Skipping ahead only advances riffs you actually reached. Starting a new round resets the lessons.
+
+Turn off **Teach riffs** to play every note for a score. RAVE keeps separate best scores for the two settings. Changing the setting mid-round, looping or going back to repeat a passage makes that round practice. **Let RAVE play** under Practice demonstrates the entire chart and takes precedence over lessons. Switch it off to take your turn.
+
+The guide follows the strongest clear melodic line in a learned recording. RAVE checks pitch and clarity every 10 ms and uses nearby attacks to refine the timing. A new strike in the same frequency band can start a repeated note. The guide keeps offbeat entries and rests. Easy leaves more space between notes and Hard keeps quicker changes. Tails start at 0.4 seconds and last up to 12 seconds.
+
+The four pads change with the phrase. When the tune needs a fifth pitch, RAVE moves to another set of four. It compares intervals and timing to recognise returning riffs and repeat their fingering. A dense mix can hide a melody or make another instrument briefly take the lead. The pads add a new instrument over the original recording.
+
+Every press plays a note and lights its lane, even in a rest or while paused. Extra notes earn no points and never break your run. A missed target still counts against your score. The recording stays at your chosen volume. With no saved melody you can play freely without a score. The pads start in A minor until RAVE has a key or a melody to use. Older songs can pick up pitch data on a later play with song learning enabled.
+
+In **Sound**, choose Auto, Keys, Guitar, Synth or Bass. Bass takes the whole line down two octaves. Play Along uses Auto when another mode has Drums or Click selected. Off and the volume slider still apply.
+
 ## Settings
 
 - **Auto / Style / Effect** (Now playing): fully automatic, lock a style, or lock one effect (optionally with a fixed palette).
@@ -71,6 +96,7 @@ The AI model (`models/ast_audioset_q8.onnx`, 87 MB) comes from Hugging Face (`Xe
 - `wled_audio/genre.py`: AST feature extraction (a numpy port of Kaldi fbank, checked against torchaudio), classifier, label mapping, smoothing
 - `wled_audio/effects.py` and `palettes.py`: effects and colours
 - `wled_audio/hits.py`: the effects the pads play
+- `wled_audio/play_along.py` extracts the lead notes, matches repeated riffs and assigns pitches to Play Along’s four pads.
 - `wled_audio/game.py`, `game_view.py`, `bridge_game.py` and `game_sound.py`: the pad game (note charts from a learned song, modes, judging, show time, scores), its picture over the light wall, its page and its sound (the instruments, and the music player's volume)
 - `wled_audio/midi.py` and `bridge_controller.py`: the MIDI controller (winmm input, pads / knobs / keys / wheels, recorded hits) and its page
 - `wled_audio/preview.py`: pre-listen (Deezer 30 s previews: fetch, analyse, landmarks)

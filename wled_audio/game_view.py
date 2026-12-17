@@ -3,8 +3,8 @@ lays over the light wall (shaders/final.frag, gameTex).
 
 It is made of the wall's own stuff: notes, tails, the pads' line and the meter are lit tiles of
 the wall's size, on a stretch of wall that fades to dark towards the line (no box, no frame).
-Everything that is text stands beside the lanes on the same soft dark. The final pass adds the
-glow around what is lit, and lets hits and show time light the wall itself (`bursts`, `show`).
+The score and messages stand beside the lanes. In Play Along each pad shows its pitch.
+The final pass adds glow and lets hits and show time light the wall itself (`bursts`, `show`).
 One player has the middle; two players have a field each.
 """
 from __future__ import annotations
@@ -16,8 +16,8 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QImage, QLinearGradient, QPainter,
                            QRadialGradient)
 
-from .game import (CALIB_TAPS, DIFFS, DROPPED, GOOD, HOLDING, METER_READY, MISSED, MODES, NAMES, OK, PENDING,
-                   PERFECT, Game, Player, lane_lut)
+from .game import (CALIB_TAPS, DIFFS, DROPPED, FREESTYLE, GOOD, HOLDING, LEAD, LISTEN, METER_READY, MISSED, MODES,
+                   NAMES, OK, PENDING, PERFECT, TOGETHER, Game, Player, lane_lut)
 
 GAME_SIZE = (1296, 1080)           # the game's part of the picture: 1.2 x its height wide, in the middle
 HIT_Y = 872.0                      # the line the notes are played on
@@ -29,6 +29,13 @@ TILE, PITCH = 30.0, 36.0           # a tile and the step to the next: the size o
 AL = Qt.AlignmentFlag
 WHITE = QColor(255, 255, 255)
 GREY = QColor(120, 120, 128)
+PITCH_NAMES = ("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
+LESSONS = {
+    LISTEN: ("Listen", "Watch the pads. No score for this pass."),
+    TOGETHER: ("Together", "Play the riff with RAVE."),
+    LEAD: ("Your lead", "Play the riff on your own."),
+    FREESTYLE: ("Freestyle", "Only the last note counts."),
+}
 _FONTS: dict = {}
 
 
@@ -160,6 +167,9 @@ class GameView:
     # ------------------------------------------------------------------ one player's lanes
     def _field(self, qp: QPainter, g: Game, p: Player, f: Field, now: float, T: float, cols: list, notes: bool):
         c = p.chart
+        mode = c.mode if c is not None else g.mode
+        pitches = g.pad_notes() if mode == "along" and notes else None
+        teaching = pitches is not None and g.teaching
         showing = p.show > 0
         beat = 0.5 + 0.5 * math.sin(now * 9.0)
         # every lane glows faintly in its colour towards the line; in show time the lanes fill with it
@@ -169,8 +179,12 @@ class GameView:
             gl.setColorAt(0.0, _a(cols[ln], 0.0))
             gl.setColorAt(1.0, _a(cols[ln], (0.20 + 0.12 * beat) if showing else 0.10))
             qp.fillRect(QRectF(f.x0 + ln * f.lw + 3, top, f.lw - 6, HIT_Y - top), gl)
+        line_y = HIT_Y + TILE * f.k / 2 + 7
         playing = notes and c is not None and len(c.t) > 0
         if playing:
+            if pitches is not None:                         # late notes pass behind the pitch labels
+                qp.save()
+                qp.setClipRect(QRectF(0, 0, GAME_SIZE[0], line_y))
             lead = c.lead
             a, b = np.searchsorted(c.bars, [T - 0.1, T + lead])
             for bt in c.bars[a:b]:
@@ -188,6 +202,15 @@ class GameView:
                 near = min(1.0, max(0.0, (y - TOP_Y) / (HIT_Y - TOP_Y)))
                 scale = 0.78 + 0.22 * near                         # a note grows a little as it comes
                 alpha = min(1.0, max(0.0, (y - TOP_Y) / 120.0))
+                # Two riffs may be on their way at once. Each keeps its own guide.
+                stage = c.stage[i] if teaching else 0
+                guide = 1.0
+                if stage == LEAD:
+                    guide = 0.52
+                elif stage == FREESTYLE and not c.riff_last[i]:
+                    guide = 0.42 if c.riff_first[i] else 0.14
+                    scale *= 0.78
+                alpha *= guide
                 if i + 1 < b and c.t[i + 1] - c.t[i] < 1e-6 and st == PENDING and y > TOP_Y + 30:
                     # pads at once: a bar of light ties the notes together
                     x2 = f.cx(int(c.lane[i + 1]))
@@ -196,12 +219,13 @@ class GameView:
                 if c.dur[i] > 0:                               # a long note: its tail, as far as it still has to be held
                     y_end = HIT_Y - (c.t[i] + c.dur[i] - T) / lead * TRAVEL
                     hs = int(c.hold[i])
-                    if hs == HOLDING:
+                    demo = stage == LISTEN and c.t[i] <= T < min(c.t[i] + c.dur[i], p.guide_until[ln])
+                    if hs == HOLDING or demo:
                         self._tail(qp, f, cx, y_end, HIT_Y - PITCH * f.k * 0.5, col, 1.0, run=now)
                         self._note(qp, f, cx, HIT_Y, WHITE, 1.0, hot=1.0)
                         continue
                     if st == PENDING:
-                        self._tail(qp, f, cx, y_end, y - PITCH * f.k * 0.5, col, 0.7)
+                        self._tail(qp, f, cx, y_end, y - PITCH * f.k * 0.5, col, 0.7 * guide)
                     elif hs == DROPPED or st == MISSED:
                         y_from = HIT_Y - (c.held[i] - T) / lead * TRAVEL
                         self._tail(qp, f, cx, y_end, min(y_from, HIT_Y), GREY, 0.35)
@@ -209,27 +233,43 @@ class GameView:
                     self._note(qp, f, cx, y, col, alpha, scale, hot=1.0 if (big or showing) else 0.0)
                 elif st == MISSED and T - c.t[i] < 0.6:
                     self._note(qp, f, cx, y, GREY, 0.4 * (1.0 - (T - c.t[i]) / 0.6), glow=0.0)
+            if pitches is not None:
+                qp.restore()
         # the pads' line: dim tiles that wait, light up under your finger and flare on a hit
-        mode = c.mode if c is not None else g.mode
         labels = MODES[mode]["labels"]
         word = len(labels[0]) > 1
-        qp.fillRect(QRectF(f.x0, HIT_Y + TILE * f.k / 2 + 7, f.w, 2), QColor(255, 255, 255, 50))
+        qp.fillRect(QRectF(f.x0, line_y, f.w, 2), QColor(255, 255, 255, 50))
         for ln in range(f.n):
             cx = f.cx(ln)
             press = math.exp(-max(0.0, now - p.lane_press[ln]) / 0.10)
             self._note(qp, f, cx, HIT_Y, cols[ln], 0.22 + 0.5 * press, glow=press)
             t_hit, st = p.lane_hit[ln]
+            if pitches is not None and p.lane_press[ln] > t_hit:    # free playing lights the wall without a judgement
+                t_hit, st = p.lane_press[ln], PENDING
             age = now - t_hit
             if 0.0 <= age < 0.36:
                 k = age / 0.36
                 fade = (1.0 - k) ** 1.5
                 strong = 1.0 if st == PERFECT else (0.7 if st == GOOD else 0.45)
+                if st == PENDING:
+                    strong = max(0.45, float(p.flash[ln]))
                 beam = QLinearGradient(0, HIT_Y - 360.0 * strong, 0, HIT_Y)   # light shoots up the lane
                 beam.setColorAt(0.0, _a(cols[ln], 0.0))
                 beam.setColorAt(1.0, _a(WHITE if st == PERFECT else cols[ln], 0.40 * fade * strong))
                 qp.fillRect(QRectF(cx - f.lw / 2 + 4, HIT_Y - 360.0 * strong, f.lw - 8, 360.0 * strong), beam)
                 self._note(qp, f, cx, HIT_Y, WHITE if st == PERFECT else cols[ln], fade, 1.0 + 0.5 * k, hot=1.0, glow=2.0)
                 self.bursts.append((t_hit, cx / GAME_SIZE[0], strong))
+            if pitches is not None:
+                midi = int(pitches[ln])
+                qp.setPen(WHITE if press > 0.3 or cols[ln].value() < 175 else cols[ln].lighter(118))
+                qp.setFont(self._font(32))
+                qp.drawText(QRectF(cx - f.lw / 2, HIT_Y + 32, f.lw, 44), int(AL.AlignCenter),
+                            f"{PITCH_NAMES[midi % 12]}{midi // 12 - 1}")
+                qp.setPen(QColor(255, 255, 255, 180))
+                qp.setFont(self._font(20))
+                qp.drawText(QRectF(cx - f.lw / 2, HIT_Y + 78, f.lw, 30), int(AL.AlignCenter),
+                            f"{ln + 1}/{ln + 5}  ·  {labels[ln]}")
+                continue
             qp.setPen(QColor(255, 255, 255, 110))
             qp.setFont(self._font((12 if f.small else 15) if word else (20 if f.small else 24)))
             qp.drawText(QRectF(cx - f.lw / 2, HIT_Y + 34, f.lw, 40), int(AL.AlignCenter),
@@ -239,6 +279,8 @@ class GameView:
                 qp.setFont(self._font(14 if f.small else 16, QFont.Weight.Normal))
                 qp.drawText(QRectF(cx - f.lw / 2, HIT_Y + 68, f.lw, 26), int(AL.AlignCenter), ("B" if p.idx == 1 else "") + str(ln + 5))
         # the show-time meter: a column of small tiles up the side of the lanes
+        if mode == "along" and not playing:
+            return
         mx = f.x0 + f.w + 12.0 if p.idx == len(g.players) - 1 else f.x0 - 12.0
         seg, n_seg = 17.0, 34
         lit = p.meter * n_seg
@@ -259,7 +301,7 @@ class GameView:
         hit was. side: -1 = left of the lanes (the text leans right, towards them), +1 = right."""
         c = p.chart
         playing = g.calib is None and c is not None and len(c.t) > 0
-        if not (playing or (g.status == "paused" and c is not None)):
+        if not (playing or (g.status == "paused" and c is not None and g.mode != "along")):
             return
         w, pad = PANEL_W, 18.0
         tx, tw = x + pad, w - 2 * pad
@@ -358,14 +400,17 @@ class GameView:
             self._field(qp, g, p, f, now, T, cols, notes)
         c = g.chart
         playing = c is not None and len(c.t) > 0
+        lesson = g.lesson(T) if g.mode == "along" else None
         res = g.result
-        show_res = res is not None and g.calib is None and (not playing or now - g.result_t < 9.0)
+        show_res = res is not None and g.calib is None and (now - g.result_t < 9.0 or (not playing and g.mode != "along"))
         if not (duel and show_res):
             for p, x, side in zip(players, (left, right), (-1, 1)):
                 self._info(qp, g, p, x, side, now, T, cols, duel)
         if g.calib is not None:
             self._message(qp, right, "Tap any pad on the beat",
                           f"{max(0, CALIB_TAPS - len(g.calib['taps']))} more. Listen to the song, not the screen.")
+        elif lesson is not None and c is g.chart:
+            self._lesson(qp, right, c, T, cols, lesson)
         elif show_res:
             if len(res["players"]) > 1:
                 for r in res["players"]:
@@ -374,6 +419,9 @@ class GameView:
                                  head="WINNER" if res["winner"] == r["player"] else "")
             else:
                 self._result(qp, res["players"][0], right, 1, practice=res.get("practice", False))
+        elif g.mode == "along" and (not playing or g.status == "paused"):
+            self._message(qp, right, "Free play", "The guide is paused. You can still play the pads."
+                          if g.status == "paused" else "Try your own riff. The guide starts when RAVE finds a saved melody.")
         elif not playing:
             msg = {"waiting": ("Play a song RAVE knows", "Its drums become the notes."),
                    "unknown": ("First time RAVE hears this one", "Let it play through once. Next time it is a game."),
@@ -392,6 +440,48 @@ class GameView:
             qp.setOpacity(1.0)
         qp.end()
         return bytes(img.constBits())[: w * h * 4]
+
+    def _lesson(self, qp: QPainter, x: float, c, t: float, cols: list, lesson):
+        riff, stage, upcoming = lesson
+        title, action = LESSONS[stage]
+        labels = MODES["along"]["labels"]
+        if stage == FREESTYLE:
+            lane = int(c.lane[riff.stop - 1])
+            action += f"\nLand on {labels[lane]}  ·  Pad {lane + 1}"
+        show_pattern = stage in (LISTEN, TOGETHER)
+        rows = (riff.stop - riff.first + 7) // 8 if show_pattern else 0
+        self._shade(qp, x, 60, PANEL_W, 208 + 52 * rows, side=1)
+        tx, tw = x + 18, PANEL_W - 36
+        flags = int(AL.AlignLeft | AL.AlignVCenter)
+        qp.setPen(_a(WHITE, 0.72))
+        qp.setFont(self._font(20))
+        qp.drawText(QRectF(tx, 69, tw, 30), flags, f"Riff {riff.number}" + ("  ·  Up next" if upcoming else ""))
+        qp.setPen(WHITE)
+        qp.setFont(self._font(42))
+        qp.drawText(QRectF(tx, 100, tw, 58), flags, title)
+        for i, step in enumerate(LESSONS):
+            qp.fillRect(QRectF(tx + 40 * i, 171, 34, 5), _a(WHITE, 0.95 if step == stage else 0.23))
+        qp.setPen(_a(WHITE, 0.80))
+        qp.setFont(self._font(21, QFont.Weight.Normal))
+        qp.drawText(QRectF(tx, 194, tw, 62), int(AL.AlignLeft | AL.AlignTop | Qt.TextFlag.TextWordWrap), action)
+        if not show_pattern:
+            return
+        # Show the entire fingering while learning, even if some of the notes
+        # haven't entered the lanes yet. Let each key light for its actual length.
+        for i in range(riff.first, riff.stop):
+            lane = int(c.lane[i])
+            row, col = divmod(i - riff.first, 8)
+            dx, dy = tx + 30 * col, 257 + 52 * row
+            active = c.t[i] <= t < c.t[i] + c.pad_map.gates[i]
+            colour = cols[lane].lighter(124)
+            qp.fillRect(QRectF(dx, dy, 26, 46), _a(colour, 1. if active else .18))
+            qp.setPen(QColor(12, 12, 16) if active else WHITE)
+            qp.setFont(self._font(20))
+            qp.drawText(QRectF(dx, dy, 26, 24), int(AL.AlignCenter), labels[lane])
+            if not active:
+                qp.setPen(colour)
+            qp.setFont(self._font(16))
+            qp.drawText(QRectF(dx, dy + 23, 26, 20), int(AL.AlignCenter), str(lane + 1))
 
     def _message(self, qp: QPainter, x: float, head: str, sub: str):
         if not head:

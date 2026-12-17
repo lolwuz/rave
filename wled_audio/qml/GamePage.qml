@@ -5,6 +5,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 PageView {
+    id: page
+    readonly property bool along: L.g_mode === "along"
     spacing: 14
 
     Card {
@@ -12,9 +14,19 @@ PageView {
         Body { text: L.g_status; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         RowLayout {
             spacing: 10
-            Segmented { label: "Game mode"; options: K.gameModes; current: L.g_mode; onPicked: function(key) { game.setMode(key) } }
-            Segmented { label: "Difficulty"; options: K.diffs; current: L.g_diff; onPicked: function(key) { game.setDiff(key) } }
-            Item { Layout.fillWidth: true }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 10
+                Segmented {
+                    label: "Game mode"
+                    options: K.gameModes
+                    current: L.g_mode
+                    wrap: true
+                    width: Math.min(implicitWidth, parent.width)
+                    onPicked: function(key) { game.setMode(key) }
+                }
+                Segmented { label: "Difficulty"; options: K.diffs; current: L.g_diff; onPicked: function(key) { game.setDiff(key) } }
+            }
             AppButton {
                 primary: true
                 text: L.g_on ? "Stop" : "Start"
@@ -23,12 +35,33 @@ PageView {
             }
         }
         RowLayout {
+            visible: !page.along
             spacing: 10
             Body { text: "You play" }
             Segmented { label: "You play"; options: K.parts; current: L.g_part; onPicked: function(key) { game.setPart(key) } }
             Caption { text: L.g_part_text; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
-        MoreText { text: K.gameHow[L.g_mode] || ""; more: K.gameRules; topic: "the rules" }
+        RowLayout {
+            visible: page.along
+            spacing: 10
+            Switch {
+                text: "Teach riffs"
+                Layout.alignment: Qt.AlignTop
+                enabled: !S.game_autoplay
+                checked: !!S.game_teach
+                onToggled: S.game_teach = checked
+                Accessible.description: teachHelp.text
+            }
+            MoreText {
+                id: teachHelp
+                text: S.game_autoplay ? "Turn off Let RAVE play under Practice to use this setting."
+                      : S.game_teach ? "RAVE plays each repeating riff first. Take the lead as it comes back."
+                      : "Follow the full guide. Every note counts."
+                more: K.teachRules
+                topic: "learning riffs"
+            }
+        }
+        MoreText { text: K.gameHow[L.g_mode] || ""; more: page.along ? K.alongRules : K.gameRules; topic: "the rules" }
     }
 
     Card {
@@ -83,16 +116,27 @@ PageView {
     Fold {
         title: "Sound"
         boxed: true
-        keys: ["game_sound", "game_sound_vol", "game_surge", "game_duck"]
+        keys: page.along ? ["game_sound", "game_sound_vol", "game_surge"]
+                         : ["game_sound", "game_sound_vol", "game_surge", "game_duck"]
         MoreText {
-            text: "A hit plays its note: the tune's own note, or a drum for a drum hit."
-            more: "A pad with no note under it is a dull thud. Auto picks the instrument that fits the song (guitar for rock, synth for electronic, bass for hip-hop, keys for the rest) and plays drum hits as drums."
+            text: page.along ? "Each pad plays a note, even between riffs."
+                             : "A hit plays its note: the tune's own note, or a drum for a drum hit."
+            more: page.along ? "Auto picks an instrument for the song. Play Along uses Auto if you've chosen Drums or Click for another mode."
+                             : "A pad with no note under it is a dull thud. Auto picks the instrument that fits the song (guitar for rock, synth for electronic, bass for hip-hop, keys for the rest) and plays drum hits as drums."
             topic: "the sound"
         }
         RowLayout {
             spacing: 10
             Body { text: "The pads play" }
-            KeyCombo { key: "game_sound"; options: K.sounds; fallback: 1; implicitWidth: 130; label: "The pads play" }
+            KeyCombo {
+                key: "game_sound"
+                options: page.along ? K.alongSounds : K.sounds
+                fallback: 1
+                implicitWidth: 130
+                label: "The pads play"
+                // A new ComboBox model selects its first entry after optionsChanged.
+                onModelChanged: Qt.callLater(sync)
+            }
             Body { text: "Volume"; Layout.leftMargin: 18 }
             AppSlider {
                 label: "Volume"
@@ -121,19 +165,21 @@ PageView {
         RowLayout {
             spacing: 10
             Body { text: "Patch for" }
-            ComboBox {
+            KeyCombo {
                 implicitWidth: 150
-                model: K.patchSounds
-                currentIndex: L.g_patch_index
+                label: "Patch for"
+                options: (page.along ? K.alongPatches : K.patchSounds).map(function(name, i) { return {key: i, text: name} })
+                value: L.g_patch_index
                 enabled: L.g_patch_usable
-                onActivated: function(index) { game.setPatchSound(index) }
-                Accessible.name: "Patch for"
+                onModelChanged: Qt.callLater(sync)
+                onChosen: function(key) { game.setPatchSound(key) }
             }
             Body { text: L.g_patch_name; elide: Text.ElideRight; Layout.fillWidth: true }
             AppButton { text: "Change…"; enabled: L.g_patch_usable; onClicked: game.pickPatch() }
             AppButton { text: "Default"; enabled: L.g_patch_own; onClicked: game.resetPatch() }
         }
         RowLayout {
+            visible: !page.along
             spacing: 10
             Switch {
                 text: "The music dips when you miss"

@@ -260,9 +260,11 @@ class GameSound:
                     return
         threading.Thread(target=work, daemon=True).start()
 
-    def note(self, inst: str, midi: float, length: float = 0.0, vel: float = 1.0, pan: float = 0.0, key=None):
+    def note(self, inst: str, midi: float, length: float = 0.0, vel: float = 1.0, pan: float = 0.0, key=None,
+             *, exact: bool = False, gain: float = 1.0):
         """key: who plays it (player, lane), so that letting go of the pad ends it."""
-        self._add(self._note(inst, fit(midi, inst), length), 0.5 + 0.5 * min(1.0, vel), pan, key)
+        pitch = int(round(midi)) if exact else fit(midi, inst)
+        self._add(self._note(inst, pitch, length), gain * (0.5 + 0.5 * min(1.0, vel)), pan, key)
 
     def drum(self, kind: int, vel: float = 1.0, pan: float = 0.0):
         sb = self.surge

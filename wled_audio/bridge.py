@@ -180,6 +180,7 @@ class Backend(QObject):
             "game_auto_offset": lambda v: self.save(),
             "game_duck": lambda v: self.save(),
             "game_autoplay": lambda v: self.save(),
+            "game_teach": lambda v: self.save(),
             "game_offset_ms": lambda v: setattr(self.engine.game, "dirty", True),
         }
 
