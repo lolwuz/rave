@@ -8,7 +8,8 @@ import numpy as np
 from wled_audio.analysis import Features
 from wled_audio.bridge import Backend, EXTRA_DEFAULTS
 from wled_audio.vis_controller import VisController, auto_look
-from wled_audio.visualizer import CALM_LOOKS, LOOK_KEYS, UBUF_SIZE, Pipeline, VisState, WallShow
+from wled_audio.visualizer import (CALM_LOOKS, LENSES, LOOK_KEYS, LOOK_SHORTCUTS, UBUF_SIZE, Pipeline,
+                                   VisState, VisWindow, WallShow)
 
 
 class VisualizerTests(unittest.TestCase):
@@ -25,6 +26,139 @@ class VisualizerTests(unittest.TestCase):
                                 False, 1, 1, False)
         self.assertEqual(len(data), UBUF_SIZE)
         return np.frombuffer(data, np.float32)
+
+    def test_camera_responds_to_tempo_and_to_fills_at_constant_volume(self):
+        def speed(bpm, locked=True, spacing=30):
+            self.st = VisState()
+            for i in range(120):
+                self.push(1. + i / 60, bpm=bpm, beat_lock=locked, kick=i % spacing == 0,
+                          volume=.58, bass=.6, intensity=.65)
+            return self.uniforms(self.st.fed)[289]
+
+        self.assertGreater(speed(164), 2 * speed(84))
+        self.assertAlmostEqual(speed(164, False), speed(84, False))
+        self.assertGreater(speed(120, spacing=7), 1.5 * speed(120))
+        self.assertGreater(speed(120, False, 7), 1.5 * speed(120, False))
+
+    def test_camera_brakes_reverses_and_pushes_through_the_drop(self):
+        shots = []
+        for i in range(295):
+            role = "chorus" if i < 100 else "breakdown" if i < 220 else "drop"
+            self.push(1. + i / 60, role, kick=i % 12 == 0 and role != "breakdown",
+                      bpm=144., volume=.56, bass=.6, intensity=.64, drop=i == 220)
+            shots.append(self.uniforms(self.st.fed)[288:292])
+        distance, speed, _, _ = np.array(shots).T
+        self.assertGreater(speed[99], 1.)
+        self.assertLess(speed[206], -.5)
+        self.assertLess(distance[219], distance[100])
+        self.assertGreater(speed[270], 1.)
+        self.assertGreater(distance[-1], distance[219])
+        self.assertLess(np.abs(np.diff(distance)).max(), .05)
+
+    def test_midtempo_verse_has_one_pullback_per_four_bars(self):
+        # Advance the actual grid. Holding beat_phase fixed hides extra turns.
+        speeds = []
+        previous = -1
+        for i in range(538):
+            pos = i / 33.6  # one beat every 560 ms
+            beat = int(pos)
+            hit = previous != beat
+            self.push(1. + i / 60, bpm=60 / .56, beat_count=beat, beat_phase=pos - beat,
+                      beat=hit, bar_beat=beat % 4, downbeat=hit and beat % 4 == 0,
+                      kick=hit, volume=.6, intensity=.55, bass=.52)
+            speeds.append(self.st.camera.speed)
+            previous = beat
+        self.assertGreater(min(speeds[60:403]), .4)
+        self.assertLess(min(speeds[403:]), -.2)
+        self.assertGreater(self.st.camera.distance, 3.)
+
+    def test_soft_lights_and_low_playback_volume_leave_the_groove_moving(self):
+        def replay(db):
+            self.st = VisState()
+            show = dict(role="verse", genre="rock", audio_driven=True, calm=True, song_calm=False)
+            for i in range(150):
+                f = Features(silent=False, level_db=db, volume=.64, bass=.6, intensity=.55,
+                             bpm=107., beat_lock=True, kick=i % 34 == 0, hihat=i % 9 == 0)
+                self.st.push(1. + i / 60, self.frame, None, f, 0., show)
+            return self.uniforms(self.st.fed)
+
+        soft, loud = replay(-42.), replay(-18.)
+        self.assertLess(soft[91], .15)  # light level
+        self.assertEqual(soft[151], 0.)  # strobes disabled
+        self.assertGreater(soft[288], 1.)
+        self.assertGreater(soft[288], .6 * loud[288])
+        self.assertGreater(soft[187], .6 * loud[187])
+
+    def test_new_notes_move_the_camera_without_drums_or_a_grid(self):
+        def travel(changing):
+            self.st = VisState()
+            for i in range(180):
+                chord = np.zeros(24, np.float32)
+                chord[7 + ((i // 10) % 6 if changing else 0)] = .95
+                f = Features(silent=False, beat_lock=False, level_db=-41., volume=.6,
+                             bands=chord, bands_fast=chord)
+                self.st.push(1. + i / 60, self.frame, None, f, 0., dict(audio_driven=True))
+            return self.st.camera.distance
+
+        self.assertGreater(travel(True), 1.8 * travel(False))
+
+    def test_show_speed_changes_camera_and_drift_without_moving_the_beat(self):
+        states = [VisState(), VisState()]
+        for i in range(140):
+            f = Features(silent=False, beat_lock=True, beat_count=i // 30,
+                         beat_phase=(i % 30) / 30, volume=.5, intensity=.55)
+            for st, speed in zip(states, (.7, 1.4)):
+                st.push(1. + i / 60, self.frame, None, f, 0., dict(speed=speed))
+        slow, fast = states
+        self.assertAlmostEqual(slow.beat_at(slow.fed), fast.beat_at(fast.fed))
+        self.assertAlmostEqual(2 * slow.camera.distance, fast.camera.distance)
+        np.testing.assert_allclose(2 * slow.drift, fast.drift)
+        before = slow.camera.distance
+        slow.push(slow.fed + 1 / 60, self.frame, None, f, 0., dict(speed=2.))
+        self.assertLess(abs(slow.camera.distance - before), .02)
+
+    def test_camera_follows_the_drums_before_section_recognition_catches_up(self):
+        # A long intro can still be labelled "intro" when the groove begins.
+        for i in range(210):
+            self.push(1. + i / 60, "intro", bpm=135., volume=.6, bass=.65, intensity=.68,
+                      kick=i > 60 and i % 12 == 0, hihat=i > 60 and i % 6 == 0)
+            if i == 59:
+                self.assertLess(self.uniforms(self.st.fed)[289], -.2)
+        self.assertGreater(self.uniforms(self.st.fed)[289], .75)
+
+    def test_camera_can_pull_back_without_a_song_map_or_a_beat_lock(self):
+        for i in range(410):
+            busy = i < 300
+            self.push(1. + i / 60, beat_lock=False, kick=busy and i % 12 == 0,
+                      hihat=busy and i % 6 == 0, volume=.62 if busy else .28,
+                      bass=.68 if busy else .07, intensity=.7 if busy else .29)
+            if i == 299:
+                self.assertGreater(self.uniforms(self.st.fed)[289], .8)
+        self.assertLess(self.uniforms(self.st.fed)[289], -.2)
+
+    def test_camera_freezes_on_silence_and_resets_on_seek(self):
+        for i in range(90):
+            self.push(1. + i / 60, "drop", volume=.77, bass=.55, kick=i % 15 == 0)
+        now = self.st.fed
+        point = self.uniforms(now)[288:292]
+        self.assertGreater(point[0], .6)
+        ahead = self.uniforms(now + .01)[288:292]
+        self.assertAlmostEqual(ahead[0], point[0] + .01 * point[1], places=5)
+        np.testing.assert_array_equal(self.uniforms(now)[288:292], point)
+        for t in (now + .1, now + .3):
+            self.st.push(t, self.frame, None, Features(silent=True), 0., dict(seed=5))
+            np.testing.assert_array_equal(self.uniforms(t)[288:292], [point[0], 0, 0, point[3]])
+        self.push(now + .32, beat_count=90)
+        self.assertLess(abs(self.uniforms(now + .32)[288]), .01)
+
+    def test_camera_respects_calm_and_non_music(self):
+        for i in range(110):
+            f = Features(silent=False, bpm=165., beat_lock=True, volume=.9, bass=.9, intensity=.95)
+            self.st.push(1. + i / 60, self.frame, None, f, 0, dict(role="drop", calm=True))
+        self.assertLess(self.uniforms(self.st.fed)[289], .5)
+        self.assertLess(self.uniforms(self.st.fed)[290], .2)
+        self.st.push(3., self.frame, None, f, 0, dict(music=False))
+        np.testing.assert_array_equal(self.uniforms(3.)[288:292], 0)
 
     def test_build_and_impact_match_the_director_on_both_displays(self):
         st = self.st
@@ -55,7 +189,7 @@ class VisualizerTests(unittest.TestCase):
         self.push(1.12, snare=True)
         self.assertGreater(self.uniforms(1.12)[158], .9)
         self.push(1.13, seed=7)
-        np.testing.assert_array_equal(self.uniforms(1.13)[156:], 0)
+        np.testing.assert_array_equal(self.uniforms(1.13)[156:160], 0)
 
     def test_band_attack_and_waveform_can_move_the_rig_without_a_beat(self):
         f = Features(silent=False, beat_lock=False)
@@ -70,14 +204,14 @@ class VisualizerTests(unittest.TestCase):
         np.testing.assert_array_equal(first[8:12], 99)
         for i in range(1, 31):
             self.st.push(1. + i / 60, self.frame, None, f, 0, dict(wave=np.ones_like(x) * .075))
-        self.assertLess(self.uniforms(1.5)[156:].max(), .03)
+        self.assertLess(self.uniforms(1.5)[156:160].max(), .03)
 
     def test_calm_reduces_the_new_motion_and_non_music_disables_it(self):
         f = Features(silent=False, kick=True, kick_strength=1., snare=True)
         self.st.push(1., self.frame, None, f, 0, dict(calm=True))
-        self.assertLessEqual(self.uniforms(1.)[156:].max(), .31)
+        self.assertLessEqual(self.uniforms(1.)[156:160].max(), .31)
         self.st.push(1.02, self.frame, None, f, 0, dict(music=False))
-        np.testing.assert_array_equal(self.uniforms(1.02)[156:], 0.)
+        np.testing.assert_array_equal(self.uniforms(1.02)[156:160], 0.)
 
     def test_quiet_intro_does_not_drive_full_motion_with_full_agc_meters(self):
         show = dict(role="intro", audio_driven=True)
@@ -105,7 +239,7 @@ class VisualizerTests(unittest.TestCase):
         self.assertEqual(self.st.beat_t, 1.)
         u = self.uniforms(1.34)
         self.assertEqual(u[91], 0.)
-        np.testing.assert_array_equal(u[156:], 0.)
+        np.testing.assert_array_equal(u[156:160], 0.)
         # A non-audio source or a manual override can illuminate a silent room.
         self.st.push(1.36, self.frame, None, f, 0., dict(audio_driven=False))
         self.assertEqual(self.uniforms(1.36)[91], 1.)
@@ -119,6 +253,167 @@ class VisualizerTests(unittest.TestCase):
         f.level_db, f.kick, f.kick_strength = -33., True, 1.
         self.st.push(2., self.frame, None, f, 0., show)
         self.assertGreater(self.uniforms(2.)[156], .9)
+
+    def test_spectrum_follows_the_strip_ring_and_clears_after_a_seek(self):
+        st = self.st
+        bands = np.eye(24, dtype=np.float32)
+        for i in range(st.H + 1):
+            b = bands[i % 24]
+            self.frame.fill(1 + i % 200)
+            self.push(1 + i / st.RATE, bands=b, bands_fast=b)
+        # The newest row replaced the first one. The preceding row is
+        # still the last in the array, in both history textures.
+        for i in (st.H - 1, st.H):
+            row = i % st.H
+            np.testing.assert_array_equal(st.spectral[row], bands[i % 24] * 255)
+            self.assertEqual(st.hist[row, 0, 0], 1 + i % 200)
+        self.push(6., beat_count=90, bands=bands[4], bands_fast=bands[4])
+        self.assertEqual(np.count_nonzero(st.spectral), 1)
+        self.assertEqual(st.spectral[(st.rows - 1) % st.H, 4], 255)
+        silent = Features(silent=True, beat_count=90, bands=bands[4], bands_fast=bands[4])
+        st.push(6.02, self.frame, None, silent, 0., dict(role="verse", seed=5))
+        np.testing.assert_array_equal(st.spectral[(st.rows - 1) % st.H], 0)
+
+    def test_frequency_crests_fall_independently_between_notes(self):
+        bands = np.eye(24, dtype=np.float32)
+        self.push(1., bands=bands[4], bands_fast=bands[4])
+        first = self.uniforms(1.)[188:284].reshape(24, 4)
+        np.testing.assert_array_equal(first[4, :3], 1.)
+        np.testing.assert_array_equal(first[5:], 0.)
+        self.push(1.1, bands=bands[18], bands_fast=bands[18])
+        notes = self.uniforms(1.1)[188:284].reshape(24, 4)
+        self.assertGreater(notes[4, 1], notes[4, 0] + .4)
+        self.assertLess(notes[4, 2], .5)
+        np.testing.assert_array_equal(notes[18, :3], 1.)
+        self.assertTrue(np.all(notes[:, 1] >= notes[:, 0]))
+        # A display refresh cannot step the falling crest a second time.
+        np.testing.assert_array_equal(notes.ravel(), self.uniforms(1.1)[188:284])
+        self.push(1.2, beat_count=90)
+        np.testing.assert_array_equal(self.uniforms(1.2)[188:288], 0.)
+
+    def test_steady_chord_leaves_headroom_for_the_next_note(self):
+        chord = np.zeros(24, np.float32)
+        chord[10] = .8
+        for i in range(120):
+            self.push(1. + i / 60, bands=chord, bands_fast=chord)
+        live, crest, attack, bed = self.uniforms(3.)[188:284].reshape(24, 4)[10]
+        self.assertLess(attack, .001)
+        self.assertLess(live, .5)
+        self.assertLess(crest, .5)
+        self.assertGreater(bed, .75)
+        chord[10] = 1.
+        self.push(3., bands=chord, bands_fast=chord)
+        new = self.uniforms(3.)[188:284].reshape(24, 4)[10]
+        self.assertGreater(new[2], .35)
+        self.assertGreater(new[0], live + .25)
+        np.testing.assert_array_equal(self.uniforms(3.6)[188:288], 0.)
+
+    def test_non_music_and_calm_modes_cap_band_motion(self):
+        f = Features(silent=False, bands_fast=np.ones(24, np.float32))
+        self.st.push(1., self.frame, None, f, 0., dict(calm=True))
+        self.assertAlmostEqual(self.uniforms(1.)[188:288].max(), .3)
+        self.st.push(1.02, self.frame, None, f, 0., dict(music=False))
+        np.testing.assert_array_equal(self.uniforms(1.02)[188:], 0.)
+
+    def test_large_layers_follow_the_light_without_teleporting_on_a_kick(self):
+        self.push(.9)
+        self.push(1., kick=True, kick_strength=1.)
+        # A long tick still converges without overshooting.
+        self.assertTrue(0. < self.uniforms(1.)[284] < 1.)
+        self.push(1.1, seed=7)
+        self.push(1.1 + 1 / 60, seed=7, kick=True, kick_strength=1.)
+        hit = self.uniforms(1.1 + 1 / 60)
+        self.assertEqual(hit[156], 1.)
+        self.assertTrue(.0 < hit[284] < .25)
+        between = self.uniforms(1.1 + 1.5 / 60)
+        self.assertGreater(between[284], hit[284])
+        np.testing.assert_array_equal(hit, self.uniforms(1.1 + 1 / 60))
+        for i in range(2, 6):
+            self.push(1.1 + i / 60, seed=7)
+        follow = self.uniforms(1.1 + 5 / 60)
+        self.assertGreater(follow[284], hit[284])
+        self.assertLess(follow[156], hit[156])
+        self.push(1.2, seed=8)
+        np.testing.assert_array_equal(self.uniforms(1.2)[284:288], 0.)
+
+    def test_band_motion_advances_with_sound_independently_of_display_refresh(self):
+        for i in range(60):
+            self.push(1 + i / 60, bass=1., mid=.4, treble=.1, volume=.5)
+        phases = self.uniforms(2.)[184:188]
+        self.assertGreater(phases[0], phases[1])
+        self.assertGreater(phases[1], phases[2])
+        self.assertGreater(phases[2], 0.)
+        np.testing.assert_array_equal(self.uniforms(2.)[184:188], phases)
+        # The display can interpolate up to one tick but cannot advance
+        # the simulation while audio input is stalled.
+        np.testing.assert_allclose(self.uniforms(3.)[184:188], phases)
+        self.push(3., seed=27)
+        self.assertLess(self.uniforms(3.)[184:188].max(), .02)
+
+    def test_chord_and_timbre_follow_the_audio_source(self):
+        chord = np.zeros(12, np.float32)
+        chord[[0, 4, 7]] = [1., .6, .85]
+        self.push(1., chroma=chord, centroid=.72)
+        u = self.uniforms(1.)
+        np.testing.assert_array_equal(u[160:172], chord)
+        self.assertAlmostEqual(u[172], .72)
+        np.testing.assert_array_equal(self.uniforms(1.6)[160:172], 0.)
+        self.st.push(1.7, self.frame, None, Features(silent=False, chroma=chord), 0, dict(music=False))
+        np.testing.assert_array_equal(self.uniforms(1.7)[160:172], 0.)
+
+    def test_predicted_positions_survive_a_fill_and_match_the_real_burst(self):
+        self.push(10., mapped_grid=True, snare_in=.3, kick_in=.3)
+        u = self.uniforms(10.)
+        np.testing.assert_array_equal(u[173:175], 0.)
+        self.push(10.1, mapped_grid=True, snare_in=.2, kick_in=.2, snare=True)
+        midway = self.uniforms(10.15)
+        np.testing.assert_allclose(midway[173:175], .5)
+        np.testing.assert_array_equal(u[176:178], midway[176:178])
+        self.assertNotEqual(midway[76], u[176])
+        self.push(10.3, mapped_grid=True, snare=True, kick=True, snare_in=.8, kick_in=.5)
+        hit = self.uniforms(10.3)
+        np.testing.assert_array_equal(hit[[76, 68]], u[176:178])
+        np.testing.assert_array_equal(hit[173:175], -1.)
+        np.testing.assert_array_equal(hit, self.uniforms(10.3))
+
+    def test_forecast_never_fires_a_drum_and_lost_sync_cancels_the_launch(self):
+        self.push(2., mapped_grid=True, snare_in=.27, kick_in=.27)
+        self.assertGreater(self.uniforms(2.1)[173], 0.)
+        self.push(2.12, snare_in=.15, kick_in=.15)
+        np.testing.assert_array_equal(self.uniforms(2.12)[173:175], -1.)
+        self.push(2.2, mapped_grid=True, snare_in=.3, kick_in=.3)
+        self.push(2.24, mapped_grid=True, beat_count=12)
+        np.testing.assert_array_equal(self.uniforms(2.24)[173:175], -1.)
+        self.push(2.3, mapped_grid=True, snare_in=.2, kick_in=.2, beat_count=12)
+        np.testing.assert_array_equal(self.uniforms(2.55)[[8, 60]], 99.)
+        np.testing.assert_array_equal(self.uniforms(2.55)[173:175], -1.)
+
+    def test_section_variation_glides_and_a_new_song_starts_fresh(self):
+        self.push(1.)
+        first = self.uniforms(1.)[175]
+        self.push(1.016, "chorus")
+        u = self.uniforms(1.016)
+        self.assertTrue(0 < abs(u[175] - first) < .04)
+        self.assertGreater(u[179], 0.)
+        for i in range(1, 41):
+            self.push(1.016 + i / 60, "chorus")
+        self.assertGreater(abs(self.uniforms(1.7)[175] - first), .2)
+        self.st._bars = 16
+        self.push(1.8, seed=7)
+        self.push(1.9, seed=5)
+        self.assertEqual(self.uniforms(1.9)[175], first)
+        self.assertEqual(self.uniforms(1.9)[179], 0.)
+
+    def test_lens_crossfades_without_moving_the_scope(self):
+        self.assertEqual(set(LOOK_KEYS), set(LENSES))
+        np.testing.assert_array_equal(LENSES["scope"][:3], 0.)
+        old, new = LOOK_KEYS.index("scope"), LOOK_KEYS.index("arena")
+        for mix in (0., .5, 1.):
+            data = self.st.uniforms(1., 1 / 60, (1280, 720), (1280, 720), new,
+                                    False, 1., 1., False, fade=mix, outgoing=old)
+            lens = np.frombuffer(data, np.float32)[180:184]
+            np.testing.assert_allclose(lens, np.average([LENSES["scope"], LENSES["arena"]],
+                                                        weights=[1. - mix, mix], axis=0))
 
     def test_song_change_clears_echoes_and_does_not_invent_a_pulse(self):
         self.push(1, "drop", beat=True, kick=True, drop=True, snare=True, beat_count=13)
@@ -304,6 +599,9 @@ class VisualizerTests(unittest.TestCase):
 
     def test_auto_breaks_out_of_a_fade_on_the_hit(self):
         ctl = self.auto_controller()
+        # Start outside the pool of opening looks, ensuring a real fade
+        # regardless of which one this song is assigned.
+        ctl.settings["vis_look"] = ctl._shown = "arena"
         self.push(10, "breakdown")
         self.assertEqual(ctl.look_state(10)[1], 0)
         self.push(10.05, "drop", drop=True, downbeat=True)
@@ -318,13 +616,36 @@ class VisualizerTests(unittest.TestCase):
         self.assertIn(ctl.settings["vis_look"], CALM_LOOKS)
 
     def test_auto_keeps_a_cast_per_song(self):
-        for genre in ("rock", "pop", "edm", "hiphop"):
-            for seed in range(12):
+        for genre in ("rock", "pop", "edm", "hiphop", "jazz", "acoustic", "classical", "chill", "metal", "latin"):
+            for seed in range(60):
                 self.st.genre, self.st.seed = genre, seed
                 looks = [auto_look(self.st, k) for k in ("verse", "chorus", "drop", "verse")]
                 self.assertEqual(len(set(looks)), 3)
                 self.assertEqual(looks[0], looks[-1])
                 self.assertTrue(set(looks).issubset(LOOK_KEYS))
+                opening = auto_look(self.st, "intro")
+                self.assertNotIn(opening, looks)
+                self.assertEqual(opening, auto_look(self.st, "breakdown"))
+                self.assertIn(opening, CALM_LOOKS)
+
+    def test_abstract_looks_can_lead_a_drop_and_all_sections_stay_distinct(self):
+        self.st.genre = "edm"
+        drops = set()
+        for seed in range(100):
+            self.st.seed = seed
+            cast = [auto_look(self.st, role) for role in ("intro", "verse", "chorus", "drop")]
+            self.assertEqual(len(set(cast)), len(cast))
+            drops.add(cast[-1])
+        self.assertTrue({"afterimage", "nebula", "ferrofluid"} <= drops)
+
+    def test_visualizer_shortcuts_reach_the_expected_look_and_leave_auto(self):
+        ctl = self.auto_controller()
+        win = SimpleNamespace(state=self.st, page=ctl, step_look=SimpleNamespace(emit=ctl.step_look))
+        for key, name in LOOK_SHORTCUTS.items():
+            ctl.set_auto(True)
+            VisWindow.keyPressEvent(win, SimpleNamespace(key=lambda: int(key)))
+            self.assertFalse(ctl.auto_wanted())
+            self.assertEqual(ctl.settings["vis_look"], name)
 
     def test_wall_drops_do_not_wait_for_a_transition(self):
         wall = WallShow()

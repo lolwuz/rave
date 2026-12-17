@@ -24,7 +24,7 @@ PageView {
             glyph: "mic"; title: "Sensitivity"; content: "How strongly quiet music reacts"
             key: "sensitivity"; lo: 40; hi: 200; fmt: "x"
         }
-        SliderCard { glyph: "speedhigh"; title: "Speed"; content: "How fast the effects move"; key: "speed"; lo: 40; hi: 200; fmt: "x" }
+        SliderCard { glyph: "speedhigh"; title: "Speed"; content: "How fast the lights and visualizer move"; key: "speed"; lo: 40; hi: 200; fmt: "x" }
     }
 
     Fold {

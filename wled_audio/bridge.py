@@ -767,8 +767,6 @@ class Backend(QObject):
             steady = not f.silent and (f.beat_lock if f.beat_lock is not None else f.beat_conf > 0.15)
             self.live("h_bar", f.bar_beat % 4 if steady else -1)      # the lit beat dot under the BPM
         showing_vis = self.vis.wants_data()
-        if showing_vis:                          # GPU visualizer: frames come from the engine itself
-            self.vis.set_style(pal.lut, self.settings.get("brightness", 1.0))
         overlay = showing_vis and self.settings["vis_song_map"]
         if not overlay:
             self.vis.state.timeline = None

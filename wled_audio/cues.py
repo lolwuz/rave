@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from .analysis import HOP_RATE, Features
+from .analysis import HOP_RATE, TONE_LO, TONE_N, Features, tone_confidence
 
 
 class SongCues:
@@ -127,6 +127,13 @@ class SongCues:
         mapped_drop = di > 0 and bool(sg.drops[di - 1] > tp)
         f.drop_in = float(sg.drops[di] - t) if di < len(sg.drops) else -1.0
         f.movement, f.movement_sharp = sg.movement_at(t)
+        # Count on the map rather than from playback history so a seek into
+        # the last chorus restores the right variation immediately.
+        f.movement_visit = 0
+        movements = getattr(sg, "movements", None)
+        if f.movement >= 0 and movements is not None:
+            f.movement_visit = sum(1 for start, _, group, _ in movements
+                                   if start <= t and group == f.movement)
         f.accent = bool(np.any((sg.accents > tp) & (sg.accents <= t)))
         f.learned = True
         # A soft intro can already fill the gain-controlled spectrum. Give
@@ -197,8 +204,9 @@ class SongCues:
                 self._recorded_frame(f, sg, t, tp, offline_bands)
             else:
                 self._drums(f, now, sg, pos, t, tp)
-            # What comes next: effects can arrive on a hit instead of starting from it.
             hop = (t - sg.pos0) * HOP_RATE
+            self._recorded_lead(f, sg, int(hop + 1e-8))
+            # What comes next: effects can arrive on a hit instead of starting from it.
             first = int(hop + 1e-8) + 1
             ahead = sg.flags[first:first + 150]
             for bit, name in ((2, "kick_in"), (4, "snare_in")):
@@ -213,6 +221,40 @@ class SongCues:
         if f.drop:
             self.last_drop = now
         return f
+
+    @staticmethod
+    def _recorded_lead(f, sg, i):
+        """Fill a missing or weak live estimate only inside verified playback."""
+        if f.lead_conf >= .35:
+            return
+        tone, clarity = getattr(sg, "tone", None), getattr(sg, "tclr", None)
+        if tone is None or clarity is None or not 0 <= i < min(len(tone), len(clarity)):
+            return
+        note = int(tone[i])
+        if not TONE_LO <= note < TONE_LO + TONE_N:
+            return
+        # Stored pitches have already been time-aligned by the recorder.
+        # Require three consecutive clear hops containing this one. Voting
+        # alone would follow two pitches alternating every other frame.
+        span = range(max(0, i - 2), min(i + 3, len(tone), len(clarity)))
+        support = [int(clarity[j]) if tone[j] == note else 0 for j in span]
+        strength = max((min(support[j:j+3]) for j in range(len(support) - 2)), default=0)
+        confidence = tone_confidence(strength)
+        if confidence >= .2 and confidence > f.lead_conf:
+            # A brief excursion to a harmonic between two identical
+            # pitches is usually an overtone taking over the old tracker.
+            # Only bridge a bounded blip, never a sustained octave leap.
+            left = right = i
+            while left > max(0, i - 8) and tone[left - 1] == note:
+                left -= 1
+            while right + 1 < min(len(tone), len(clarity), left + 9) and tone[right + 1] == note:
+                right += 1
+            if left and right - left < 8 and right + 1 < min(len(tone), len(clarity)):
+                prev = int(tone[left - 1])
+                if (TONE_LO <= prev < TONE_LO + TONE_N and abs(prev - note) == 12 and tone[right + 1] == prev
+                        and min(clarity[left - 1], clarity[right + 1]) >= 84):
+                    note = prev
+            f.lead_note, f.lead_conf = float(note), confidence
 
     @staticmethod
     def _recorded_frame(f, sg, t, tp, idx):

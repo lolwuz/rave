@@ -1,6 +1,6 @@
 #version 440
 // Light pass: the soft, glowing part of each look at reduced resolution, with feedback
-// (the previous light buffer) for haze, trails and the liquid warp.
+// (the previous light buffer) for recursive trails and material simulations.
 #include "common.glsl"
 #include "arena.glsl"
 #include "prism.glsl"
@@ -10,21 +10,30 @@
 #include "panels.glsl"
 #include "skyline.glsl"
 #include "hive.glsl"
+#include "afterimage.glsl"
+#include "galaxy.glsl"
+#include "ferrofluid.glsl"
+#include "horizon.glsl"
 
 void main() {
     int look = int(cfg.x + 0.5);
     vec3 c;
-    if (look == 0) c = rigLight(vUV);
+    float relief = 1.;
+    if (look == 0) c = mirageLight(vUV);
     else if (look == 1) c = panelRoom(vUV, false);
-    else if (look == 2) c = driveLight(vUV);
-    else if (look == 3) c = fluidLight(vUV);
-    else if (look == 4) c = silkCurtain(vUV, false);
-    else if (look == 5) c = deckLight(vUV);
-    else if (look == 6) c = cityScene(vUV, false);
-    else if (look == 7) c = honeyLight(vUV);
-    else if (look == 8) c = traceLight(vUV);
-    else if (look == 9) c = pyroLight(vUV);
-    else if (look == 10) c = arenaLight(vUV);
-    else c = prismLight(vUV);
-    fragColor = vec4(max(c, vec3(0.0)), 1.0);
+    else if (look == 2) c = undertowLight(vUV);
+    else if (look == 3) c = marbleLight(vUV, relief);
+    else if (look == 4) c = glitchField(vUV, false);
+    else if (look == 5) c = moireLight(vUV);
+    else if (look == 6) c = spectralScene(vUV, false);
+    else if (look == 7) c = cultureLight(vUV);
+    else if (look == 8) c = phaseLight(vUV);
+    else if (look == 9) c = scatterLight(vUV);
+    else if (look == 10) c = recursionLight(vUV, relief);
+    else if (look == 11) c = kaleidoLight(vUV);
+    else if (look == 12) c = afterLight(vUV);
+    else if (look == 13) c = swarmLight(vUV);
+    else if (look == 14) c = mercuryLight(vUV);
+    else c = horizonLight(vUV);
+    fragColor = vec4(max(c, vec3(0.0)), relief);
 }

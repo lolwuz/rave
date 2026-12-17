@@ -46,18 +46,22 @@ Item {
             options: K.looks
             current: S.vis_look
             tips: ({
-                "stage": "Moving lights converge on a rotating crystal above the stage",
+                "stage": "An aurora carries the melody across a lake",
                 "wall": "A wraparound room of LED tiles with 16 patterns",
-                "tunnel": "Bank through steel arches and curtains of light",
-                "liquid": "Twin currents spiral together as bass ripples through the ink",
-                "curtain": "Three banks of glass lamps ripple and shed light on the snare",
-                "floor": "Ride a glass highway through a valley of light",
-                "eq": "A night skyline shows frequency levels and peak lights",
-                "hive": "Hexagonal columns rise in waves on the beat",
-                "scope": "The live waveform leaves glowing trails of earlier notes",
-                "burst": "Kicks fire jets in pairs and snares open bursts overhead",
-                "arena": "A circular spectrum, moving beams and a mirrored floor  (−)",
-                "prism": "Seven triangular light frames with a kick chase  (=)"
+                "tunnel": "Ride a strand of melody through a spiralling current",
+                "liquid": "The tune paints a metallic stroke through swirling pigment",
+                "curtain": "Snares tear the melody into sliding, mirrored strips",
+                "floor": "Notes bend the ridges where waves of light overlap",
+                "eq": "The lead lights up a bank of 24 curved bars and their echoes",
+                "hive": "Notes spread through a translucent colony of cells",
+                "scope": "A single loop opens into a luminous knot as the music fills out",
+                "burst": "Notes bend the fault lines and drums scatter the fragments",
+                "arena": "Follow the tune along the ridges of a shifting fractal  (−)",
+                "prism": "Notes turn the mirrors as the bass opens the glass  (=)",
+                "afterimage": "One bright line carries the melody as the other layers fall away  (I)",
+                "nebula": "The tune braids a stream of particles and the bass scatters them  (N)",
+                "ferrofluid": "Fly towards a rising light across liquid chrome  (R)",
+                "horizon": "Sweep through banks of light above a reflective concert floor  (H)"
             })
             wrap: true
             Layout.fillWidth: true
@@ -156,7 +160,7 @@ Item {
             }
         }
         Caption {
-            text: "F11 or double-click for fullscreen  ·  Esc to leave  ·  ← → or 1–9, 0, −, = for looks  ·  W for wall patterns  ·  A for Auto  ·  M for song map"
+            text: "F11 or double-click for fullscreen  ·  Esc to leave  ·  ← → or 1–9, 0, −, =, I, N, R, H for looks  ·  W for wall patterns  ·  A for Auto  ·  M for song map"
             elide: Text.ElideRight
             Layout.fillWidth: true
         }

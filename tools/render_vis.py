@@ -1,7 +1,7 @@
 """Render the visualizer's looks to a picture, without music or the app.
 
     python tools/render_vis.py                       # every look -> vis.png
-    python tools/render_vis.py --looks scope,burst   # some looks
+    python tools/render_vis.py --looks phase,scatter # some looks
     python tools/render_vis.py --looks wall --wall all   # the light wall, a row for each of its patterns
     python tools/render_vis.py --top --genre rock    # with a truss strip, another style
     python tools/render_vis.py --check               # check picture detail and first-frame reactions
@@ -80,7 +80,7 @@ class Renderer:
         self.pipe.ensure(self.size)
         self.p_final = self.pipe.final_pipeline(self.rp)
 
-    def frame(self, now: float, look: int, grab: bool = False, title: float = 0.0, wall: int = 0):
+    def frame(self, now: float, look: int, grab: bool = False, title: float = 0.0, wall: int = 0, fade: float = 1.):
         r, sc = self.rhi, self.sc
         if r.beginFrame(sc) != QRhi.FrameOpResult.FrameOpSuccess:
             raise SystemExit("the GPU did not start a frame")
@@ -90,7 +90,7 @@ class Renderer:
             rb = QRhiReadbackResult()
             after = r.nextResourceUpdateBatch()
             after.readBackTexture(QRhiReadbackDescription(self.out), rb)
-        self.pipe.draw(cb, self.rt, self.p_final, now, 1.0 / FPS, look, title=title, after=after, wall=wall)
+        self.pipe.draw(cb, self.rt, self.p_final, now, 1.0 / FPS, look, title=title, after=after, wall=wall, fade=fade)
         cb.beginPass(sc.currentFrameRenderTarget(), QColor(0, 0, 0), QRhiDepthStencilClearValue(1.0, 0))
         cb.endPass()
         r.endFrame(sc)
@@ -127,20 +127,21 @@ def run_look(rd: Renderer, look: str, genre: str, n: int, top: bool, bpm: float,
     d.apply_learned(genre, 0.3, 0.2)
     g = GenreResult(genre=genre)
     g.source, g.updated = "learned", d.song_start + 1.0
-    state.set_style(d.pal.lut)
     rng = np.random.default_rng(3)
     shots = {}
     for i in range(int(song.end * FPS)):
         t = i / FPS
         f = song.at(t)
+        f.mapped_grid = f.learned   # exercise the same drum lead-ins as a synced song
         d.update(f, 1 / FPS, g, silent_look=False)
         img = d.render(f, 1 / FPS, dict(speed=1.0, pan=f.pan))
+        palette = d._current_palette()
         now = state.t0 + t
         u8 = lambda x: (np.clip(x, 0, 1) * 255).astype(np.uint8)
         state.push(now, u8(img), u8(d.top_frame) if d.top_frame is not None else None, f, d.hit, dict(
-            role=d.role, lift=d.lift, calm=d.calm or not d.profile().hits, seed=d.theme.seed,
+            role=d.role, lift=d.lift, calm=d.calm or not d.profile().hits, song_calm=d.calm, seed=d.theme.seed,
             genre=genre, title=d.song_title, scene="Render scene", build=d.build, breath=d.breath, impact=d.impact,
-            roles=d._current_palette().roles, wave=wave(t, f, rng)))
+            roles=palette.roles, lut=palette.lut, wave=wave(t, f, rng)))
         if wall is None:
             patterns.run(state, now)
         else:
@@ -195,6 +196,190 @@ def check_attacks(rd: Renderer, looks: list[str]):
     print(f"first-frame kick, snare and note checks passed for {len(looks)} looks")
 
 
+def check_frequency_detail(rd: Renderer, looks: list[str]):
+    """Move notes within each register, preserving volume, drum and attack cues.
+
+    A global flash or zoom would give identical pictures. Measure how much
+    of the image actually changes when different frequency bands sound.
+    """
+    pal = PALETTES["neon"]
+    leds = np.full((60, 3), 92, np.uint8)
+    show = dict(role="chorus", seed=772, roles=pal.roles)
+    reference = {}
+    abstract = [key for key in looks if key != "wall"]
+    if not abstract:
+        return
+    for take, active in enumerate(([1, 2, 8, 9, 17, 18], [4, 5, 13, 14, 21, 22])):
+        st = VisState()
+        st.t0 = 0.
+        st.set_style(pal.lut)
+        bands = np.full(24, .12, np.float32)
+        for i in range(60):
+            if i == 51:
+                bands[active] = .94
+            f = Features(silent=False, volume=.42, bass=.41, mid=.23, treble=.22,
+                         bands=bands, bands_fast=bands, kick=i == 51, kick_strength=.8, snare=i == 51)
+            st.push(1. + i / FPS, leds, None, f, 0., show)
+        rd.use(st)
+        for key in abstract:
+            look = LOOK_KEYS.index(key)
+            for _ in range(4):
+                rd.frame(2., look)
+            shot = rd.frame(2., look, grab=True)
+            if not take:
+                reference[key] = shot.astype(np.int16)
+                continue
+            diff = np.abs(shot - reference[key]).max(axis=2)
+            changed = (diff > 8).mean()
+            print(f"{dict(LOOKS)[key]:20} frequency response {changed:.1%} of picture")
+            if changed < .01:
+                raise RuntimeError(f"{key} lost its response to individual frequencies")
+
+
+def check_melody(rd: Renderer, looks: list[str]):
+    """Transpose a sustained note with all camera, timing and drum cues frozen."""
+    pal = PALETTES["neon"]
+    leds = np.full((60, 3), 101, np.uint8)
+    bands = np.linspace(.59, .25, 24, dtype=np.float32)
+    reference = {}
+    for pitch in (59, 79):
+        state = VisState()
+        state.t0 = 0.
+        state.set_style(pal.lut)
+        f = Features(silent=False, volume=.42, bass=.41, mid=.42, treble=.22,
+                     lead_note=pitch, lead_conf=.87, bands=bands, bands_fast=bands)
+        for i in range(96):
+            state.push(1. + i / FPS, leds, None, f, 0., dict(role="verse", seed=201, roles=pal.roles))
+        # A change in the shared camera bank alone should never pass.
+        state.score.bank = 0.
+        rd.use(state)
+        for key in looks:
+            look = LOOK_KEYS.index(key)
+            for _ in range(8):
+                rd.frame(state.fed, look)
+            shot = rd.frame(state.fed, look, grab=True)
+            if key not in reference:
+                reference[key] = shot.astype(np.int16)
+                continue
+            diff = np.abs(shot - reference[key]).max(axis=2)
+            changed = (diff > 8).mean()
+            print(f"{dict(LOOKS)[key]:20} lead response {changed:.1%} of picture")
+            if key == "wall":
+                if diff.max() > 1:
+                    raise RuntimeError("lead tracking changed the light wall")
+            elif changed < .005:
+                raise RuntimeError(f"{key} lost its response to the lead note")
+
+
+def check_palette(rd: Renderer, looks: list[str]):
+    """Keep the geometry and timing identical. Only change the song colours.
+
+    On lit, chromatic surfaces Fire should be warmer than blue, Ocean
+    cooler than red. Also check a neutral show for embedded colour wheels,
+    channel swaps and fixed tints. Leave room for neutral specular light.
+    """
+    from wled_audio.palettes import Palette
+
+    schemes = (PALETTES["fire"], PALETTES["ocean"], Palette("silver", ["#222222", "#eeeeee"]))
+    x = np.linspace(0, 1, 96)
+    for scheme in schemes:
+        leds = np.uint8(255 * scheme(x) * (.43 + .4 * np.cos(x * 6) ** 2)[:, None])
+        state = VisState()
+        state.t0 = 0.
+        show = dict(role="chorus", seed=711, genre="rock", lut=scheme.lut, roles=scheme.roles)
+        for i in range(110):
+            bands = (.45 + .23 * np.sin(np.arange(24) * .95 + i * .09)).astype(np.float32)
+            f = Features(silent=False, level_db=-20., volume=.54, bass=.58, mid=.46, treble=.38,
+                         lead_note=65, lead_conf=.78, bands=bands, bands_fast=bands,
+                         beat_count=i // 30, beat_phase=i % 30 / 30, beat_lock=True, beat_conf=.9,
+                         kick=i % 30 == 15, kick_strength=.74, snare=i == 88, beat=i % 30 == 0, intensity=.55)
+            state.push(1 + i / FPS, leds, None, f, 0., show)
+        rd.use(state)
+        for key in looks:
+            look = LOOK_KEYS.index(key)
+            for _ in range(20):
+                rd.frame(state.fed, look)
+            rgb = rd.frame(state.fed, look, grab=True).astype(np.int16)
+            lit = rgb.max(axis=2) > 54
+            spread = np.ptp(rgb, axis=2)
+            if not lit.any():
+                raise RuntimeError(f"{key} lost the lit parts of {scheme.name}")
+            if scheme.name == "silver":
+                if np.percentile(spread[lit], 95) > 10:
+                    raise RuntimeError(f"{key} added its own colours to a neutral song")
+            else:
+                colour = lit & (spread > 18)
+                red = rgb[:, :, 0] - rgb[:, :, 2]
+                matched = red > 0 if scheme.name == "fire" else red < 0
+                if colour.mean() < .015 or matched[colour].mean() < .86:
+                    raise RuntimeError(f"{key} lost the {scheme.name} palette")
+    print(f"Fire, Ocean and monochrome checks passed for {len(looks)} looks")
+
+
+def check_travel(rd: Renderer, looks: list[str]):
+    """Freeze time, spectrum, hit envelopes and palettes. Move only the camera."""
+    st = VisState()
+    st.t0 = 0.
+    pal = PALETTES["neon"]
+    st.set_style(pal.lut)
+    leds = np.full((60, 3), 110, np.uint8)
+    for i in range(90):
+        bands = (.46 + .25 * np.sin(.79 * np.arange(24) + .11 * i)).astype(np.float32)
+        f = Features(silent=False, volume=.53, bass=.5, mid=.42, treble=.31,
+                     bands=bands, bands_fast=bands, kick=i % 30 == 26, snare=i == 83)
+        st.push(1. + i / FPS, leds, None, f, 0., dict(role="chorus", seed=673, roles=pal.roles))
+    rd.use(st)
+    for key in looks:
+        look = LOOK_KEYS.index(key)
+        shots = []
+        for distance in (.17, 1.53):
+            st.motion_id += 1
+            st.camera.distance = distance
+            for _ in range(5):
+                rd.frame(st.fed, look)
+            shots.append(rd.frame(st.fed, look, grab=True).astype(np.int16))
+        diff = np.abs(shots[1] - shots[0]).max(axis=2)
+        if key == "wall":
+            if diff.max() > 1:
+                raise RuntimeError("the camera moved the light wall")
+        elif (diff > 8).mean() < .01:
+            raise RuntimeError(f"{key} lost its response to camera position")
+    print(f"camera movement checks passed for {len(looks)} looks")
+
+
+def check_history(rd: Renderer, looks: list[str]):
+    """Freeze the clock and the audio. Only persistent GPU state should move."""
+    for key in ("liquid", "hive", "afterimage", "nebula", "ferrofluid"):
+        if key not in looks:
+            continue
+        st = VisState()
+        st.t0 = 0.
+        pal = PALETTES["neon"]
+        st.set_style(pal.lut)
+        st.push(1., np.full((60, 3), 110, np.uint8), None,
+                Features(silent=False, kick=True, kick_strength=.8, snare=True), 0.,
+                dict(role="chorus", seed=41, roles=pal.roles))
+        rd.use(st)
+        look = LOOK_KEYS.index(key)
+        first = rd.frame(1., look, grab=True)
+        for _ in range(10):
+            rd.frame(1., look)
+        later = rd.frame(1., look, grab=True)
+        if np.abs(first.astype(float) - later).mean() < .2:
+            raise RuntimeError(f"{key} lost its history")
+        # A seek resets the feedback texture or the particle simulation.
+        st.motion_id += 1
+        again = rd.frame(1., look, grab=True)
+        if np.abs(first.astype(float) - again).mean() > .1:
+            raise RuntimeError(f"{key} retained old motion across a seek")
+        for other in (LOOK_KEYS.index("scope"), look):
+            for fade in (0., .5, 1.):
+                shot = rd.frame(1., other, grab=True, fade=fade)
+                if shot.std() < 3.:
+                    raise RuntimeError(f"{key} went blank during a dissolve")
+        print(f"{key} history, reset and dissolve checks passed")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--looks", default=",".join(LOOK_KEYS))
@@ -207,18 +392,31 @@ if __name__ == "__main__":
     ap.add_argument("--size", default="480x270")
     ap.add_argument("--out", default="vis.png")
     a = ap.parse_args()
+    aliases = {name.casefold(): key for key, name in LOOKS}
+    aliases.update(moire="floor")
+    requested = [name.strip().casefold() for name in a.looks.split(",")]
+    looks = [aliases.get(name, name) for name in requested]
+    for look in looks:
+        if look not in LOOK_KEYS:
+            ap.error(f"unknown look {look!r}, choose from " + ", ".join(name for _, name in LOOKS))
     w, h = (int(v) for v in a.size.split("x"))
     rd = Renderer(w, h)
     rows = []
     jobs = []
-    for look in a.looks.split(","):
+    for look in looks:
         if look == "wall" and a.wall:
             jobs += [(look, WALL_KEYS.index(k), "Wall: " + dict(WALLS)[k].lower())
                      for k in (WALL_KEYS if a.wall == "all" else a.wall.split(","))]
         else:
             jobs.append((look, None, dict(LOOKS)[look]))
     if a.check:
-        check_attacks(rd, list(dict.fromkeys(look for look, _, _ in jobs)))
+        looks = list(dict.fromkeys(look for look, _, _ in jobs))
+        check_attacks(rd, looks)
+        check_frequency_detail(rd, looks)
+        check_melody(rd, looks)
+        check_palette(rd, looks)
+        check_travel(rd, looks)
+        check_history(rd, looks)
     for look, wall, name in jobs:
         t = time.time()
         shots = run_look(rd, look, a.genre, a.leds, a.top, a.bpm, wall, check=a.check)

@@ -10,29 +10,44 @@
 #include "panels.glsl"
 #include "skyline.glsl"
 #include "hive.glsl"
+#include "afterimage.glsl"
+#include "galaxy.glsl"
+#include "ferrofluid.glsl"
+#include "horizon.glsl"
 
 void main() {
     vec2 uv = vUV;
     int look = int(cfg.x + 0.5);
-    vec3 base = texture(prevTex, fbUV(uv)).rgb;
+    vec4 light = texture(prevTex, fbUV(uv));
+    vec3 base = light.rgb;
     vec3 c;
-    if (look == 0) c = rigSharp(uv, base);
+    if (look == 0) c = mirageSharp(uv, base);
     else if (look == 1) c = panelRoom(uv, true) + base * 0.23;
-    else if (look == 2) c = driveSharp(uv, base);
-    else if (look == 3) c = fluidSharp(uv, base);
-    else if (look == 4) c = silkCurtain(uv, true) + base;
-    else if (look == 5) c = deckSharp(uv, base);
-    else if (look == 6) c = cityScene(uv, true) + base;
-    else if (look == 7) c = honeySharp(uv, base);
-    else if (look == 8) c = traceSharp(uv, base);
-    else if (look == 9) c = pyroSharp(uv, base);
-    else if (look == 10) c = base + arenaSharp(uv);
-    else c = base + prismSharp(uv);
-    if ((look == 0 || look == 10 || look == 11) && uv.y > 0.24) c += dust(uv, base);
-    c += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.045;  // blinder: the whole room lights up a bit
-    // Let the new rig open from the centre. Both looks are live and the
-    // blend is in linear light, before bloom, the title and tone mapping.
-    float iris = 0.38 * length((uv - 0.5) * vec2(1.0, 0.8));
-    float weight = smoothstep(iris, iris + 0.76, fx.y);
+    else if (look == 2) c = undertowSharp(uv, base);
+    else if (look == 3) c = marbleSharp(uv, base);
+    else if (look == 4) c = glitchField(uv, true) + base * .33;
+    else if (look == 5) c = moireSharp(uv, base);
+    else if (look == 6) c = spectralScene(uv, true) + base;
+    else if (look == 7) c = cultureSharp(uv, base);
+    else if (look == 8) c = phaseSharp(uv, base);
+    else if (look == 9) c = scatterSharp(uv, base);
+    else if (look == 10) c = recursionSharp(uv, light);
+    else if (look == 11) c = kaleidoSharp(uv, base);
+    else if (look == 12) c = afterSharp(uv, base);
+    else if (look == 13) c = swarmSharp(uv, base);
+    else if (look == 14) c = mercurySharp(uv, base);
+    else c = horizonSharp(uv, base);
+    if (look == 1) c += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.045;
+    // Keep dark gaps between strands as layers overlap in the feedback.
+    // Apply this before the dissolve so the wall keeps its own transfer.
+    else c *= smoothstep(vec3(.0), vec3(.12), c) * .63 + .37;
+    // Let bright folds of the incoming image bleed through ahead of the
+    // shadows. Both looks continue to evolve throughout a dissolve.
+    float weight = 1.;
+    if (fx.y < 1.) {
+        float ink = fbm(plane(uv) * 3. + fx.z * 31. + drift.y * .05);
+        float start = .46 * clamp(ink - .23 * smoothstep(.01, .46, luma(c)), 0., 1.);
+        weight = smoothstep(start, start + .54, fx.y);
+    }
     fragColor = vec4(max(c, vec3(0.0)), fx.y >= 1.0 ? 1.0 : weight);
 }

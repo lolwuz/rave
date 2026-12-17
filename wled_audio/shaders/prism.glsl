@@ -1,150 +1,205 @@
-// Prism. Seven suspended trusses viewed through a moving camera. Each
-// portal, the shafts above it and its reflection share one perspective.
-const float PLINTH = 0.208;
-const float VANISH = 0.387;
-vec2 prismPoint(vec2 uv) {
-    vec2 p = vec2((uv.x - 0.5) * aspect(), uv.y);
-    if (p.y < PLINTH) {
-        float z = PLINTH - p.y;
-        float ripple = vnoise(p * vec2(45.0, 330.0) + vec2(0.0, tm.x)) - 0.5;
-        p.x += ripple * (0.008 + 0.14 * z);
-        p.y = PLINTH + z * (1.72 + 0.54 * ripple);
-    }
-    return p;
-}
-float prismFloor(vec2 uv) {
-    if (uv.y >= PLINTH) return 1.0;
-    float grain = hash12(floor(uv * vec2(180.0, 670.0)));
-    return (0.19 + 0.29 * grain) * exp((uv.y - PLINTH) * 6.0);
-}
-vec2 vanishingPoint() {
-    float ph = barPhase() * 0.125 + fx.z * 6.28;
-    float drift = (1.0 - song.z) * (0.46 + 0.54 * level());
-    return vec2((0.115 * sin(ph) + 0.06 * fx.x) * drift, VANISH + 0.045 * cos(ph) * drift);
-}
-float portalScale(float i) {
-    // The front stays planted as bass pushes the inner frames forward.
-    return min(1.0, aspect() * 0.80) / (1.0 + i * (0.36 - 0.063 * thump() + 0.23 * song.z) + 0.055 * i * i);
-}
-vec2 prismProjection(vec2 p, vec2 vp, float s) {
-    // All depth planes converge to vp. The closest frame stays on its marks.
-    return p - mix(vp, vec2(0.0, VANISH), s);
-}
-vec3 prismLight(vec2 uv) {
-    vec2 p = prismPoint(uv);
-    vec2 vp = vanishingPoint();
-    vec2 q = p - vp;
-    float a = atan(q.y, q.x);
-    float r = length(q);
-    float ph = barPhase();
-    float fog = fbm(p * vec2(3.0, 5.2) + vec2(0.08, -0.18) * tm.x);
-    float rig = smoothstep(0.26, 0.95, level() + 0.17 * song.y + 0.39 * song.z + cue.x);
-    vec3 fill = lamp(avg.rgb, fillCol.rgb) + fillCol.rgb * music() * 0.28;
-    vec3 key = lamp(led(0.5), keyCol.rgb) + keyCol.rgb * music() * 0.30;
-    // Backlit haze, broken into rays by rotating shutters. The centre
-    // stays narrow during the build so the reveal has room to spread.
-    float spread = 0.065 + (0.36 * rig + 0.28 * note()) * (1.0 - song.z) + 0.22 * cue.x;
-    float shafts = pow(0.5 + 0.5 * cos(a * 24.0 + ph * 0.5 + 1.8 * sin(a * 5.0)), 8.0);
-    vec3 c = mix(fill, key, smoothstep(-0.2, 0.3, q.y)) * exp(-r * 3.8)
-           * (0.16 + spread * shafts * (0.7 + 0.9 * kickEnv()));
-    float s = portalScale(0.0);
-    float x = abs(p.x);
-    float side = sign(p.x);
-    float y = p.y - PLINTH;
-    // Paired fixtures on the wings split into a fan and fold back to the apex.
-    for (int j = 0; j < 6; j++) {
-        float fi = float(j) / 5.0;
-        float start = min(aspect() * 0.486, 0.56 * s + 0.27 * fi);
-        float aim = -0.64 + 0.38 * sin(ph * 0.25 + 3.0 * fi + fx.z * 6.28)
-                    + (fi - 0.5) * (1.19 * rig + 0.68 * snareEnv() + 0.24 * note());
-        float slope = mix(aim, -start / (VANISH + 0.485 * s - PLINTH), song.z);
-        float d = x - start - y * slope;
-        float width = 0.003 + y * (0.014 + 0.026 * fi);
-        float sweep = 0.50 + 0.50 * cos(2.0 * ph - fi * 4.5);
-        float on = (0.30 + sweep * 0.70) * ((j % 2 == 0) ? 0.90 + 0.54 * thump() : rig + 0.72 * strike());
-        vec3 lampC = lamp(led(0.50 + side * start / aspect()), mix(fillCol.rgb, accCol.rgb, fi));
-        c += lampC * on * (bell(d, width) + 0.15 * bell(d, 3.0 * width))
-           * exp(-1.5 * y) * (0.42 + 0.8 * rig + 0.47 * kickEnv() + cue.x);
-    }
-    c *= (0.26 + 2.3 * fog * fog);
-    vec3 sun = mix(accCol.rgb, vec3(1.0), 0.54);
-    c += music() * sun * (bell(r, 0.028) + 0.36 * bell(r, 0.093))
-         * (0.16 + 0.58 * song.z + 0.72 * cue.x + 0.43 * kickEnv());
-    c += ledSoft(uv.x, 0.035) * bell(y, 0.07) * (0.24 + 0.25 * fog);
-    return c * prismFloor(uv);
+// Kaleido. Interpolate two periodic mirror systems instead of changing
+// the number of sectors in steps. Each fold inherits the warped seams
+// of the previous one, like differently coloured layers of blown glass.
+vec2 kaleidoGlass(vec2 p) {
+    float spin = .094 * drift.x + fx.z * 6.28 + .39 * motif.z;
+    float r = length(p);
+    float a = atan(p.y, p.x + 0.000001) + spin;
+    a += (.092 + .17 * song.z) * sin(3.5 * r - .34 * drift.y);
+    // Keep a recognisable mirror arrangement for each phrase. A reprise
+    // opens a second tier of smaller reflections in the same orientation.
+    float facets = smoothstep(.14, .91, motif.x + .21 * motif.y + .17 * sin(.35 * drift.y));
+    float b = mix(cos(4.0 * a), cos(7.0 * a), facets);
+    float wedge = acos(clamp(b, -1.0, 1.0)) * mix(0.25, 0.143, facets);
+    vec2 q = r * vec2(cos(wedge), sin(wedge));
+    q *= 2.42 + 0.66 * flex.w - 0.23 * flex.x - 0.16 * cue.x;
+    return q + .027 * sin(5.3 * q.yx + vec2(drift.y, drift.x));
 }
 
-vec3 prismSharp(vec2 uv) {
-    vec2 p = prismPoint(uv);
-    vec2 vp = vanishingPoint();
-    float ph = barPhase();
-    float aa = max(0.00055, 0.85 / res.y);
-    float lift = clamp(0.32 + 0.56 * level() + 0.18 * song.y, 0.0, 1.0);
-    vec3 ice = mix(accCol.rgb, vec3(1.0), 0.46);
-    vec3 c = vec3(0.0);
-    // Each frame has three LED faces, with dark housings and two lines
-    // of chasing lights. On a kick the light runs from the back to the front.
-    for (int i = 6; i >= 0; --i) {
+// Fly through a succession of staggered sheets. Each is tied to a
+// world depth, so reversing reveals the same folds in reverse order.
+// XY stores the point on the warped glass. Z is the signed distance
+// from its opening, and W is its coverage in front of the next sheet.
+vec4 kaleidoLayer(vec2 p, float layer, float distanceZ) {
+    float angle = layer * 1.813 + 6.28 * fx.z;
+    vec2 centre = 0.07 * vec2(sin(angle), cos(1.34 * angle));
+    vec2 eye = vec2(0.083 * cos(travel.x * 0.69), 0.047 * travel.w + .091 * leadAt(.0));
+    vec2 local = (p - eye) * distanceZ * 0.86 - centre;
+    vec2 q = kaleidoGlass(spin2(angle) * local);
+    float scallop = .09 * sin(q.y * 8.0 + angle) + .065 * cos(q.x * 6.5 + drift.y);
+    // An interval travels from the nearest bevel to the deepest pane.
+    float pitch = leadAt(.46 * distanceZ);
+    // Catch the live edge immediately, with the pane itself turning
+    // through the interval. Keep the fine facets stable on short trills.
+    float turn = .31 * pitch + .23 * leadAt(.46 * distanceZ + .14);
+    q = spin2(turn) * q;
+    float aperture = .43 + .19 * motif.w + .09 * travel.z - .093 * arrange.w;
+    float opening = length(q) + scallop - aperture - .14 * arrange.y;
+    float nearEdge = smoothstep(-0.035, 0.035, opening);
+    float farSheet = smoothstep(1.14, 2.0, distanceZ);
+    float cover = mix(nearEdge, 1.0, farSheet);
+    cover *= smoothstep(0.08, 0.44, distanceZ) * (1.0 - smoothstep(2.46, 3.0, distanceZ));
+    return vec4(q, opening, cover);
+}
+
+vec3 kaleidoPane(vec2 q, float layer) {
+    float t = drift.w * .34 + 1.736 * layer;
+    vec2 facet = q;
+    float thickness = 0.57 * q.x + 0.33 * q.y;
+    float joint = 1.0;
+    float flare = 0.0;
+    // Curved folds at progressively finer scales. Bass turns the first
+    // pair of mirrors. Treble brings out the small seams at the end.
+    for (int i = 0; i < 3; ++i) {
         float k = float(i);
-        float s = portalScale(k);
-        vec2 q = prismProjection(p, vp, s);
-        // Roll the trusses independently around their suspension points.
-        float roll = sin(ph * 0.25 - k * 0.68) * (0.09 + 0.20 * song.z + 0.15 * cue.x) * k / 6.0;
-        q = mat2(cos(roll), -sin(roll), sin(roll), cos(roll)) * q;
-        float side = sign(q.x);
-        q.x = abs(q.x);
-        vec2 edge = vec2(0.56, -0.64);
-        vec2 v = q - vec2(0.0, 0.485 * s);
-        float along = clamp(dot(v, edge) / dot(edge, edge), 0.0, s);
-        float diagonal = length(v - edge * along);
-        float foot = length(q - vec2(min(q.x, 0.56 * s), -0.155 * s));
-        float a = diagonal < foot ? along / s : 1.0 + (1.0 - q.x / (0.56 * s)) * 0.66;
-        float d = min(diagonal, foot);
-        float width = 0.0085 * s + aa * 0.65;
-        float u = a * 0.60;
-        float lampX = 0.5 + side * u * 0.5;
-        float band = bandAt(clamp(1.0 - u, 0.0, 1.0));
-        float front = bell(1.0 - k / 6.0 - ages.x * 2.55 / tscale(), 0.21) * rhythm.y;
-        float chase = 0.5 + 0.5 * cos(ph - k * 0.89 - u * 6.28);
-        float run = bell(fract(u + k / 7.0 - bpos() * 0.25) - 0.5, 0.12);
-        // The build lights the inner frames in sequence, then the whole
-        // structure opens outward on the first beat of the drop.
-        float build = song.z * bell(k / 6.0 - song.z, 0.27);
-        float pulse = 0.80 * front + 0.76 * run + 0.26 * band + 0.93 * cue.x + build;
-        pulse += 0.48 * strike() * chase + 0.48 * note() * (1.0 - s) + 0.24 * thump();
-        vec3 hue = mix(keyCol.rgb, fillCol.rgb, 0.5 + 0.5 * cos(k * 1.52 + u * PI));
-        vec3 col = lamp(led(lampX), hue) + hue * music() * 0.31;
-        float cell = abs(fract(a * 42.0) - 0.5);
-        float facets = mix(1.0, smoothstep(0.06, 0.16, cell), smoothstep(0.05, 0.24, s));
-        float edgeLight = bell(d - width, aa + s * 0.0015);
-        float shine = (0.13 + 0.22 * chase + pulse) * (0.25 + 0.75 * s) * lift;
-        c *= smoothstep(width, width + aa, d);
-        c += col * shine * (0.16 * bell(d, width * 2.3) + 1.35 * facets * bell(d, width * 0.64));
-        c += music() * mix(hue, ice, 0.15 + 0.60 * front + 0.20 * run) * edgeLight * shine;
+        float tilt = 0.78 + 0.36 * sin(t + 1.76 * k + motif.x) + 0.068 * flex.y;
+        vec2 shift = vec2(0.51 + 0.19 * cos(drift.x * 0.72 + k), 0.23 + 0.14 * sin(t - k));
+        q = abs(spin2(tilt) * (q - shift));
+        q += sin(q.yx * 3.4 + t) * .029;
+        float seam = abs(q.y + 0.07 * sin(q.x * 5.3 + k));
+        joint = min(joint, seam);
+        thickness += (0.21 / (1.0 + k)) * cos(4.1 * q.x - 3.7 * q.y + drift.z * 0.48);
+        flare += bell(seam - 0.066, 0.024) * (0.15 + 0.065 * k * snapLight());
+        q *= 1.52;
     }
-    // Side towers follow the high end of the spectrum. The centre stays
-    // clear and the runway below is a perspective projection onto the floor.
-    float x = abs(p.x);
-    float w = x - 0.57 * portalScale(0.0);
-    float h = p.y - PLINTH;
-    if (w > 0.0) {
-        float lane = w * 18.0;
-        float v = fract(floor(lane) * 0.129 + 0.32);
-        float panel = 0.1 + 0.4 * w + 0.24 * bandAt(v) + 0.21 * level();
-        float dots = smoothstep(0.08, 0.22, abs(fract(h * 73.0) - 0.5));
-        float bar = bell(fract(lane) - 0.5, 0.21) * (1.0 - smoothstep(panel, panel + aa, h));
-        c += lamp(led(uv.x), fillCol.rgb) * bar * dots * (0.23 + 0.33 * snareEnv() + 0.40 * v);
-        c += ice * music() * bell(h - panel, 0.004) * bar * (0.22 + hatEnv());
+    float hue = .42 * thickness + .061 * sin(t) + .16 * layer;
+    float light = 0.5 + 0.5 * sin(q.x * 4.3 + q.y * 1.5 + t);
+    float shade = smoothstep(.16, .83, light);
+    // Let the folded panes fall back into shadow between the hot seams.
+    float depth = smoothstep(0.018, 0.21, joint);
+    vec3 pane = dye(hue) * (.009 + .38 * shade * shade + .19 * note() * shade);
+    // Broader cut-glass planes reflect a single moving softbox. Each
+    // seam breaks the reflection before the next plane picks it up.
+    float sweep = facet.x * .64 - facet.y * .78 + q.x * .23 - q.y * .22;
+    float reflection = bell(sweep - .61 - .35 * sin(t + motif.x * 6.28), .086);
+    float shadow = smoothstep(.16, .63, facet.x + .21 * facet.y);
+    pane *= (.19 + .52 * depth) * shadow;
+    pane += glintColour(dye(hue)) * reflection * shadow * (.16 + .49 * timbre.x + .4 * note());
+    vec3 bevel = dye(hue + 0.29) * (flare + 0.51 * bell(joint - 0.034, 0.018));
+    float body = mix(1., arrange.x, music());
+    return (pane * (.25 + .75 * body) + bevel * (.24 + .48 * body) * shadow) * smoothstep(.0, .026, joint);
+}
+
+vec3 kaleidoLight(vec2 uv) {
+    vec2 p = plane(uv);
+    vec3 c = vec3(0.0);
+    float distanceZ = 2.5;
+    for (int i = 3; i >= 1; --i) {
+        float layer = floor(travel.x) + float(i);
+        float z = float(i) - fract(travel.x);
+        vec4 glass = kaleidoLayer(p, layer, z);
+        if (glass.w > 0.001) {
+            vec3 local = kaleidoPane(glass.xy, layer);
+            float shade = 1.0 - 0.68 * bell(glass.z - 0.08, 0.08);
+            c = mix(c, local * shade * (1.28 - 0.21 * z), glass.w);
+            distanceZ = mix(distanceZ, z, glass.w);
+        }
     }
-    c *= prismFloor(uv);
-    if (uv.y < PLINTH) {
-        float z = 1.0 - uv.y / PLINTH;
-        float lane = x / (1.0 + 1.8 * z);
-        float flash = bell(z - ages.y * 2.4 / tscale(), 0.21);
-        float rail = bell(lane - 0.171, aa + 0.002) + 0.44 * bell(lane - 0.195, aa + 0.0015);
-        float path = smoothstep(0.36, 0.48, abs(fract(z * 11.0 / (1.0 + z)) - 0.5));
-        c += lamp(led(uv.x), accCol.rgb) * (rail * 0.56 + path * bell(lane - 0.15, 0.055) * 0.28)
-           * (0.38 + flash + 0.37 * cue.x);
+    float dt = min(0.05, tm.y);
+    vec2 back = spin2(dt * (0.16 + 0.22 * note())) * p;
+    float delta = dt * travel.y;
+    back *= distanceZ / max(0.12, distanceZ + delta);
+    vec3 old = echoAt(0.5 + back / vec2(aspect(), 1.0), 5.6);
+    // Retain a caustic when the mirrors turn, but let dark glass occlude
+    // it instead of accumulating a uniformly bright layer under the cuts.
+    vec3 paneLight = c * (.65 + .25 * level() + .16 * thump() + .21 * cue.x);
+    return max(old * exp(-dt * (3.4 + 3.7 * travel.z)), paneLight);
+}
+
+// Slivers of raised glass grow from a curved seam inside each folded
+// sector. Each has a tapered point and two differently refracting faces.
+// The first face rises with its band. A loose cap falls with the peak.
+vec3 kaleidoCut(vec2 uv, vec2 q, vec3 pane) {
+    float strip = 8.6 * q.x + 0.74 * q.y + 0.84 * sin(q.y * 4.3 + 0.53 * drift.y);
+    float index = floor(strip);
+    float x = fract(strip) - 0.5;
+    float band = mod(index * 5.0, 24.0);
+    vec3 v = voice(band / 23.0);
+    float pitch = pitchAt(int(mod(band, 12.0)));
+    float seed = hash12(vec2(index, floor(fx.z * 1024.0)));
+    float root = q.x * 0.16 + 0.073 * sin(3.2 * q.x - 0.48 * drift.x) - 0.02;
+    float y = (q.y - root) / (0.23 + 0.12 * q.x);
+    float rise = y + 0.12 * (seed - 0.5);
+    float lift = 0.084 + 0.72 * v.x + 0.11 * v.z + 0.08 * pitch + .16 * arrange.z;
+    float peak = max(lift, 0.084 + 0.72 * v.y + 0.08 * pitch);
+    float across = abs(x + 0.045 * rise);
+    float side = 0.39 - 0.14 * rise - across;
+    float cap = lift - rise - 0.51 * across;
+    float foot = rise + 0.13 - 0.39 * across;
+    float sd = min(min(side, cap), foot);
+    float aa = clamp(0.56 * (fwidth(strip) + 2.4 * fwidth(y)), 0.007, 0.24);
+    float zone = smoothstep(0.19, 0.52, q.x) * (1.0 - smoothstep(0.09, 0.23, aa));
+    zone *= smoothstep(0.18, 0.71, 0.69 + 0.26 * cos(4.3 * q.x - 0.63 * drift.x) + 0.56 * v.z);
+    float mask = smoothstep(-aa, aa, sd);
+    float shadow = smoothstep(-0.21 - aa, -aa, sd);
+    float ridge = bell(x + 0.067, 0.014 + aa) * (0.014 / (0.014 + aa));
+    float bevel = bell(sd - 0.028, 0.026 + aa) * (0.026 / (0.026 + aa));
+    float tip = smoothstep(-aa, aa, 0.093 - abs(peak - rise + 0.105) - 0.34 * across);
+
+    // Displace the image beneath the two faces in opposite directions.
+    // The bright edge travels with the cap. The dark edge cuts into the
+    // moving pattern below, even when two adjacent shards rise together.
+    vec2 g = vec2(dFdx(strip), dFdy(strip));
+    g.y *= hist.w > 0.5 ? 1.0 : -1.0;
+    float face = smoothstep(-aa, aa, x + 0.067);
+    vec2 refraction = g / max(length(g), 0.00001) / vec2(aspect(), 1.0);
+    refraction *= (face - 0.5) * (0.026 + 0.089 * lift);
+    vec3 under = textureLod(prevTex, fbUV(uv + refraction), 0.0).rgb;
+    vec3 pigment = dye(0.31 * q.x + 0.15 * seed + 0.056 * drift.w);
+    vec3 cut = glintColour(pigment);
+    float aimLight = 0.5 + 0.5 * sin(2.1 * drift.y - index * 0.91);
+    float reflection = mix(aimLight, 1.0 - aimLight, face);
+    vec3 glass = under * (0.035 + 0.98 * reflection * reflection) + pigment * (0.036 + 0.43 * v.x) * reflection;
+    glass += cut * (0.23 + 0.88 * v.z + 0.38 * note()) * ridge;
+    glass += pigment * (0.12 + 0.51 * v.x + 0.51 * v.z) * bell(cap, 0.094);
+    vec3 c = mix(pane * (1.0 - 0.87 * shadow), glass, mask);
+    c += cut * bevel * (0.17 + 0.45 * reflection + 0.33 * v.z);
+    c += cut * tip * (0.065 + 0.54 * v.y + 0.99 * v.z);
+    return mix(pane, c, zone);
+}
+
+vec3 kaleidoTrace(vec2 uv, vec3 base, vec4 glass, float z) {
+    // Smooth hairline refractions inside the larger facets.
+    vec2 q = glass.xy;
+    vec2 u = abs(spin2(0.48 * sin(drift.z * 0.38)) * (q - 0.36));
+    float caustic = 8.6 * u.y + 1.5 * cos(5.7 * u.x - drift.y) + 0.24 * drift.z;
+    caustic += 0.30 * sin(27.4 * u.x + 11.6 * u.y + drift.x);
+    float width = fwidth(caustic);
+    float d = abs(fract(caustic) - 0.5);
+    float hair = bell(d, 0.026 + width) * (0.026 / (0.026 + width));
+    float split = bell(d - 0.109, 0.059 + width) * (0.059 / (0.059 + width));
+    vec3 edge = dye(0.32 * q.x + 0.043 * drift.z);
+    vec3 sparkle = glintColour(edge);
+    // Larger shadows recur across the finer cuts. Tilt one set of
+    // mirrors into the light while the adjacent glass turns away.
+    float relief = 0.5 + 0.5 * sin(7.5 * q.y + 3.1 * q.x + 0.47 * drift.x + 0.36 * cos(caustic));
+    vec3 pane = base * (.34 + .52 * smoothstep(.03, .28, d)) * (0.23 + 0.86 * relief)
+              + (sparkle * hair + edge * .24 * split) * (.10 + .5 * snapLight() + .31 * note());
+    float aa = fwidth(glass.z);
+    float rim = bell(glass.z - 0.044, 0.013 + aa);
+    float reveal = 1.0 - smoothstep(1.1, 2.0, z);
+    // Two bands of reflected light on opposite sides of the raised lip.
+    float depth = glass.z - .14 - .038 * sin(14. * q.y + drift.y + .48 * motif.y);
+    float spread = .017 + .019 * arrange.z;
+    vec3 glint = edge * bell(depth + spread, .016 + aa)
+               + glintColour(edge) * bell(depth - spread, .013 + aa);
+    float groove = smoothstep(.0, .28, glass.z);
+    float beam = .5 + .5 * cos(13. * q.y - 2.4 * drift.y + q.x * 6.);
+    float solo = music() * (1. - arrange.x);
+    vec3 prism = kaleidoCut(uv, q, pane) * (.36 + .64 * groove) * (1. - .42 * solo);
+    prism += glint * (.12 + .68 * beam * beam + melody.w + .38 * abs(melody.z)) * music() * reveal;
+    prism += sparkle * rim * reveal * (.28 + .61 * beam + .41 * strike() + .37 * solo + .58 * melody.y);
+    return prism;
+}
+
+vec3 kaleidoSharp(vec2 uv, vec3 base) {
+    vec3 c = base * 0.57;
+    for (int i = 2; i >= 1; --i) {
+        float layer = floor(travel.x) + float(i);
+        float z = float(i) - fract(travel.x);
+        vec4 glass = kaleidoLayer(plane(uv), layer, z);
+        float fade = 1.0 - smoothstep(1.53, 2.0, z);
+        c = mix(c, kaleidoTrace(uv, base, glass, z), glass.w * fade);
     }
     return c;
 }

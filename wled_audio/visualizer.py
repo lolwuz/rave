@@ -1,10 +1,10 @@
-"""GPU visualizer: the LED strip's light, big. Rendered with Qt's QRhi on Direct3D 11.
+"""Music visualizer rendered with Qt's QRhi on Direct3D 11.
 
-Every colour comes from what the strip shows (the current LED frame, a few seconds of
-LED history) and the show's palette; the audio features only drive motion and punch.
+The strip colours, song palette, waveform and spectrum feed abstract fields.
+Light wall keeps the physical layout of the LEDs and the pad game.
 
-* VisState    – the engine's frames, taken in order at each displayed frame, plus the palette
-                and brightness from the UI tick (main thread); shared by all windows.
+* VisState    – the engine's frames with their song palette, taken in order at each
+                displayed frame (main thread), shared by all windows.
 * VisWindow   – a native QWindow with its own D3D11 swapchain. HDR displays get an scRGB
                 (FP16) swapchain so lamps and flashes shine above SDR white; SDR displays get
                 tone-mapped, dithered 8-bit. It renders at the display's refresh rate (vsync)
@@ -15,7 +15,7 @@ LED history) and the show's palette; the audio features only drive motion and pu
 * Pipeline    – the GPU passes, shared by the windows and tools/render_vis.py.
 
 Per frame: a soft light buffer at reduced resolution (with feedback for haze, trails and
-the liquid warp), a full-resolution composite with the crisp parts of each look (linear
+the liquid warp, or a particle simulation for Swarm), a full-resolution composite (linear
 HDR light), a five-level bloom chain of that picture, and a final pass that adds the glow,
 moves the camera with the song (push-in on a build-up, shock ring on a drop), draws the
 song title and tone-maps. A native window is used instead of QOpenGLWidget because GL
@@ -23,11 +23,13 @@ widgets make the whole Mica window black, and the widget backing store can't sho
 
 The visualizer knows the song like the lights do: the part (verse, chorus, build-up, drop),
 how big this chorus is (the arc), snares, hi-hats, downbeats, the stereo balance, the
-palette's key / fill / accent colours and the audio waveform all reach the shaders.
+palette's key / fill / accent colours, the waveform, pitch classes, spectral brightness
+and upcoming mapped drum hits all reach the shaders.
 """
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import time
 import traceback
@@ -45,14 +47,33 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication
 
 from .game_view import GAME_SIZE, GameView
 from .items import SongTimeline
+from .visual_score import VisualScore
 
 SHADER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
 # a frame that fails is written here (the app has no console), and the picture carries on
 ERROR_LOG = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio", "visualizer.log")
-LOOKS = (("stage", "Stage haze"), ("wall", "Light wall"), ("tunnel", "Tunnel"), ("liquid", "Liquid"),
-         ("curtain", "Curtain"), ("floor", "Light floor"), ("eq", "LED EQ"), ("hive", "Hive"),
-         ("scope", "Scope"), ("burst", "Sparks"), ("arena", "Arena"), ("prism", "Prism"))
+# Preserve settings, shortcuts and shader indices across the move to abstract looks.
+LOOKS = (("stage", "Mirage"), ("wall", "Light wall"), ("tunnel", "Undertow"), ("liquid", "Marble"),
+         ("curtain", "Glitch"), ("floor", "Moiré"), ("eq", "Spectral"), ("hive", "Culture"),
+         ("scope", "Phase"), ("burst", "Scatter"), ("arena", "Recursion"), ("prism", "Kaleido"),
+         ("afterimage", "Afterimage"), ("nebula", "Swarm"), ("ferrofluid", "Mercury"),
+         ("horizon", "Horizon"))
 LOOK_KEYS = [k for k, _ in LOOKS]
+NEBULA = LOOK_KEYS.index("nebula")
+LOOK_SHORTCUTS = {Qt.Key.Key_Minus: "arena", Qt.Key.Key_Equal: "prism", Qt.Key.Key_I: "afterimage",
+                  Qt.Key.Key_N: "nebula", Qt.Key.Key_R: "ferrofluid", Qt.Key.Key_H: "horizon"}
+# Camera travel during a build, kick travel, drop refraction, glow gain.
+# Most of the movement now comes from the field itself, especially on the snare.
+LENSES = {
+    "stage": (.016, .0, .0, 1.04), "wall": (.018, .003, .0, .83),
+    "tunnel": (.064, .009, .35, .86), "liquid": (.012, .0, .0, .66),
+    "curtain": (.0, .0, .0, .56), "floor": (.012, .0, .0, .52),
+    "eq": (.0, .0, .0, .76), "hive": (.009, .0, .0, .72),
+    "scope": (.0, .0, .0, .78), "burst": (.026, .004, .19, 1.06),
+    "arena": (.036, .0, .0, .69), "prism": (.054, .009, .21, .94),
+    "afterimage": (.0, .0, .0, .62), "nebula": (.042, .0, .0, 1.18),
+    "ferrofluid": (.032, .0, .0, .60), "horizon": (.035, .006, .0, .93),
+}
 # what the light wall plays: the strip's own history (the original), or a pattern of its own
 WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"), ("chevron", "Chevrons"),
          ("spectrum", "Spectrum"), ("checker", "Checker"), ("scanner", "Scanner"), ("rain", "Rain"),
@@ -60,9 +81,9 @@ WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"),
          ("pinwheel", "Pinwheel"), ("ribbons", "Ribbons"), ("pops", "Pops"), ("shutters", "Shutters"),
          ("warp", "Warp"))
 WALL_KEYS = [k for k, _ in WALLS]
-CALM_LOOKS = ["stage", "liquid", "curtain", "floor", "scope"]     # Auto: looks that suit a quiet song
+CALM_LOOKS = ["stage", "liquid", "eq", "scope", "nebula", "afterimage", "horizon"]
 LIGHT_MAX = 1280          # long side of the soft light buffer (it is blurry by nature)
-UBUF_SIZE = 40 * 16       # see shaders/base.glsl
+UBUF_SIZE = (49 + 24 + 8) * 16       # see shaders/base.glsl
 _RELEASE = np.array([.145, .105, .078, .060], np.float32)
 BLOOM_LEVELS = 5
 TITLE_SIZE = (1024, 160)
@@ -169,6 +190,141 @@ def screen_key(screen) -> str:
 
 
 # =============================================================================== shared state
+class _Flight:
+    """Aim a trail at a mapped hit. Only the actual hit can fire a burst."""
+
+    def __init__(self):
+        self.start = self.target = -1e9
+        self.seed = 0.
+
+    def update(self, now, ahead, duration, hit, rng):
+        # A fill needn't be on the grid. Only use the launch position for
+        # the matching hit. The forecast on that frame is for the next one.
+        arrived = hit and abs(now - self.target) <= .075
+        seed = None
+        if hit:
+            seed = self.seed if arrived else float(rng.random() * 50.)
+        if arrived or now > self.target + .075:
+            self.target = -1e9
+        if ahead > 0 and abs(now + ahead - self.target) <= .075:
+            # Follow small corrections without restarting the flight.
+            self.target = now + ahead
+        elif .12 <= ahead <= duration:
+            self.start, self.target = now, now + ahead
+            self.seed = float(rng.random() * 50.)
+        return seed
+
+    def progress(self, now):
+        if self.start <= now <= self.target and self.target > self.start:
+            return (now - self.start) / (self.target - self.start)
+        return -1.
+
+
+class _Camera:
+    """Signed distance along a look's path, shared by every display.
+
+    Tempo sets the pace of the camera. The density of actual attacks lets
+    a double-time fill accelerate it even on a fixed or missing beat grid.
+    """
+    def __init__(self):
+        self.distance = self.speed = self.drive = self.dolly = 0.
+        self._tempo = 120.
+        self._density = self._baseline = 0.
+        self._gain = 1.
+        self.flow = self._note_hold = 0.
+        self._intro_released = False
+
+    def step(self, f, dt, activity, level, bar, show, note_rise, score):
+        role = show.get("role", "")
+        build, impact = show.get("build", 0.), show.get("impact", 0.)
+        calm = show.get("song_calm", show.get("calm", False))
+        rate = min(2., max(.4, show.get("speed", 1.)))
+        if not activity:
+            self.speed = 0.
+            self.flow = self._note_hold = 0.
+            self._density *= math.exp(-dt / .43)
+            self.drive *= math.exp(-dt / .28)
+            self._baseline = self.drive
+            return
+
+        bpm = min(190., max(65., f.bpm)) if f.beat_locked and f.bpm > 0 else 120.
+        self._tempo += (bpm - self._tempo) * (1. - math.exp(-dt / .48))
+        tempo = self._tempo / 120.
+        # A kick, a hat and a broadband onset in one tick count as one
+        # attack. A coasting beat tracker alone never builds up density.
+        hit = max(float(f.kick), .86 * f.snare, .53 * f.hihat,
+                  (.44 + .44 * f.onset_strength) if f.onset else 0.)
+        # Count a newly sounding band even when the drum detector is
+        # quiet. Ignore the next few ticks of the same strum or accent.
+        self._note_hold -= dt
+        if self._note_hold <= 0. and note_rise > .20:
+            hit = max(hit, min(.68, (note_rise - .20) * 1.4))
+        if hit:
+            self._note_hold = .085
+        self._density = min(1.3, self._density * math.exp(-dt / .65) + .20 * hit)
+        busy = min(1., self._density)
+        power = .40 * f.volume + .30 * f.bass + .30 * f.intensity
+        pace = max(0., min(1., (tempo - .62) / .77))
+        target = .31 * power + .37 * busy + .19 * pace + .13 * level + .20 * build
+        if role in PEAKS or f.drop:
+            target += .14
+        self.drive += (min(1., target) - self.drive) * (1. - math.exp(-dt / .23))
+        self._baseline += (self.drive - self._baseline) * (1. - math.exp(-dt / 2.2))
+
+        # A sustained groove breathes out before the next four-bar phrase.
+        # Faster passages override the pullback. A sudden loss of drums
+        # also brings the camera back without needing song recognition.
+        change = self.drive - self._baseline
+        retreat = max(0., min(1., (-change - .045) * 7.))
+        # Live section recognition may lag a return of the drums by
+        # several seconds. Let a clear groove release the opening shot.
+        if role != "intro":
+            self._intro_released = False
+        elif self.drive >= .52 or busy >= .5:
+            self._intro_released = True
+        if f.drop or impact > .1 or build > .16:
+            retreat = 0.
+        elif role == "breakdown":
+            retreat = 1.
+        elif role == "intro" and not self._intro_released:
+            retreat = 1.
+        elif f.beat_locked and role != "drop":
+            # One smooth turn in the final bar only. An unbounded cosine
+            # also brakes in the second bar and can cancel a whole verse.
+            turn = math.sin(math.pi * max(0., bar % 4. - 3.)) ** 2
+            retreat = max(retreat, turn * (1. - min(1., 5. * max(0., change))))
+        # Give a lone sustained line room. Hold the lens for the last
+        # moment before a mapped entrance, then follow the live attack.
+        retreat *= 1. - score.returning
+        forward = .21 + (.10 + 2.55 * self.drive ** 2.05) * tempo
+        reverse = .44 + .93 * max(self.drive, self._baseline)
+        goal = forward - (forward + reverse) * retreat
+        goal += .72 * impact + .37 * f.drop + .21 * hit * (1. - retreat)
+        goal *= (.42 + .58 * score.fullness) * (1. - .58 * score.anticipation ** 3)
+        goal += .91 * score.returning
+        # Windows playback volume can put a busy song below the threshold
+        # for bright lights. Carry motion on the normalized music, fading
+        # this floor near silence. Brightness and flash limits stay intact.
+        signal = min(1., max(0., (f.level_db + 62.) / 10.))
+        motion = max(activity, signal * min(.96, .24 + .20 * power + .82 * busy))
+        self._gain = .18 + .52 * busy if calm else 1.
+        strength = motion * self._gain
+        self.flow = rate * motion * (.67 + .88 * self.drive) * (.55 + .3 * busy if calm else 1.)
+        goal = min(2.65, goal) * strength * rate
+        old = self.speed
+        self.speed += (goal - old) * (1. - math.exp(-dt / (.13 if impact or f.drop else .29)))
+        self.distance += .5 * (old + self.speed) * dt
+        # A finite excursion for close-up details that cannot tile to
+        # infinity. Keep position independent of instantaneous speed.
+        push = .65 * math.sin(.96 * self.distance) + .35 * math.tanh(self.speed * 1.8)
+        self.dolly += (push * strength - self.dolly) * (1. - math.exp(-dt / .24))
+
+    def sample(self, ahead, running):
+        speed = self.speed if running else 0.
+        drive = self.drive * self._gain if running else 0.
+        return self.distance + speed * ahead, speed, drive, self.dolly
+
+
 class VisState:
     """What the visualizer shows: the engine's frames (pulled at the display's refresh)
     with what the director is doing, plus the palette (set by the UI tick)."""
@@ -181,6 +337,7 @@ class VisState:
         self.data[..., 3] = 255
         self.data[3, :, :3] = 128
         self.hist = np.zeros((self.H, self.W, 4), np.uint8)
+        self.spectral = np.zeros((self.H, 24), np.uint8)
         self.hist[..., 3] = 128                # silent waveform contour
         self.rows = 0                         # history rows written so far
         self.version = 0
@@ -207,13 +364,27 @@ class VisState:
         self.part_left = self.part_len = self.next_len = -1.0
         self.next_role = ""
         self.peaks = np.zeros(24, np.float32) # the bands' peaks: up at once, down slowly
+        # The wall has its own peak caps. Abstract looks need faster,
+        # independent motion even in the middle of a sustained chord.
+        self.voices = np.zeros((24, 4), np.float32)
+        self._fall = np.zeros(24, np.float32)
         self.live = self.live_to = 0.0        # music is playing (smoothed)
         self.activity = 1.0                   # depth of motion for the current passage
         self._body_db = self._peak_db = None
         self.audio = np.zeros(4, np.float32)
+        self.drift = np.zeros(4, np.float64)
+        self._speed = np.zeros(4, np.float64)
+        self.flex = np.zeros(4, np.float64)
+        self._velocity = np.zeros(4, np.float64)
+        self.camera = _Camera()
+        self.score = VisualScore()
         self.bands = np.zeros(24, np.float32)
         self._band_ref = np.zeros_like(self.bands)
         self._accents = np.zeros(4, np.float32)
+        self.chroma = np.zeros(12, np.float32)
+        self.centroid = .5
+        self.variation = self.opening = 0.
+        self._kick_flight, self._snare_flight = _Flight(), _Flight()
         self.avg = np.zeros(4, np.float32)
         self.hit = 0.0
         self.intensity = 0.5
@@ -251,10 +422,23 @@ class VisState:
         self.motion_id += 1
         self.hist[..., :3] = 0
         self.hist[..., 3] = 128
+        self.spectral.fill(0)
         self.rows += self.H                  # every window uploads the entire ring again
         self.peaks.fill(0)
+        self.voices.fill(0)
+        self._fall.fill(0)
         self._band_ref.fill(0)
         self._accents.fill(0)
+        self.chroma.fill(0)
+        self.drift.fill(0)
+        self._speed.fill(0)
+        self.flex.fill(0)
+        self._velocity.fill(0)
+        self.camera = _Camera()
+        self.score = VisualScore()
+        self.centroid = .5
+        self.opening = 0.
+        self._kick_flight, self._snare_flight = _Flight(), _Flight()
         self._body_db = self._peak_db = None
         self.flow.fill(0)
         self._cent = [None, None]
@@ -263,6 +447,7 @@ class VisState:
         self.kick_ts = [-1e9] * 4
         self.snare_ts = [-1e9] * 4
         self._bars, self._bar_len, self._bar_ns = 0, 4, []
+        self.variation = self._variation()
         self._bar_carry = 0.0
         self._bar_pos = self._down_pos = f.beat_count - f.bar_beat
         self._wave_peak = 0.05
@@ -277,10 +462,13 @@ class VisState:
         x = np.linspace(0, n - 1, w)
         return np.stack([np.interp(x, np.arange(n), frame[:, c]) for c in range(3)], axis=1)
 
+    def _palette(self, lut):
+        self.data[2, :, :3] = np.clip(np.asarray(lut) * 255., 0, 255).astype(np.uint8)
+
     def set_style(self, lut, brightness: float = 1.0):
-        """The palette (UI tick). The frames already come without the brightness slider."""
+        """Set the gradient explicitly for standalone previews without an engine."""
         if lut is not None and len(lut) == 256:
-            self.data[2, :, :3] = np.clip(np.asarray(lut) * 255.0, 0, 255).astype(np.uint8)
+            self._palette(lut)
             self.version += 1
 
     def pull(self):
@@ -300,6 +488,8 @@ class VisState:
         show = show or {}
         dt = min(0.1, max(0.0, t - self.fed)) if self.fed else 1.0 / self.RATE
         self._song(t, f, show)
+        if show.get("lut") is not None:
+            self._palette(show["lut"])
         if not self.fed or self.song_t == t or abs(f.beat_count - self._beats) > 2:
             self._reset_motion(f)
         self._waveform(show.get("wave"), dt)
@@ -328,23 +518,44 @@ class VisState:
         else:
             self.data[1, :n, :3] = fr
             self.has_top = False
-        # Scope and the strip share one clock and one texture upload.
+        # The waveform and the strip share one clock and one texture upload.
         row = self.hist[self.rows % self.H]
         row[:, :3] = self.data[0, :, :3]
         row[:, 3] = self.data[3, :, 1]
         self.rows += 1
         self._hist_t = t
         self.version += 1
+        # Chroma and brightness are already smoothed in the analyzer. Let
+        # older chords die away during silence instead of freezing a shape.
+        if self.music and audible:
+            self.chroma[:] = f.chroma
+            self.centroid = f.centroid
+        else:
+            self.chroma *= np.exp(-dt * 7.)
+            self.centroid += (.5 - self.centroid) * (1. - np.exp(-dt * 5.))
+        self.variation += (self._variation() - self.variation) * (1. - np.exp(-dt * 1.8))
+        peak = self.role in PEAKS or f.drop or t - self.drop_t < .35
+        self.opening += (float(peak) - self.opening) * (1. - np.exp(-dt * (14. if peak else 3.)))
+        # Scatter can anticipate mapped hits only while in sync. Live
+        # drums still fracture the image when the grid drops out.
+        if locked and audible and f.mapped_grid and not self.calm:
+            kick_in, snare_in = f.kick_in, f.snare_in
+        else:
+            self._kick_flight.target = self._snare_flight.target = -1e9
+            kick_in = snare_in = -1.
+        flight = min(.55, max(.24, f.beat_period * .88))
+        kick_seed = self._kick_flight.update(t, kick_in, flight * .75, f.kick and audible, self._rng)
+        snare_seed = self._snare_flight.update(t, snare_in, flight, f.snare and audible, self._rng)
         # events become timestamps, so envelopes stay smooth at any frame rate
         if f.kick and audible:
             self.kick_amp = min(1.0, max(0.35, 0.35 + 1.3 * (f.kick_strength - 0.5)))
             self.kick_t = t
             self.kick_ts = [t] + self.kick_ts[:3]
-            self.kick_seeds = [float(self._rng.random() * 50.0)] + self.kick_seeds[:3]
+            self.kick_seeds = [kick_seed] + self.kick_seeds[:3]
         if f.snare and audible:
             self.snare_t = t
             self.snare_ts = [t] + self.snare_ts[:3]
-            self.snare_seeds = [float(self._rng.random() * 50.0)] + self.snare_seeds[:3]
+            self.snare_seeds = [snare_seed] + self.snare_seeds[:3]
         if f.hihat and audible:
             self.hat_t = t
         if f.downbeat and locked and audible:
@@ -393,7 +604,20 @@ class VisState:
         self.audio[:] = (f.bass, f.mid, f.treble, f.volume)
         b = np.asarray(f.bands, np.float32)
         self.bands[:min(24, len(b))] = b[:24]
-        self._attacks(f, show.get("wave"), dt)
+        note_rise = self._attacks(f, show.get("wave"), dt)
+        self._move_layers(dt)
+        self.score.step(f, dt, audible and self.music, self.seed, self.role,
+                        show.get("song_calm", self.calm), self.build)
+        self.camera.step(f, dt, self.activity if audible and self.music else 0.,
+                         self.level, self.bar_at(t), show, note_rise, self.score)
+        self.spectral[(self.rows - 1) % self.H] = np.clip(self.bands * (255. if audible else 0.), 0, 255)
+        # Integrate motion on the audio thread's clock. A bass hit pushes
+        # a current forward and leaves it there when the attack subsides.
+        # All windows read the same phases, regardless of refresh rate.
+        pace = self.camera.flow * self.live if self.music else float(fr.any())
+        target = (.20 + 1.18 * self.audio + .85 * self._accents) * pace
+        self._speed += (target - self._speed) * (1. - np.exp(-dt * 9.))
+        self.drift += self._speed * dt
         self.peaks = np.maximum(self.bands, self.peaks - 0.7 * dt)
         self.intensity = float(f.intensity)
         self.hit = float(hit)
@@ -403,6 +627,11 @@ class VisState:
         self.avg[3] = float(lin.max()) if n else 0.0
         self._flow(fr, n)
         self.fed = t
+
+    def _variation(self):
+        # Each section gets a repeatable arrangement. On long passages
+        # move to the next variation every eight bars.
+        return ((self.seed % 9973) / 9973. * 7. + self.parts * .381 + (self._bars // 8) * .618) % 1.
 
     def _dynamics(self, f, dt, audio_driven):
         """Set the size of the reaction without delaying its attack.
@@ -449,7 +678,43 @@ class VisState:
             self.activity += (target - self.activity) * (1. - np.exp(-dt / .24))
         return True
 
-    def _attacks(self, f, samples, dt):
+    def _move_layers(self, dt):
+        """Large displacements follow the attack with a short, critically damped spring.
+
+        Light still responds on the first frame. Integrate the exact solution
+        for a constant target over one audio tick, including after a stall.
+        """
+        target = self._accents.copy()
+        target[3] = self.build - .35 * self.impact
+        rate = 39. / self._tscale
+        decay = np.exp(-rate * dt)
+        offset = self.flex - target
+        slope = self._velocity + rate * offset
+        self.flex[:] = target + (offset + slope * dt) * decay
+        self._velocity[:] = (self._velocity - rate * slope * dt) * decay
+
+    def _voices(self, fast, rise, dt):
+        """Track live height, falling crest, short attack and sustained level per band.
+
+        A held pad settles into the background. The next note in that same
+        band can still lift the crest. Gravity follows the tempo, independent
+        of the number of displays and the time between draws.
+        """
+        live, crest, attack, bed = self.voices.T
+        step = dt / self._tscale
+        bed += (fast - bed) * (1. - np.exp(-dt / .48))
+        attack *= np.exp(-step / .106)
+        np.maximum(attack, np.clip((rise - .035) * 2.45, 0., 1.), out=attack)
+        target = np.minimum(1., .57 * fast + .57 * np.maximum(fast - bed, 0.) + .19 * attack)
+        live[:] = np.maximum(target, live * np.exp(-step / .109))
+        # Integrate the fall over the elapsed interval. A sustained peak
+        # brings its velocity back to zero before the next release.
+        crest -= (self._fall + 6. * step) * step
+        self._fall += 12. * step
+        self._fall[crest <= live] = 0.
+        np.maximum(crest, live, out=crest)
+
+    def _attacks(self, f, samples, dt) -> float:
         """Fast light cues, independent of the slower LED wash and song map.
 
         Light a new note even if it isn't a drum. A sustained band has no
@@ -458,9 +723,11 @@ class VisState:
         if not self.live_to or not self.music:
             self._accents.fill(0)
             self._band_ref.fill(0)
-            return
+            self._voices(0., 0., dt)
+            return 0.
         fast = np.asarray(f.bands_fast, np.float32)
         rise = np.maximum(0., fast - self._band_ref)
+        self._voices(fast, rise, dt)
         self._band_ref[:] = np.maximum(fast, self._band_ref * np.exp(-dt / .18))
         # A fast edge stays narrow even when the spectrum has a long tail.
         self.bands[:] = np.minimum(1., .78 * self.bands + .22 * fast + .34 * rise)
@@ -469,7 +736,7 @@ class VisState:
         air = float(rise[16:].mean())
         # The newest quarter of the waveform can already contain an attack
         # while it is still at the edge of the analysis window. Use it for
-        # the lamps only, never to invent beats, drum events or sections.
+        # visual accents only, never to invent beats, drum events or sections.
         edge = 0.
         if samples is not None and len(samples) >= 1536:
             x = samples[-1536:]
@@ -482,10 +749,10 @@ class VisState:
         high = max(1. if f.snare else .52 if f.hihat else 0., 2.5 * air - .10)
         self._accents *= np.exp(-dt / (_RELEASE * self._tscale))
         self._accents[:] = np.minimum(1., np.maximum(self._accents, (low, mid, high, edge)))
+        return float(rise.max())
 
     def _flow(self, fr: np.ndarray, n: int):
-        """Which way the light is moving on each half of the strip (a scanner, moving heads):
-        the speed of the brightness centre, smoothed. The stage beams lean with it."""
+        """Track the centre of brightness on each half of the strip to steer the flow."""
         lum = fr.max(axis=1).astype(np.float32)
         if n <= 0 or n > len(lum):                           # (the count and the frame can be one frame apart)
             n = len(lum)
@@ -616,7 +883,7 @@ class VisState:
         return bytes(img.constBits())[: w * h * 4]
 
     def uniforms(self, now, dt, size, light, look, hdr, white, peak, fb_up, fade=1.0, title=0.0, wall=0,
-                 game=0.0, game_fx=None) -> bytes:
+                 game=0.0, game_fx=None, outgoing=None, reset_particles=False) -> bytes:
         u = np.zeros(UBUF_SIZE // 4, np.float32)
         pos = self.beat_at(now)
         whole = int(np.floor(pos))
@@ -665,10 +932,31 @@ class VisState:
         u[152:156] = (self.bar_at(now) % 256, self.kick_amp, self.onset_amp, float(self.music))
         u[148] *= activity
         u[153:155] *= activity
+        # A faster monitor can draw between audio ticks. Project at most
+        # one tick from the last shared position without advancing history.
+        ahead = min(age(self.fed), 1. / self.RATE)
         if not quiet and self.music and game < 1:
             # Decay between engine ticks without advancing state per display.
             gain = (.30 if self.calm else 1.) * (1. - game) * activity
             u[156:160] = self._accents * gain * np.exp(-age(self.fed) / (_RELEASE * self._tscale))
+            u[160:172] = self.chroma * activity
+            u[188:284] = self.voices.ravel() * gain
+            u[284:288] = (self.flex + self._velocity * ahead) * gain
+        u[172:176] = (self.centroid, self._snare_flight.progress(now), self._kick_flight.progress(now),
+                      self.variation)
+        u[176:180] = (self._snare_flight.seed, self._kick_flight.seed, reset_particles, self.opening)
+        # The two live looks share a single final camera and bloom chain.
+        u[180:184] = LENSES[LOOK_KEYS[look]]
+        if outgoing is not None:
+            start = LENSES[LOOK_KEYS[outgoing]]
+            u[180:184] = start + (u[180:184] - start) * (fade * fade * (3. - 2. * fade))
+        if self.calm:
+            u[180:183] *= (.4, .25, 0.)
+        u[184:188] = self.drift + self._speed * ahead
+        if self.music and game < 1:
+            u[288:292] = self.camera.sample(ahead, not quiet and self.live_to)
+            if not quiet:
+                self.score.write(u[292:324])
         return u.tobytes()
 
 
@@ -919,13 +1207,14 @@ class Pipeline:
             buf.create()
         self.data_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, 4))
         self.hist_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(VisState.W, VisState.H))
+        self.spectral_tex = r.newTexture(QRhiTexture.Format.R8, QSize(24, VisState.H))
         self.title_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*TITLE_SIZE))
         self.map_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*SongTimeline.OVERLAY_SIZE))
         self._timeline = None
         self.game_tex = r.newTexture(QRhiTexture.Format.RGBA8, QSize(*GAME_SIZE))
         self.game_view = GameView()
         self.game_a = 0.0                     # how much of the pad game shows (it fades in and out)
-        for t in (self.data_tex, self.hist_tex, self.title_tex, self.game_tex, self.map_tex):
+        for t in (self.data_tex, self.hist_tex, self.spectral_tex, self.title_tex, self.game_tex, self.map_tex):
             t.create()
         clamp = QRhiSampler.AddressMode.ClampToEdge
         lin_f, none_f = QRhiSampler.Filter.Linear, QRhiSampler.Filter.None_
@@ -961,7 +1250,8 @@ class Pipeline:
             self.srbs.append(o)
             return o
 
-        self.srb_comp = [srb(i // 2, (self.data_tex, self.smp), (self.hist_tex, self.hist_smp), (t, self.smp))
+        self.srb_comp = [srb(i // 2, (self.data_tex, self.smp), (self.hist_tex, self.hist_smp),
+                             (t, self.smp), (self.spectral_tex, self.hist_smp))
                          for i, t in enumerate(self.light)]
         self.srb_light = [self.srb_comp[i ^ 1] for i in range(4)]  # reads the other light buffer of this pair
         self.srb_down = [[srb(b, (src, self.smp)) for src in [self.scene] + self.bloom[:-1]] for b in range(2)]
@@ -979,6 +1269,7 @@ class Pipeline:
         self._hist_rows = 0
         self._bank = 0
         self._look = self._outgoing = self._motion_id = None
+        self.nebula = None
         self._epoch = None
 
     def _pipeline(self, rp, frag, srb, blend=False):
@@ -1048,6 +1339,9 @@ class Pipeline:
         new = st.rows - self._hist_rows
         if new <= 0:
             return
+        # A complete 24-band ring is only 6 KiB, even after a seek.
+        d = QRhiTextureSubresourceUploadDescription(st.spectral.tobytes())
+        u.uploadTexture(self.spectral_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
         if new >= 24 or self._hist_rows == 0:
             d = QRhiTextureSubresourceUploadDescription(st.hist.tobytes())
             u.uploadTexture(self.hist_tex, QRhiTextureUploadDescription(QRhiTextureUploadEntry(0, 0, d)))
@@ -1088,12 +1382,17 @@ class Pipeline:
         size, ls = self.size, self.light_size
         fade = self._handover(look, epoch, fade)
         bank = self._bank
+        galaxy = look == NEBULA or self._outgoing == NEBULA
+        if galaxy and self.nebula is None:
+            from .nebula import Nebula
+            self.nebula = Nebula(r, self.rp, self.vs, self.ubuf, self.data_tex, self.smp)
         u = r.nextResourceUpdateBatch()
         self._upload(u, now, dt)
         values = self.state.uniforms(
             now, dt, (size.width(), size.height()), (ls.width(), ls.height()), look, hdr, white, peak,
             r.isYUpInFramebuffer(), fade, title, wall, self.game_a,
-            (self.game_view.bursts, self.game_view.show) if self.game_a > 0.0 else None)
+            (self.game_view.bursts, self.game_view.show) if self.game_a > 0.0 else None,
+            outgoing=self._outgoing, reset_particles=self.clear and look == NEBULA)
         u.updateDynamicBuffer(self.ubuf[bank], 0, values)
         if self._outgoing is not None:
             old = np.frombuffer(values, np.float32).copy()
@@ -1104,7 +1403,7 @@ class Pipeline:
         black = QColor(0, 0, 0, 255)
         ds = QRhiDepthStencilClearValue(1.0, 0)
 
-        def run(rt, pipeline, srb, sz, batch=None, end=None, under=None):
+        def run(rt, pipeline, srb, sz, batch=None, end=None, under=None, stars=None):
             cb.beginPass(rt, black, ds, batch)
             cb.setGraphicsPipeline(pipeline)
             cb.setViewport(QRhiViewport(0, 0, sz.width(), sz.height()))
@@ -1113,6 +1412,8 @@ class Pipeline:
                 cb.draw(3)
             cb.setShaderResources(srb)
             cb.draw(3)
+            if stars is not None:
+                self.nebula.draw(cb, sz, stars)
             if end is not None:
                 cb.endPass(end)
             else:
@@ -1122,10 +1423,18 @@ class Pipeline:
             cb.beginPass(self.rt[cur ^ 1], black, ds, u)
             cb.endPass()
             u = None
-        run(self.rt[cur], self.p_light, self.srb_light[cur], ls, u)
+        if galaxy:
+            # Keep the outgoing galaxy alive through the dissolve. Evolve
+            # the particle state only once, even during a handover.
+            if u is not None:
+                cb.resourceUpdate(u)
+                u = None
+            self.nebula.step(cb, bank if look == NEBULA else 1 - bank)
+        run(self.rt[cur], self.p_light, self.srb_light[cur], ls, u, stars=bank if look == NEBULA else None)
         under = None
         if self._outgoing is not None:
-            run(self.rt[cur ^ 2], self.p_light, self.srb_light[cur ^ 2], ls)
+            run(self.rt[cur ^ 2], self.p_light, self.srb_light[cur ^ 2], ls,
+                stars=1 - bank if self._outgoing == NEBULA else None)
             under = self.srb_comp[cur ^ 2]
         run(self.rt[4], self.p_comp, self.srb_comp[cur], size, under=under)
         for i in range(BLOOM_LEVELS):
@@ -1133,8 +1442,11 @@ class Pipeline:
         run(target, p_final, self.srb_final[bank], size, end=after)
 
     def release(self):
+        if self.nebula is not None:
+            self.nebula.release()
+            self.nebula = None
         for name in ("p_light", "p_comp", "p_down", "srbs", "rt", "rp", "tex", "ubuf", "data_tex", "hist_tex",
-                     "title_tex", "game_tex", "map_tex", "smp", "hist_smp"):
+                     "spectral_tex", "title_tex", "game_tex", "map_tex", "smp", "hist_smp"):
             obj = getattr(self, name, None)
             for o in (obj if isinstance(obj, list) else [obj]):
                 try:
@@ -1390,8 +1702,8 @@ class VisWindow(QWindow):
             self.step_look.emit(100 + k - Qt.Key.Key_1)
         elif k == Qt.Key.Key_0:
             self.step_look.emit(109)
-        elif k in (Qt.Key.Key_Minus, Qt.Key.Key_Equal):
-            self.step_look.emit(100 + LOOK_KEYS.index("arena" if k == Qt.Key.Key_Minus else "prism"))
+        elif k in LOOK_SHORTCUTS:
+            self.step_look.emit(100 + LOOK_KEYS.index(LOOK_SHORTCUTS[k]))
         elif k == Qt.Key.Key_A:
             self.page.set_auto(not self.page.auto_wanted())
         elif k == Qt.Key.Key_M:

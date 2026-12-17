@@ -1,7 +1,9 @@
 // Shared by every fragment shader: the full-screen triangle's UV, the output and the one uniform block.
 
+#ifndef NEBULA_VERTEX
 layout(location = 0) in vec2 vUV;              // 0..1, y up
 layout(location = 0) out vec4 fragColor;
+#endif
 
 layout(std140, binding = 0) uniform U {
     vec4 res;     // full w, full h, light-buffer w, light-buffer h (pixels)
@@ -34,6 +36,19 @@ layout(std140, binding = 0) uniform U {
     vec4 cue;     // director's impact and pre-drop breath, beat lock (smoothed), allow sharp flashes
     vec4 rhythm;  // position in bars, kick strength, onset strength, music-driven light source
     vec4 accents; // bass and pulse, note attack, snare and treble, leading waveform edge
+    vec4 harmony[3]; // pitch-class energy from C to B
+    vec4 score;   // spectral centroid, progress to mapped snare / kick (-1 if none), smooth section variation
+    vec4 aim;     // seed at next snare / kick, initialise particle positions, chorus / drop opening
+    vec4 lens;    // build zoom, kick zoom, shock ring strength, bloom gain
+    vec4 drift;   // integrated bass, mids, highs and overall motion in seconds
+    vec4 voices[24]; // live height, falling crest, attack, sustained level
+    vec4 flex;    // damped motion of the bass, mids, treble and build
+    vec4 travel;  // camera distance, signed speed, musical drive, push/pull
+    vec4 melody;  // signed pitch, confidence, signed interval, note attack
+    vec4 arrange; // fullness, return of the bass, harmonic change, anticipation
+    vec4 motif;   // recurring shape, reprise strength, signed bank, opening
+    vec4 timbre;  // bass, middle and treble presence, bass impact
+    vec4 songLine[4]; // the last 1.5 seconds of the lead contour, newest first
 };
 
 const float PI = 3.14159265;
@@ -43,8 +58,23 @@ float aspect() { return res.x / max(res.y, 1.0); }
 vec2 fbUV(vec2 uv) { return vec2(uv.x, hist.w > 0.5 ? uv.y : 1.0 - uv.y); }
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
+// Expose a dark swatch without altering the ratios of its channels.
+// The same exposure is used by the liquid, light and particle passes.
+vec3 showTint(vec3 rgb) {
+    return rgb / (.24 + 1.05 * max(rgb.r, max(rgb.g, rgb.b)));
+}
+
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
+}
+
+// A continuous trace of the lead. Delay it along a surface to show the
+// shape of a phrase even after the player has moved on to the next note.
+float leadAt(float secondsAgo) {
+    float index = clamp(secondsAgo * 10., 0., 15.);
+    int lo = min(14, int(index));
+    int hi = lo + 1;
+    return mix(songLine[lo >> 2][lo & 3], songLine[hi >> 2][hi & 3], index - float(lo));
 }

@@ -26,10 +26,18 @@ vec3 finish(vec3 c, vec2 uv) {
         if (m > 1.0) c *= (1.0 + (pk - 1.0) * (1.0 - exp(-(m - 1.0) / (pk - 1.0)))) / m;
         return c * cfg.z;
     }
-    // SDR: overexposed light burns towards white, then a soft shoulder
-    c += vec3(max(m - 1.0, 0.0) * 0.2);
-    vec3 k = vec3(0.72);
-    c = mix(c, k + (1.0 - k) * (1.0 - exp(-(c - k) / (1.0 - k))), step(k, c));
+    // Roll a fixture's channels off together to preserve the hue of
+    // saturated light, letting only the hottest cores approach white.
+    // Retain the wall's original lamp response.
+    if (abs(cfg.x - 1.) > .5 && m > .72) {
+        float exposed = .72 + .28 * (1. - exp(-3.57 * (m - .72)));
+        c *= exposed / m;
+        c = mix(c, vec3(exposed), .52 * smoothstep(1.2, 5.4, m));
+    } else {
+        c += vec3(max(m - 1.0, 0.0) * 0.2);
+        vec3 k = vec3(0.72);
+        c = mix(c, k + (1.0 - k) * (1.0 - exp(-(c - k) / (1.0 - k))), step(k, c));
+    }
     c = clamp(c, 0.0, 1.0);
     c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));   // sRGB
     c += (hash12(gl_FragCoord.xy + fract(tm.x * 7.13) * 91.0) - 0.5) / 255.0;   // dither: no banding
@@ -44,25 +52,48 @@ void main() {
     // with a quick release on the first beat of the chorus. Keep the game still.
     float b = song.z * song.z;
     float strength = rhythm.w * beat.w * (1.0 - wallfx3.w);
+    float abstractScene = strength * step(.5, abs(cfg.x - 1.));
     float kick = rhythm.y * exp(-ages.x * 9.0 / max(fx2.w, 0.3));
-    float push = 0.080 * b + 0.016 * kick * song.x + 0.021 * cue.x;
+    float push = lens.x * b + lens.y * kick * song.x + 0.021 * cue.x * lens.z;
     uv = 0.5 + c0 * (1.0 - push * strength);
     uv.x += fx.x * 0.22 * push * strength;
+    // Pivot about the leading voice. Ease out to the edge of the frame
+    // so the rotation never reveals a clamped strip along a screen edge.
+    vec2 inset = max(vec2(0.), 1. - 4. * c0 * c0);
+    vec2 arm = (c0 - vec2(.15 * fx.x, .13 * leadAt(.0))) * vec2(A, 1.);
+    float bank = .106 * motif.z;
+    vec2 move = bank * vec2(-arm.y, arm.x) / vec2(A, 1.);
+    move -= c0 * (.077 * arrange.w + .029 * (1. - arrange.x));
+    uv += move * inset * abstractScene;
     // drop: a shock ring runs out from the centre
     float age = ages.z;
-    if (age < 1.2 && cue.w > 0.5) {
+    if (age < 1.2 && cue.w > 0.5 && lens.z > 0.0) {
         float r = length(c0 * vec2(A, 1.0));
         float w = r - age * 1.5;
         vec2 dir = c0 / max(length(c0), 1e-4);
-        uv -= dir * sin(w * 38.0) * exp(-w * w * 55.0) * exp(-age * 3.0) * 0.022 * strength;
+        uv -= dir * sin(w * 38.0) * exp(-w * w * 55.0) * exp(-age * 3.0) * 0.022 * strength * lens.z;
     }
     uv = clamp(uv, vec2(0.001), vec2(0.999));
     vec2 f = fbUV(uv);
     vec3 scene = texture(sceneTex, f).rgb;
-    vec3 glow = texture(bloom0, f).rgb * 0.30 + texture(bloom1, f).rgb * 0.26 + texture(bloom2, f).rgb * 0.20
-              + texture(bloom3, f).rgb * 0.14 + texture(bloom4, f).rgb * 0.10;
+    vec3 local = texture(bloom0, f).rgb;
+    vec3 nearGlow = local * .30 + texture(bloom1, f).rgb * .26;
+    vec3 haze = texture(bloom2, f).rgb * .20 + texture(bloom3, f).rgb * .14 + texture(bloom4, f).rgb * .10;
+    // Separate the broad halo from fine detail. A sparse line stays in
+    // focus while bright distant highlights spread as the room opens.
+    float air = .30 + .46 * arrange.x + .57 * motif.w;
+    vec3 glow = nearGlow + haze * mix(1., air, abstractScene);
+    float edgeLight = smoothstep(.015, .40, max(luma(local), luma(scene)));
+    scene = max(vec3(0.), scene + (scene - local) * (.23 * abstractScene * edgeLight));
+    float motion = abstractScene * smoothstep(.39, 1.75, abs(travel.y));
+    if (motion > .001) {
+        // Stretch the luminous part along the direction of travel.
+        vec2 delta = (f - .5) * .026 * travel.y;
+        vec3 streak = texture(bloom1, f - delta).rgb * .7 + texture(bloom2, f - 2. * delta).rgb * .3;
+        glow += motion * .37 * max(vec3(0.), streak - 1.5 * haze);
+    }
     // more glow in the big parts of the song, a touch more on every kick
-    float k = 0.28 + 0.14 * song.x + 0.10 * kick + 0.17 * cue.x;
+    float k = lens.w * (0.28 + 0.14 * song.x + 0.10 * kick + 0.17 * cue.x);
     vec3 c = scene * (1.0 - 0.35 * k) + glow * k;         // glow spreads the light; it doesn't lift the blacks much
     // The strips already dim before a mapped drop. Let the glow and history
     // recede too, keeping a trace of colour. No predicted blackout in live mode.

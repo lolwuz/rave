@@ -1,425 +1,427 @@
-// Tunnel. A moving camera under a steel barrel vault. All surfaces use
-// the same ray, including the reflection in the floor. Camera space is
-// measured in tunnel radii, with +z along the track.
-float driveRig() {
-    return smoothstep(0.18, 1.0, level() + 0.13 * song.y + 0.36 * cue.x);
+// Undertow. Pull a Julia orbit through a winding current. Only whole
+// harmonics of the angle enter the orbit, so there is no seam.
+vec2 undertowAxis() {
+    float ph = 0.16 * drift.y + fx.z * 6.28 + 0.37 * travel.x;
+    return vec2(0.16 * aspect() * sin(ph) + 0.061 * fx.x, 0.148 * cos(1.47 * ph));
 }
-float driveTravel() {
-    // The carriage keeps moving through quiet passages. Speed up on the
-    // front of each beat without jumping backwards when a build ends.
-    return 0.65 * bpos() + 0.12 * tm.x + 0.056 * sin(2.0 * PI * tm.z);
+
+vec2 undertowRay(vec2 uv) {
+    vec2 p = plane(uv) - undertowAxis();
+    float bend = 0.68 * travel.x + fx.z * 6.28;
+    // Bank into the next turn. The distant eye stays in place under
+    // the bend while the walls on the near side sweep past the frame.
+    p += p * dot(vec2(0.14 * cos(bend), 0.19 * sin(bend)), p) / (0.76 + length(p));
+    return spin2(0.27 * travel.w + 0.41 * motif.z) * p * (1.0 + 0.16 * arrange.w - 0.11 * motif.w);
 }
-vec4 driveRay(vec2 uv, out vec2 deck) {
-    float ph = barPhase() * 0.125 + fx.z * 6.28;
-    float sway = (1.0 - 0.86 * song.z) * music();
-    float roll = (0.17 * sin(2.0 * ph) + 0.065 * cos(ph)) * sway;
-    vec2 p = (uv - 0.5) * vec2(aspect(), 1.0);
-    p = mat2(cos(roll), -sin(roll), sin(roll), cos(roll)) * p;
-    float lens = 0.61 + 0.068 * song.z - 0.052 * cue.x - 0.014 * thump();
-    vec2 eye = vec2(0.23 * sin(ph), 0.082 * cos(2.0 * ph)) * sway - vec2(0.0, 0.10);
-    vec2 aim = vec2(0.13 * cos(ph) + 0.07 * fx.x, -0.07 * sin(2.0 * ph)) * sway;
-    vec2 ray = p / (lens * min(1.0, aspect() * 1.24)) + aim;
-    // The runway ends at the feet of the arches. Reflect the eye across
-    // its plane and trace the reflected ray instead of shading twice.
-    float z = (0.60 + eye.y) / max(0.0001, -ray.y);
-    deck = vec2(eye.x + ray.x * z, z);
-    if (abs(deck.x) < 0.724 && z < 22.0) {
-        eye.y = -1.20 - eye.y;
-        ray.y = -ray.y;
-    } else {
-        deck = vec2(0.0);
+
+// The same winding coordinates drive the Julia field, the raised
+// spectrum and its cast shadow. The groove runs along the current.
+vec3 undertowOrbit(vec2 p, out vec2 wall, out vec3 current) {
+    float r = max(0.002, length(p));
+    float t = 0.38 * drift.w + 6.28 * fx.z;
+    float logRadius = log(r);
+    // Intersection depth of a ray with a cylindrical wall varies as
+    // 1 / radius. Soften it near the eye where the ribs crowd together.
+    // Keep a little log spacing to preserve the nested Julia details.
+    float wallDepth = 0.61 / (r + 0.066);
+    float depth = 0.27 * logRadius + 0.73 * (0.68 - wallDepth);
+    depth -= 1.19 * travel.x + 0.23 * travel.w + 0.13 * flex.x - 0.31 * flex.w;
+    float a = atan(p.y, p.x + 0.00001) + 0.52 * t;
+    // The lead emerges at the eye. Each note bends the current farther
+    // out as it ages. A returning bass line heaves the wall beneath it.
+    float lag = smoothstep(0.056, 0.96, r);
+    float lead = leadAt(1.48 * lag);
+    float surge = bell(r - 1.25 * (1.0 - arrange.y), 0.071 + 0.14 * r) * smoothstep(0.0, 0.18, arrange.y);
+    depth -= 0.095 * surge;
+    float flow = 4.7 * depth + 0.76 * sin(2.0 * a + depth);
+    float coil = a + 1.14 * depth + (0.36 + 0.85 * motif.x) * logRadius + 6.28 * motif.x;
+    coil += 0.91 * lead + 0.11 * sin(flow);
+    current = vec3((fract(coil / (2.0 * PI) + 0.5) - 0.5) * 2.0 * PI, flow, surge);
+    // Apply changing curvature to local distance only. Multiplying the
+    // accumulated travel by it would spin faster with each passing minute.
+    float twist = a + 0.71 * depth + 0.47 * (score.w - 0.5) * logRadius + 0.13 * sin(2.0 * a + depth * 2.1);
+    twist += 0.18 * lead + 0.19 * (motif.x - 0.5);
+    float wave = 4.7 * depth + (0.46 + 0.34 * motif.w + 0.21 * flex.x) * sin(3.0 * twist - 0.29 * drift.y);
+    wall.x = (twist + 0.046 * sin(wave)) / (2.0 * PI);
+    wall.y = wave / PI + 0.039 * cos(5.0 * twist + t);
+    float scale = 0.96 + 0.22 * cos(wave) + 0.066 * sin(2.0 * a - 0.49 * drift.z);
+    vec2 z = vec2(cos(twist), sin(twist)) * scale;
+    vec2 seed = vec2(-0.67 + 0.14 * cos(t) - 0.071 * flex.y,
+                     0.25 + 0.19 * sin(0.81 * t) + 0.073 * flex.z);
+    // Trap the orbit where it grazes a curved caustic. Fade escaping
+    // paths gradually to keep the fine fringe separate from the core.
+    float vein = 1.0, lace = 1.0, density = 0.0, activeWeight = 1.0;
+    for (int j = 0; j < 5; ++j) {
+        float e = dot(z, z);
+        float weight = activeWeight * (1.0 - 0.087 * float(j));
+        vein = min(vein, abs(e - 0.72) + 0.069 * (1.0 - weight));
+        lace = min(lace, abs(z.y - 0.26 * z.x * z.x + 0.14) + 0.033 * (1.0 - weight));
+        density += weight / (1.0 + 1.73 * e);
+        activeWeight *= 1.0 - smoothstep(1.41, 3.91, e);
+        z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) * min(1.0, 3.0 / max(e, 0.01)) + seed;
     }
-    return vec4(eye, ray);
+    return vec3(vein, lace, density);
 }
 
-// Far intersection with a cylinder along the track. A reflected eye can
-// be outside it, but the wanted surface is still the far side.
-float driveDepth(vec4 ray, float radius) {
-    float a = max(dot(ray.zw, ray.zw), 0.00001);
-    float b = dot(ray.xy, ray.zw);
-    float c = dot(ray.xy, ray.xy) - radius * radius;
-    return (sqrt(max(0.0, b * b - a * c)) - b) / a;
+// Low notes climb one side and treble the other, in a continuous loop
+// around each fold. The nearer crests replay progressively older sound.
+vec3 undertowRidge(vec2 wall, float r) {
+    float bin = abs(fract(wall.x) * 2.0 - 1.0);
+    vec3 v = voice(bin);
+    float lag = smoothstep(0.12, 0.97, r);
+    float past = spectrumAt(bin, 1.3 * lag * tscale());
+    float h = mix(v.x, past, lag * 0.59);
+    float front = bell(r - 1.83 * ages.x / tscale(), 0.053 + 0.079 * r) * rhythm.y;
+    float height = 0.091 + 0.061 * arrange.x + 0.21 * h + 0.072 * front;
+    float cap = height + 0.028 + 0.17 * max(0.0, v.y - v.x);
+    return vec3(height, cap, front + 0.71 * v.z);
 }
 
-vec3 driveLight(vec2 uv) {
-    vec2 deck;
-    vec4 ray = driveRay(uv, deck);
-    float t = driveTravel();
-    float rig = driveRig();
-    float ph = barPhase();
-    float farZ = driveDepth(ray, 1.14);
-    float r = length(ray.zw);
-    float a = atan(ray.z, ray.w + 0.00001);
-    float spin = 0.5 + 0.5 * sin(a * 3.0 - ph * 0.5);
-    vec3 hue = mix(keyCol.rgb, fillCol.rgb, spin);
-    vec3 glow = lamp(avg.rgb, hue) + hue * music() * 0.21;
-    vec3 flare = mix(accCol.rgb, vec3(1.0), 0.38) * music();
-    vec2 smoke = ray.zw * 2.8 + vec2(tm.x * 0.13, -tm.x * 0.21);
-    float mist = fbm(smoke + vnoise(smoke.yx * 0.76));
-    float haze = (0.14 + 2.0 * mist * mist) * (1.0 + 0.2 * fx.x * sign(ray.z));
-
-    // Moving pairs of light curtains crossing the track at fixed bays.
-    // Sample the ray at each curtain plane. The front pair passes the
-    // camera and disappears while the next rises out of the distance.
-    vec3 c = vec3(0.0);
-    float tilt = mix(0.48 + 0.33 * sin(ph * 0.5), 1.12, song.z);
-    float first = 2.60 - mod(t + 0.08, 2.60);
-    for (int j = 0; j < 4; ++j) {
-        float z = first + float(j) * 2.60;
-        vec2 q = ray.xy + ray.zw * z;
-        float fall = smoothstep(0.20, 0.87, z) * exp(-0.2 * z) * smoothstep(0.0, 0.16, farZ - z);
-        fall *= smoothstep(-0.63, -0.45, q.y) * (1.0 - smoothstep(0.48, 0.53, q.y));
-        float aim = 0.77 - (0.52 - q.y) * tilt;
-        float width = 0.018 + max(0.0, 0.52 - q.y) * (0.065 + 0.048 * note());
-        float d = abs(abs(q.x) - abs(aim));
-        float shaft = bell(d, width) + 0.28 * bell(d, width * 2.45);
-        float split = bell(d - width * 1.48, width * 0.24);
-        c += (glow * shaft + flare * split * (0.16 + 0.46 * snapLight())) * fall;
+// A ribbon in the hollow of the whirlpool, just inside the raised
+// spectrum. The water rolls over a lit edge into a fan of fine threads.
+// The opposite bank picks up the colour on a reprise.
+vec3 undertowStream(vec3 current, bool fine) {
+    float d = current.x;
+    float crest = 0.5 + 0.5 * sin(current.y);
+    float span = 0.16 + 0.16 * timbre.y + 0.14 * current.z + 0.08 * crest;
+    float returnEdge = PI - abs(d);
+    float power = 0.93 - 0.42 * arrange.x + 0.47 * melody.y + 0.79 * melody.w + 0.65 * current.z;
+    vec3 pearl = dye(motif.x + 0.14 * crest);
+    vec3 surf = dye(motif.x + 0.42 - 0.081 * crest);
+    if (!fine) {
+        float glow = bell(d - 0.28 * span, span);
+        float wake = bell(returnEdge, 0.23) * (0.27 * motif.y + 0.21 * arrange.z);
+        return power * (pearl * (0.23 * glow + 0.44 * bell(d, 0.064)) + surf * wake);
     }
-    c *= haze * (0.32 + 0.52 * rig + 0.66 * note() + 0.48 * song.z + cue.x);
-    // Pinpoint at the far exit, with rays cut out by the rotating iris.
-    float blades = pow(max(0.0, cos(12.0 * a + ph + 1.8 * sin(3.0 * a))), 7.0);
-    float aperture = 0.092 - 0.052 * song.z + 0.032 * thump() + 0.045 * cue.x;
-    c += glow * haze * ((0.29 + 0.29 * blades) * exp(-r * 3.1)
-       + bell(r - aperture, 0.058) * (0.57 + 0.48 * strike()));
-    c += flare * (bell(r, 0.038) + bell(ray.w, 0.006) * bell(ray.z, 0.24) * 0.33)
-       * (0.67 + 0.61 * song.z + 1.42 * cue.x + 0.33 * thump());
-    // Points rushing past the eye, streaked along the projection of the track.
-    float slot = a * (90.0 / PI);
-    float seed = hash12(vec2(mod(floor(slot), 180.0), fx.z + 4.7));
-    float passing = fract((1.0 / max(0.08, r) + t * 1.55) * 0.32 + seed * 12.0);
-    float spark = bell(fract(slot) - 0.5, 0.072) * bell(passing - 0.54, 0.065 + 0.08 * rig);
-    c += flare * spark * smoothstep(0.61, 0.86, seed) * smoothstep(0.09, 0.31, r)
-       * (0.06 + 0.36 * rig + snapLight() + 0.63 * song.z + cue.x);
-    return c;
+    float px = 0.54 * fwidth(d);
+    float lip = bell(d, 0.011 + px) * 0.017 / (0.017 + px);
+    float back = bell(returnEdge, 0.016 + fwidth(returnEdge)) * (0.62 * motif.y + 0.54 * arrange.z);
+    float thread = d * (10.0 + 3.0 * crest) + 0.29 * sin(2.1 * current.y - drift.z);
+    float hairs = bell(fract(thread) - 0.5, 0.089) * (1.0 - smoothstep(0.15, 0.48, fwidth(thread)));
+    hairs *= smoothstep(-0.02, 0.07, d) * bell(d, span);
+    vec3 ice = glintColour(pearl);
+    return power * (ice * lip * (1.08 + 0.62 * crest) + surf * (back + hairs * (0.42 + 0.82 * timbre.z)));
 }
 
-vec3 driveSharp(vec2 uv, vec3 base) {
-    vec2 deck;
-    vec4 ray = driveRay(uv, deck);
-    float travel = driveTravel();
-    float ph = barPhase();
-    float rig = driveRig();
-    float inner = driveDepth(ray, 0.94);
-    float outer = driveDepth(ray, 1.14);
-    // Each bay begins with a deep steel arch. After the ray enters its
-    // possible reach it can hit the bore, front face, or wall beyond it.
-    float bay = floor((inner + travel - 0.16) / 1.30) + 1.0;
-    float plane = 1.30 * bay - travel;
-    float z = min(outer, max(inner, plane));
-    vec2 q = ray.xy + z * ray.zw;
-    float a = atan(abs(q.x), q.y + 0.00001);
-    float pos = 0.5 + 0.47 * q.x / max(length(q), 0.01);
-    float px = clamp(1.7 * z / res.y, 0.001, 0.03);
-    float dz = clamp(px * z, 0.002, 0.07);
-    // At speed a frame can span several narrow slats or ties. Blend
-    // towards their average exposure before they flicker or reverse.
-    float speed = 0.12 + (0.65 + 0.352 * cos(tm.z * 2.0 * PI)) * tm.w / 60.0;
-    float footprint = max(speed * tm.y, dz);
-    float ahead = z + travel;
-    float sweep = 0.5 + 0.5 * cos(3.0 * a + 0.5 * PI * bay - ph);
-    float waveOut = bell(length(ray.zw) - 2.9 * ages.x / tscale(), 0.17) * rhythm.y * music();
-    float gate = mix(0.40, 0.90, rig) + 0.33 * sweep + 0.7 * waveOut + cue.x;
-    gate /= 1.0 + 0.21 * max(0.0, gate - 1.30);
-    float band = bandAt(clamp(a * 0.45, 0.0, 1.0));
-    vec3 key = mix(keyCol.rgb, fillCol.rgb, 0.5 - 0.5 * cos(a * 3.0));
-    vec3 history = lamp(histAt(pos, min(2.5, z * 0.18 * tscale())), key);
-    vec3 rail = history + key * music() * 0.26;
-    vec3 white = mix(accCol.rgb, vec3(1.0), 0.46) * music();
-    vec3 steel = 0.24 * rail + vec3(0.16 * luma(history) + 0.19 * music());
-    vec3 c;
-    if (plane < outer) {
-        // A stepped face, chamfer, and shadowed inner barrel. Interleaved
-        // sockets and bolted clamps interrupt the arcs of recessed LEDs.
-        float face = (length(q) - 0.94) / 0.20;
-        float side = max(0.0, inner - plane) / 0.16;
-        float h = face - side;
-        float arc = a * 4.0 / PI;
-        float cell = abs(fract(arc) - 0.5);
-        float clampMask = smoothstep(0.32, 0.38, cell);
-        float shell = 0.022 + 0.10 * bell(h - 0.27, 0.19) + 0.12 * bell(h + 0.62, 0.28);
-        shell += 0.57 * bell(h - 0.065, 0.031 + 3.0 * px) + 0.23 * bell(h - 0.88, 0.033 + px);
-        float bevel = bell(cell - 0.37, 0.009 + px) * (0.21 + 0.38 * sweep);
-        float bolt = bell(h - 0.49, 0.092) * bell(cell - 0.439, 0.016 + px);
-        c = steel * (shell * (1.0 - 0.51 * clampMask) + bevel + bolt * 0.42);
-        float light = bell(h - 0.48, 0.122 + px) + 0.37 * bell(h + 0.46, 0.076 + 2.0 * dz);
-        float trim = bell(h - 0.69, 0.026 + 3.0 * px);
-        float tiles = smoothstep(0.068, 0.19, abs(fract(arc * 14.0) - 0.5));
-        tiles = mix(tiles, 0.82, smoothstep(0.006, 0.021, px));
-        float chase = 0.5 + 0.5 * cos(2.0 * ph - PI * floor(arc) + 0.5 * PI * bay);
-        float on = 0.16 + 0.74 * chase + 0.31 * band + 0.42 * snapLight();
-        on *= 1.0 - song.z * smoothstep(0.24, 1.82, a);
-        c += (rail * light * tiles * 1.66 + white * (trim * 0.45 + light * 0.16))
-           * gate * on * (1.0 - clampMask);
-        float node = bell(cell - 0.5, 0.036 + px) * bell(h - 0.18, 0.14 + 2.0 * px);
-        c += white * node * gate * (0.42 + 0.65 * strike() + 0.55 * waveOut);
-    } else {
-        // Brushed hull panels and louvred service wells. The bays have
-        // actual depth behind the arches, visible through the gaps.
-        float along = fract(ahead / 1.30);
-        float x = abs(fract(a * 6.0 / PI) - 0.5);
-        float edge = min(0.5 - x, min(along - 0.13, 1.0 - along));
-        float panel = smoothstep(0.0, 0.035, edge);
-        float groove = bell(edge - 0.041, 0.009 + px);
-        float shade = 0.033 + 0.17 * bell(x - 0.23, 0.13) + 0.015 * sin(a * 237.0);
-        float slots = smoothstep(0.01, 0.19, abs(fract(along * 14.0) - 0.5));
-        slots = mix(slots, 0.80, smoothstep(0.026, 0.068, footprint));
-        float vent = (1.0 - smoothstep(0.16, 0.19, x)) * bell(along - 0.62, 0.21);
-        c = steel * (shade * panel + 0.26 * groove) * (1.0 - vent * slots);
-        c += rail * vent * (1.0 - slots) * (0.20 + 0.58 * note() + 0.45 * band);
-        float strip = bell(x - 0.34, 0.022 + px) * bell(along - 0.61, 0.25);
-        float frame = bell(along - 0.86, 0.008 + dz) * panel;
-        c += rail * (strip * (0.43 + sweep + 0.42 * thump()) + 0.28 * frame) * gate;
+vec3 undertowLight(vec2 uv) {
+    vec2 p = undertowRay(uv);
+    float r = length(p);
+    vec2 wall;
+    vec3 current;
+    vec3 orbit = undertowOrbit(p, wall, current);
+    float depth = log(max(0.002, r));
+    float u = motif.x + 0.069 * orbit.z + 0.083 * depth;
+    float fog = bell(orbit.x, 0.087);
+    float lace = bell(orbit.y, 0.071);
+    float light = 0.38 + 0.38 * level() + 0.25 * aim.w + 0.61 * thump();
+    vec3 c = dye(u) * fog * (0.32 + 0.19 * sin(2.9 * orbit.z + 0.48 * drift.z));
+    c += dye(u + 0.39) * lace * (0.13 + 0.21 * note() + 0.29 * snapLight());
+    vec3 rim = undertowRidge(wall, r);
+    float d = fract(wall.y) - 0.27;
+    float shade = bell(d - rim.x + 0.12, 0.11);
+    float glow = bell(d - rim.x, 0.061);
+    float crest = 0.50 + 0.50 * cos(12.0 * PI * wall.x + drift.z);
+    c *= 0.091 + 0.20 * arrange.x + 0.13 * timbre.w;
+    c += undertowStream(current, false);
+    c *= 1.0 - (0.53 + 0.28 * arrange.x) * shade;
+    c += dye(motif.x + wall.x) * glow * (0.064 + 0.13 * crest * arrange.x + 0.24 * rim.z + 0.31 * current.z);
+    // Convert the signed displacement back to screen space. A given
+    // stretch of wall moves much faster when it reaches the foreground.
+    float dt = min(tm.y, 0.06);
+    float zoom = 1.19 * travel.y / (0.27 + 0.445 * r / ((r + 0.066) * (r + 0.066)));
+    zoom += 0.37 * thump() + 0.38 * cue.x;
+    vec2 ray = plane(uv) - undertowAxis();
+    vec2 old = spin2(dt * (0.21 + 0.15 * sin(3.8 * r - drift.w))) * ray * exp(-dt * zoom);
+    vec2 back = uv + (old - ray) / vec2(aspect(), 1.0);
+    return max(c * light, echoAt(back, 5.2 + 1.2 * travel.z)) * smoothstep(0.012, 0.148, r);
+}
+
+// Back-light a fluted shell from the open end. Compute the slopes
+// along and around the tunnel in local coordinates. Spectrum history
+// moves the folds but its discrete rows never enter the derivatives.
+vec3 undertowShell(vec2 p, vec2 wall, float r, vec3 rim, vec3 film) {
+    float roll = 2.0 * PI * (wall.y - 0.27 - rim.x);
+    float angle = 2.0 * PI * wall.x;
+    float flute = cos(12.0 * angle + 0.34 * sin(roll));
+    float slope = -0.086 * sin(roll) + 0.014 * 0.34 * flute * cos(roll);
+    float bend = 0.46 + 0.34 * motif.w + 0.21 * flex.x;
+    float twist = 6.0 * bend * cos(3.0 * angle - 0.29 * drift.y);
+    vec2 inward = -p / max(r, 0.004);
+    vec2 across = vec2(inward.y, -inward.x);
+    vec2 relief = inward * (1.0 + 9.4 * slope) - across * (twist * slope + 0.168 * flute);
+    vec3 normal = normalize(vec3(relief, 0.54));
+    float t = 0.31 * drift.y + 6.28 * motif.x;
+    vec2 swing = vec2(cos(t), sin(t));
+    vec3 key = normalize(vec3(inward + 0.51 * swing, -0.31));
+    vec3 halfVector = normalize(key + vec3(0.0, 0.0, 1.0));
+    float diffuse = max(0.0, dot(normal, key));
+    float gloss = pow(max(0.0, dot(normal, halfVector)), 21.0);
+    float rake = 0.54 + 0.46 * dot(inward, swing);
+    float shade = 0.17 + 0.83 * smoothstep(-0.74, 0.87, sin(roll + 0.64));
+    vec3 shell = film * (0.024 + 0.19 * diffuse * (0.37 + 0.63 * rake));
+    shell += glintColour(film) * gloss * (0.11 + 0.28 * rake + 0.15 * rim.z + 0.17 * timbre.z);
+    return shell * shade;
+}
+
+vec3 undertowSharp(vec2 uv, vec3 base) {
+    vec2 p = undertowRay(uv);
+    float r = length(p);
+    vec2 wall;
+    vec3 current;
+    vec3 orbit = undertowOrbit(p, wall, current);
+    float u = motif.x + 0.069 * orbit.z + 0.083 * log(max(0.002, r));
+    vec2 aa = 0.45 * fwidth(orbit.xy);
+    float lip = bell(orbit.x - 0.035, 0.007 + aa.x) * (0.012 / (0.012 + aa.x));
+    float vein = bell(orbit.y - 0.018, 0.003 + aa.y) * (0.008 / (0.008 + aa.y));
+    float thread = orbit.z * 5.37 + 0.44 * sin(15.0 * orbit.y + drift.z);
+    float hairs = bell(fract(thread) - 0.5, 0.087) * (1.0 - smoothstep(0.13, 0.51, fwidth(thread)));
+    float focus = smoothstep(0.019, 0.16, r) * (0.61 + 0.39 * level());
+    float glint = 0.5 + 0.5 * cos(4.5 * orbit.z - 0.51 * drift.x);
+    vec3 c = dye(u + 0.07) * lip * (0.51 + 0.84 * glint + 0.44 * note());
+    c += dye(u + 0.41) * (vein * (0.65 + 0.77 * snapLight()) + 0.27 * hairs * bell(orbit.x, 0.13));
+    c += vec3(music()) * lip * vein * (0.36 + 0.66 * strike());
+    c *= 0.041 + 0.12 * arrange.x + 0.21 * snapLight();
+    c += undertowStream(current, true);
+    // Undercut the near edge of a fold. The retained peak separates
+    // from the live lip as a fine luminous thread when its note dies.
+    vec3 rim = undertowRidge(wall, r);
+    float d = fract(wall.y) - 0.27;
+    float px = clamp(fwidth(wall.y) * 0.53, 0.001, 0.081);
+    float face = smoothstep(-px, px, d) * (1.0 - smoothstep(rim.x - px, rim.x + px, d));
+    float cell = abs(fract(wall.x * 48.0) - 0.5);
+    float rib = smoothstep(0.045, 0.22, cell);
+    float crest = bell(d - rim.x, 0.010 + px) * 0.018 / (0.018 + px);
+    float peak = bell(d - rim.y, 0.005 + px) * 0.010 / (0.010 + px);
+    float shine = 0.5 + 0.5 * cos(12.0 * PI * wall.x + drift.z);
+    float depth = smoothstep(0.031, 0.22, r) * (1.0 - smoothstep(0.034, 0.081, px));
+    vec3 film = dye(motif.x + wall.x);
+    vec3 surface = base * (0.72 + 0.31 * thump()) + c * focus;
+    surface += undertowShell(p, wall, r, rim, film) * (0.28 + 0.72 * depth);
+    float bevel = smoothstep(0.0, rim.x, d);
+    surface *= 1.0 - (0.54 + 0.24 * arrange.x) * depth * face;
+    surface += film * depth * (face * rib * bevel * (0.039 + 0.15 * shine + 0.17 * timbre.w)
+             + crest * (0.17 + 0.23 * arrange.x + 0.76 * rim.z + 0.61 * current.z));
+    vec3 silver = glintColour(film);
+    surface += silver * peak * rib * depth * (0.19 + 0.47 * strike());
+    // Loose splinters lie inside the wall. Their flight visibly
+    // stretches past the viewer during an acceleration.
+    float lane = atan(p.y, p.x + 0.00001) * (81.0 / PI);
+    float seed = hash12(vec2(mod(floor(lane), 162.0), fx.z + 0.37));
+    float flight = 0.31 / max(0.03, r) + 1.17 * travel.x + 7.0 * seed;
+    float spark = bell(fract(lane) - 0.5, 0.049 + 0.055 * seed)
+                * bell(fract(flight) - 0.5, 0.016 + 0.044 * thump() + 0.033 * cue.x + 0.023 * abs(travel.y));
+    surface += silver * spark * smoothstep(0.59, 0.94, seed)
+             * smoothstep(0.16, 0.41, r) * (0.14 + 0.58 * timbre.z + 0.81 * snapLight());
+    // Atmospheric perspective merges the last folds into a pool of
+    // light. The opening narrows before a return, then widens on bass.
+    float opening = 0.027 + 0.027 * motif.w + 0.016 * timbre.w - 0.012 * arrange.w;
+    vec3 source = dye(motif.x + 0.24 * melody.x * melody.y);
+    float fog = bell(r, 0.087 + 1.57 * opening);
+    vec3 light = source * fog * (0.21 + 0.29 * melody.y + 0.21 * arrange.y);
+    light += glintColour(source) * bell(r, opening) * (0.91 + 0.77 * melody.w + 0.45 * thump());
+    return surface * (1.0 - 0.94 * fog) + light;
+}
+
+// Interference. Two families of curved lines slide through one another.
+// Their phase difference is the slow, broad moire pattern. Retaining
+// that term analytically keeps the pattern visible on small screens.
+// Look obliquely along a rolling fabric. Trace each sightline to the
+// sheet, correcting its depth twice for the height of the swells.
+// The signed camera position is longitudinal distance on the sheet.
+const float MOIRE_PITCH = 1.36;
+const float MOIRE_SPEED = 0.39;
+
+vec2 moireRay(vec2 p) {
+    float bank = 0.12 * sin(0.73 * travel.x + fx.z * 6.28) + 0.065 * travel.w + 0.17 * motif.z;
+    return spin2(bank) * p;
+}
+
+vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
+    float t = 0.31 * drift.w + 6.28 * fx.z;
+    vec2 ray = moireRay(p);
+    float camera = MOIRE_SPEED * travel.x;
+    float altitude = 0.97 - 0.14 * travel.w - 0.12 * travel.z + 0.12 * arrange.w;
+    // Ease into the horizon even when the bank carries a corner of
+    // an ultrawide display past it.
+    float horizon = max(0.0, 1.0 - MOIRE_PITCH * ray.y);
+    float pitch = 1.03 * inversesqrt(horizon * horizon + 0.10);
+    distance = altitude * pitch;
+    // Sample the melody along the unperturbed sightline so raising
+    // the fabric can't change which part of the phrase is under it.
+    // A transverse swell runs from the horizon towards the viewer
+    // when the bass comes back in.
+    float lead = leadAt(1.48 * (1.0 - smoothstep(0.58, 1.77, distance)));
+    float centre = 0.24 * lead + 0.18 * sin(2.9 * (ray.y * distance + camera) + 6.28 * motif.x);
+    pleat.y = bell(ray.y - 1.28 * arrange.y + 0.65, 0.12) * smoothstep(0.0, 0.19, arrange.y);
+    float height = 0.074 + 0.051 * melody.y + 0.037 * melody.w;
+    for (int j = 0; j < 2; ++j) {
+        vec2 point = ray * distance;
+        float swell = sin(3.6 * (point.y + camera) + 0.83 * sin(3.4 * point.x + t));
+        float lift = (0.117 + 0.044 * flex.x) * swell + 0.059 * cos(4.3 * point.x - t);
+        lift += height * bell(point.x - centre, 0.16) + 0.074 * pleat.y;
+        distance = (altitude - lift) * pitch;
     }
-    // A second radius carries a pair of free-standing power conduits.
-    // Their round surface slides past the cladding at a different speed.
-    vec2 rel = ray.xy - vec2(q.x < 0.0 ? -0.806 : 0.806, -0.135);
-    float inv = inversesqrt(max(dot(ray.zw, ray.zw), 0.00001));
-    float d = (rel.x * ray.w - rel.y * ray.z) * inv;
-    float pipe = -dot(rel, ray.zw) * inv * inv - sqrt(max(0.0, 0.0036 - d*d)) * inv;
-    if (pipe > deck.y && pipe < z && abs(d) < 0.06) {
-        float roundness = d / 0.06;
-        float joint = abs(fract((pipe + travel) / 0.65) - 0.5);
-        float stripe = bell(roundness, 0.20 + 2.5 * px) + 0.32 * bell(abs(roundness) - 0.55, 0.064 + px);
-        float pulse = bell(fract((pipe + travel) / 2.6 + 0.5 * bpos()) - 0.5, 0.16);
-        vec3 cable = lamp(led(pos), fillCol.rgb) + fillCol.rgb * music() * 0.21;
-        c = steel * (0.11 + 0.43 * bell(abs(roundness) - 0.72, 0.11) + 0.35 * bell(joint - 0.42, 0.015));
-        c += (cable + white * 0.23) * stripe * (1.0 - smoothstep(0.39, 0.43, joint))
-           * (0.54 + 1.15 * pulse + 0.66 * thump() + cue.x);
-        z = pipe;
-    }
-    c = c * (1.0 - smoothstep(4.6, 12.0, z)) + base;
-    if (deck.y > 0.0) {
-        // The rough black track catches a broken reflection. A pair of
-        // continuous guide lights frames the faster centre chevrons.
-        float x = abs(deck.x);
-        float g = deck.y + travel;
-        float grain = hash12(floor(deck * vec2(96.0, 412.0)));
-        float panel = smoothstep(0.008, 0.034, abs(fract(g / 0.65) - 0.5));
-        float edge = abs(x - 0.51);
-        float guide = bell(edge, 0.011 + px) + 0.41 * bell(edge - 0.045, 0.004 + px);
-        float tie = bell(fract(g * 8.0) - 0.5, 0.25);
-        float ties = bell(x - 0.65, 0.041) * mix(tie, 0.44, smoothstep(0.038, 0.085, footprint));
-        float mark = bell(fract((g + x * 0.76) / 0.65) - 0.5, 0.041 + dz);
-        mark *= smoothstep(0.075, 0.11, x) * (1.0 - smoothstep(0.31, 0.36, x));
-        float run = bell(fract(g / 2.6 + 0.5 * bpos()) - 0.5, 0.20);
-        vec3 track = lamp(led(0.5 + 0.65 * deck.x), keyCol.rgb) + keyCol.rgb * music() * 0.23;
-        c *= (0.15 + 0.33 * grain) * (0.28 + 0.72 * panel);
-        c += steel * panel * (0.07 + 0.34 * bell(edge - 0.025, 0.004 + px));
-        c += (track * (guide + 0.68 * ties) + white * (0.24 * guide + mark * (0.09 + 0.7 * run)))
-           * (0.39 + 0.48 * rig + 0.56 * thump() + 0.54 * strike() + cue.x)
-           * (1.0 - smoothstep(5.5, 12.0, deck.y));
-    }
-    return c;
+    // Bank into successive pairs of lenses. A sine keeps the centres
+    // recurring without wrapping a line discontinuously at a tile edge.
+    p = ray * distance;
+    pleat.x = p.x - centre;
+    p.y = 0.72 * sin(1.39 * (p.y + camera));
+    p.x += 0.14 * sin(2.07 * camera + fx.z * 6.28);
+    p = spin2(0.17 * sin(t) + 0.91 * (score.w - 0.5) + 0.69 * (motif.x - 0.5)) * p;
+    p *= 1.0 + 0.11 * flex.w - 0.031 * flex.x - 0.023 * cue.x;
+    vec2 q = p + 0.056 * sin(4.8 * p.yx + vec2(t, 0.43 * drift.y));
+    q += (0.008 + 0.025 * flex.x) * cos(8.7 * q + vec2(0.45 * drift.x, -t));
+    // The acoustic lenses move independently in a slowly turning field.
+    vec2 offset = vec2(0.099 * cos(0.41 * drift.x), 0.066 * sin(t * 0.85));
+    offset *= 0.53 + 0.34 * motif.w + 0.12 * timbre.x;
+    vec2 front = q + offset;
+    vec2 rear = q - offset;
+    float a = length(front * vec2(0.82, 1.21));
+    float b = length(rear * vec2(0.93, 1.06));
+    float pulse = 0.28 * flex.x * cos(9.7 * a) + 0.21 * flex.y * sin(11.9 * b);
+    float fold = sin(6.7 * q.x + 1.27 * cos(5.5 * q.y + t) + 0.53 * drift.y);
+    return vec2(39.0 * a - 1.10 * drift.x + pulse,
+                39.0 * b - 0.91 * drift.y + fold * (0.19 + 0.29 * aim.w) - pulse);
 }
 
-// Light floor. A glass highway through a wireframe valley. One unit
-// above the deck, the eye sees a point on the road at z = -1 / p.y.
-const float DECK_HORIZON = 0.507;
-vec2 deckPoint(vec2 uv) {
-    return vec2((uv.x - 0.5) * aspect(), uv.y - DECK_HORIZON);
-}
-float deckSun() {
-    return (0.157 + 0.021 * level() + 0.012 * audio.x - 0.047 * song.z + 0.032 * cue.x + 0.018 * thump())
-         * min(1.0, 1.46 * aspect());
-}
-float deckSunY() {
-    return 0.113 + 0.044 * level() + 0.087 * song.z;
-}
-float deckTravel() {
-    // Roll the track and the beacons past the eye together. Each beat
-    // starts with an acceleration, coasting into the following beat.
-    return bpos() * 0.875 + tm.x * 0.19 + 0.073 * sin(2.0 * PI * tm.z);
-}
-
-vec3 deckLight(vec2 uv) {
-    vec2 p = deckPoint(uv);
-    float h = abs(p.y);
-    float x = abs(p.x);
-    float radius = deckSun();
-    float r = length(vec2(x, h - deckSunY()));
-    vec3 sky = mix(keyCol.rgb, fillCol.rgb, smoothstep(0.0, 0.72, x));
-    vec3 colour = lamp(avg.rgb, sky) + sky * 0.47 * music();
-    vec3 glint = mix(accCol.rgb, vec3(1.0), 0.25) * music();
-    float smoke = fbm(vec2(p.x * 2.7 + tm.x * 0.047, h * 8.0)) + 0.25;
-    float aura = 0.46 * exp(-r * 7.0) + 0.14 * bell(r - radius, 0.091);
-    vec3 c = colour * (aura + 0.46 * exp(-h * 11.0)) * smoke;
-    if (p.y > 0.0) {
-        // Backlit streamers lead out of the vanishing point.
-        float a = atan(p.x, h);
-        float rays = vnoise(vec2(a * 24.0, tm.x * 0.3));
-        float mist = vnoise(vec2(x * 6.0 - 0.15 * tm.x, h * 79.0 + fx.z * 41.0));
-        c += colour * (0.08 + 0.15 * note() + 0.17 * cue.x) * rays * rays * smoke;
-        c += glint * smoothstep(0.51, 0.95, mist) * bell(h - 0.14, 0.125) * (0.06 + 0.10 * snapLight());
-        // A pair of scanner banks behind the mountain silhouettes.
-        float side = min(0.39, aspect() * 0.31);
-        float width = 0.13 + 0.29 * level() + 0.13 * snareEnv();
-        float aim = mix(0.31 + 0.49 * sin(barPhase() * 0.25 + fx.z * 6.28), -0.75, song.z);
-        float angle = atan(x - side, h) - aim;
-        float slit = bell(fract(angle / width * 3.0 + 0.5) - 0.5, 0.082);
-        float fan = (1.0 - smoothstep(0.94, 1.09, abs(angle) / width)) * (0.10 + slit);
-        vec3 beam = lamp(ledTop(uv.x), accCol.rgb) + glint * 0.13;
-        c += beam * fan * (0.31 + 0.78 * level() + 0.6 * cue.x + 0.36 * strike()) * smoke
-           * smoothstep(radius - 0.005, radius + 0.02, r);
-    } else {
-        // Broken sunlight on the polished panels, stretched towards the eye.
-        float ripple = vnoise(vec2(p.x * 36.0, h * 295.0 + tm.x * 1.7));
-        float pool = bell(p.x + (ripple - 0.5) * h * 0.40, 0.06 + radius * 0.45);
-        float streaks = smoothstep(0.41, 0.81, ripple) * bell(h - deckSunY(), radius);
-        c += (colour + glint * 0.33) * pool * (ripple + 0.81 * streaks)
-           * (0.51 + 0.40 * kickEnv() + 0.24 * note()) * exp(-h * 3.0);
-    }
-    return c;
+// Build a low relief under the fine ruled lines. The front layer flexes
+// with the sound now, the lower layer carries the previous beat past it.
+// The backbeat chases the intersections instead of lifting both sheets.
+vec3 moireRelief(vec2 phase, float slow, out vec2 slope) {
+    float u = (phase.x + phase.y) * 0.018;
+    float bin = abs(fract(u) * 2.0 - 1.0);
+    vec3 v = voice(bin);
+    float memory = spectrumAt(bin, (0.25 + 0.36 * bin) * tscale());
+    vec2 axis = vec2(0.73, 0.27);
+    float ridge = dot(phase, axis) - 0.21 * drift.y;
+    float crest = 0.5 + 0.5 * cos(ridge);
+    // The carrier phases roll forever. Remove their travel before
+    // measuring the distance of each new snare from the optical centre.
+    float radius = u + (1.10 * drift.x + 0.91 * drift.y) * 0.018;
+    float glide = bell(radius - 1.34 * ages2.x / tscale(), 0.072) * exp(-1.9 * ages2.x);
+    float lift = 0.012 + 0.014 * v.x + 0.007 * thump();
+    float under = 0.026 + 0.027 * memory + 0.018 * glide;
+    // Differentiate the wave rather than adjacent highlights. This
+    // preserves a smooth reflection even on narrow, fast-moving crests.
+    float diff = phase.x - phase.y;
+    slope = -0.5 * sin(ridge) * under * axis
+          - PI * sin(diff * 2.0 * PI) * lift * vec2(1.0, -1.0);
+    return vec3(slow * lift + crest * under, glide + 0.64 * v.z, v.y);
 }
 
-// The two spectral ridges slide at different rates. Both scroll a
-// whole number of terrain repeats before the 4096-beat clock wraps.
-vec3 deckRange(vec2 p, float layer, vec3 rock, vec3 sky, float rig) {
-    float x = abs(p.x) / min(1.0, aspect() * 0.70);
-    float drift = deckTravel() * mix(10.0, 3.0, layer) / 28.0;
-    float u = (x - 0.46 * p.y) * mix(8.7, 15.0, layer) - drift;
-    float i = floor(u);
-    float f = fract(u);
-    float seed = 12.0 * fx.z + 4.1 * layer + sign(p.x);
-    vec2 peaksAB = vec2(hash12(vec2(mod(i, 128.0), seed)), hash12(vec2(mod(i + 1.0, 128.0), seed)));
-    float hills = mix(peaksAB.x, peaksAB.y, f);
-    float lift = smoothstep(0.08, 0.59, x);
-    float spectrum = bandAt(x * 1.27);
-    float height = 0.006 + layer * 0.017 + lift * (0.03 + 0.127 * hills + 0.103 * spectrum
-                 + 0.057 * layer + 0.046 * note() * hills + 0.025 * snapLight() * layer);
-    float d = p.y - height;
-    float aa = 1.36 / res.y;
-    float v = 3.0 * p.y / height;
-    float grid = min(min(f, 1.0 - f), min(abs(fract(v + f) - 0.5), abs(fract(v) - 0.5)));
-    float mesh = bell(grid, 0.012 + aa * 7.0) * smoothstep(0.035, 0.18, height) * (1.0 - layer);
-    float slope = exp(min(d, 0.0) * 21.0);
-    float facet = abs(peaksAB.x - peaksAB.y) * (0.27 + 0.73 * step(fract(v + 0.5), 1.0 - f));
-    float sweep = 0.5 + 0.5 * cos(v + x * 7.0 - barPhase());
-    vec3 rockFace = rock * (0.014 + 0.035 * layer + 0.121 * slope + 0.067 * facet
-                  + mesh * (0.11 + 0.26 * sweep + 0.31 * thump()));
-    float rim = bell(d, aa + 0.0014) + 0.21 * bell(d, 0.015);
-    return mix(rockFace, sky, smoothstep(-aa, aa, d)) + rock * rim * (0.44 + 0.51 * rig + snareEnv());
+// A raised pleat catches the light on one side and shelters the other.
+// Let the surrounding weave fall away during a solo. On the reprise
+// the second family of lines picks up a matching glint on the far lip.
+float moireShade(vec2 pleat) {
+    float top = bell(pleat.x, 0.24 + 0.26 * motif.w);
+    float shadow = bell(pleat.x - 0.18, 0.107);
+    float fill = 0.11 + 0.44 * arrange.x + 0.36 * pleat.y;
+    return (fill + top * (1.15 - fill)) * (1.0 - 0.78 * shadow);
 }
 
-// Pairs of raked light towers flanking the highway. Intersect their
-// side planes once from the camera, once mirrored beneath the glass.
-vec3 deckBeacons(vec2 p, float rig, vec3 bulbs, vec3 white, vec3 c) {
-    float x = abs(p.x) / min(1.0, aspect() * 0.79);
-    float mirror = p.y < -x / 1.96 ? -1.0 : 1.0;
-    float z = (1.96 + 0.26 * mirror) / max(0.002, x - 0.26 * mirror * p.y);
-    if (z > 20.0) return c;
-    float y = mirror * (1.0 + p.y * z);
-    float g = (z + deckTravel()) * 0.5;
-    float u = fract(g) - 0.5;
-    float head = 1.62 + 0.15 * sin(0.75 * PI * floor(g) - barPhase()) + 0.21 * note() + 0.39 * song.z;
-    float aa = min(0.07, 0.001 + z * z * 0.37 / res.y);
-    float beam = bell(u, 0.023 + aa) + 0.37 * bell(u - 0.061, 0.008 + aa);
-    float bulb = bell(head - y, 0.052 + aa) + 0.43 * bell(head - y - 0.145, 0.022 + aa);
-    float trim = smoothstep(0.03, 0.11, y) * (1.0 - smoothstep(head - 0.26, head - 0.21, y));
-    float pulse = 0.5 + 0.5 * cos(0.5 * PI * floor(g) - barPhase() * 2.0);
-    float mask = 1.0 - smoothstep(0.077 - aa, 0.077 + aa, abs(u - 0.012));
-    float fade = 1.0 - smoothstep(9.0, 20.0, z);
-    if (mirror < 0.0) {
-        fade *= 0.31 * exp(-y * 0.6) * (0.39 + hash12(floor(p * vec2(186.0, 984.0))));
-    }
-    c *= 1.0 - (1.0 - smoothstep(head + 0.05, head + 0.09, y)) * fade * mask * 0.94;
-    float gain = 0.47 + 0.29 * rig + 0.63 * pulse + 0.37 * strike() + 0.63 * cue.x;
-    c += fade * gain * (bulbs * beam * trim + white * (0.12 * beam * trim + mask * bulb * (1.0 + snapLight())));
-    return c;
+vec3 moireLight(vec2 uv) {
+    vec2 p = plane(uv);
+    float distance;
+    vec2 pleat;
+    vec2 phase = fringePhase(p, distance, pleat);
+    float diff = phase.x - phase.y;
+    float beat = 0.5 + 0.5 * cos(2.0 * PI * diff);
+    float width = 1.0 - smoothstep(0.16, 0.63, fwidth(diff));
+    float field = mix(0.27, beat * beat, width);
+    vec2 slope;
+    vec3 ridge = moireRelief(phase, beat, slope);
+    float u = motif.x + 0.18 * p.y + 0.16 * cos(3.9 * pleat.x);
+    vec3 c = dye(u) * field * (0.091 + 0.097 * level() + 0.16 * thump());
+    c += dye(u + 0.43) * (1.0 - beat) * (0.024 + 0.049 * snapLight());
+    // A soft underglow travels through the ridges behind the sharp
+    // highlight. Let the troughs go dark so neighbouring folds separate.
+    c *= 0.37 + 0.66 * smoothstep(0.0, 0.041, ridge.x);
+    c += dye(u + 0.21) * (0.06 + 0.23 * ridge.y) * smoothstep(0.023, 0.058, ridge.x);
+    c *= moireShade(pleat) * 0.49;
+    vec3 silk = dye(motif.x + 0.16 * distance);
+    c += silk * bell(pleat.x + 0.036, 0.079) * (0.094 + 0.12 * field + 0.17 * melody.w);
+    float pulse = 0.12 * note() + 0.29 * thump() - 0.13 * song.z;
+    // Undo the roll to carry the previous frame along the sightline.
+    vec2 along = moireRay(vec2(1.0, 0.0)).yx;
+    vec2 velocity = vec2(-p.y, p.x) * 0.15 + p * pulse;
+    velocity += (MOIRE_PITCH * p - along) * (MOIRE_SPEED * travel.y / distance);
+    vec2 back = uv - min(tm.y, 0.06) * velocity / vec2(aspect(), 1.0);
+    return max(c, echoAt(back, 6.1 + 1.2 * travel.z));
 }
 
-vec3 deckSharp(vec2 uv, vec3 base) {
-    vec2 p = deckPoint(uv);
-    float x = abs(p.x);
-    float aa = 1.1 / res.y;
-    float phase = barPhase();
-    float rig = smoothstep(0.15, 1.0, level() + 0.14 * song.y);
-    vec3 ice = mix(accCol.rgb, vec3(1.0), 0.30) * music();
-    vec3 strip = led(uv.x);
-    vec3 guide = lamp(strip, accCol.rgb) + accCol.rgb * music() * 0.26;
-    vec3 c = base;
-    if (p.y > 0.0) {
-        float y = p.y - deckSunY();
-        float r = length(vec2(x, y));
-        float radius = deckSun();
-        float t = clamp(0.5 + 0.5 * y / radius, 0.0, 1.0);
-        float disc = 1.0 - smoothstep(radius - aa, radius + aa, r);
-        float slat = abs(fract(t * 14.0) - 0.5);
-        float opening = 0.105 + 0.53 * t + 0.058 * kickEnv() + 0.027 * note();
-        float shutters = 1.0 - smoothstep(opening - 0.04, opening, slat);
-        vec3 gradient = mix(fillCol.rgb, keyCol.rgb, smoothstep(0.04, 0.75, t));
-        gradient = mix(gradient, accCol.rgb, smoothstep(0.58, 1.0, t));
-        vec3 sun = lamp(led(t), gradient) + gradient * music() * (0.45 + 0.30 * rig);
-        c += (sun + ice * 0.17 * t) * disc * shutters * (0.69 + 0.24 * beatEnv());
-        c += ice * bell(r - radius, 0.0014 + aa) * shutters * 0.88;
-        // Segmented outer ring lights on top-end hits and contracts on builds.
-        float angle = atan(x, y + 0.00001);
-        float arc = smoothstep(0.23, 0.31, fract(6.0 * angle / PI - bpos() * 0.25));
-        float orbit = bell(r - radius - 0.025 + 0.014 * song.z, aa + 0.0008);
-        c += ice * orbit * arc * (0.055 + 0.29 * song.z + 0.66 * snapLight() + 0.36 * cue.x);
-        // A star field above the sun, with the brighter points on hi-hats.
-        vec2 g = p * 29.0;
-        float star = hash12(floor(g) + fx.z);
-        vec2 q = fract(g) - 0.12 - 0.76 * fract(star * vec2(37.0, 51.0));
-        c += ice * bell(length(q), 0.032 + aa * 15.0) * smoothstep(0.76, 1.0, star)
-           * (0.44 + 0.84 * hatEnv()) * (1.0 - disc);
-        vec3 truss = ledTop(uv.x);
-        c = deckRange(p, 1.0, lamp(truss, keyCol.rgb) + 0.24 * keyCol.rgb * music(), c, rig);
-        c = deckRange(p, 0.0, lamp(truss, fillCol.rgb) + 0.29 * fillCol.rgb * music(), c, rig);
-    } else {
-        float h = -p.y;
-        float z = 1.0 / max(0.035, h);
-        float worldX = p.x * z / min(1.0, aspect() * 0.79);
-        float lane = worldX * 3.2;
-        float row = (z + deckTravel()) * 2.0;
-        vec2 g = vec2(lane, row);
-        vec2 cell = floor(g) + 0.5;
-        vec2 edge = 0.5 - abs(fract(g) - 0.5);
-        float fade = smoothstep(0.052, 0.15, h);
-        float u = clamp(0.5 + cell.x * 0.077, 0.0, 1.0);
-        float side = abs(cell.x);
-        float lampAge = max(0.0, h - 0.064) * 2.48 * tscale();
-        float bank = 0.5 + 0.5 * cos(phase * 0.5 - side * 0.93);
-        vec3 hue = mix(keyCol.rgb, fillCol.rgb, bank);
-        vec3 tile = lamp(histAt(u, lampAge), hue) + hue * music() * 0.26;
-        // Rows catch the kick from the horizon towards the audience.
-        // The snare sweeps the wings, then the lanes converge on a build.
-        float rush = bell(h - ages.x * 1.15 / tscale(), 0.069) * rhythm.y;
-        float sweep = bell(side - ages2.x * 14.0 / tscale(), 1.45);
-        float arrow = bell(fract((cell.y + side + bpos()) * 0.25) - 0.5, 0.15);
-        float stripe = bell(side - (1.5 + 3.0 * (1.0 - song.z)), 0.75);
-        float flash = (rush + 0.5 * sweep) * (0.54 + 0.46 * cue.w);
-        flash += 0.50 * arrow * thump() + 0.46 * stripe * strike() + 0.36 * bank * note();
-        float meter = bandAt(clamp(side * 0.14, 0.0, 1.0));
-        float on = 0.069 + arrow * (0.16 + 0.59 * rig) + 0.37 * stripe + 0.50 * flash;
-        on *= 1.0 - 0.74 * song.z * smoothstep(1.0, 5.0, side);
-        on += cue.x * (0.18 + 0.45 * arrow + 0.51 * stripe);
-        float rim = min(edge.x, edge.y);
-        float inset = smoothstep(0.018, 0.053, rim);
-        // As the tile rims converge at the horizon, spread their energy
-        // over one pixel to keep distant slanted lines from breaking up.
-        float pixel = z * aa * (edge.x < edge.y ? 3.2 + abs(lane) : z * 2.0);
-        float width = clamp(pixel * 0.65, 0.019, 0.12);
-        float lines = bell(rim - 0.069, width) * (0.019 / width) + 0.15 * bell(rim - 0.069, 0.083);
-        float pads = smoothstep(0.064, 0.125, rim);
-        float track = abs(worldX);
-        float edgeFade = 1.0 - smoothstep(1.64, 2.10, track);
-        c *= 1.0 - fade * (1.0 - inset) * 0.58;
-        c += tile * fade * on * (pads * (0.12 + 0.31 * meter) + lines * 1.71) * (0.33 + edgeFade * 0.67);
-        c += ice * lines * fade * (0.12 * stripe + 0.25 * flash + 0.22 * cue.x);
-
-        // Raised guide rails, luminous kerb and chasing reflectors.
-        float d = abs(lane);
-        float px = min(0.11, z * aa * 4.0);
-        float rail = bell(d - 3.05, 0.038 + px) + 0.38 * bell(d - 2.85, 0.013 + px);
-        float kerb = bell(d - 6.09, 0.083 + px) + 0.44 * bell(d - 5.81, 0.029 + px);
-        float studs = bell(d - 3.26, 0.078 + px) * bell(fract(row * 0.5) - 0.5, 0.15);
-        float run = bell(fract((row + bpos()) * 0.125) - 0.5, 0.17);
-        float chase = 0.33 + 0.73 * run + 0.27 * rig + rush + 0.41 * thump() + 0.79 * cue.x;
-        c += fade * (guide * (rail * (1.1 + song.z) + 1.48 * kerb)
-           + ice * (studs * (1.24 + strike()) + 0.31 * rail + 0.23 * kerb)) * chase;
-    }
-    c += lamp(strip, keyCol.rgb) * bell(p.y, 0.0025 + aa) * (1.3 + kickEnv());
-    c += ice * bell(p.y, 0.007 + aa) * bell(x, 0.152) * (0.79 + 0.53 * thump() + 0.92 * cue.x);
-    return deckBeacons(p, rig, guide, ice, c);
+vec3 moireSharp(vec2 uv, vec3 base) {
+    vec2 p = plane(uv);
+    float distance;
+    vec2 pleat;
+    vec2 phase = fringePhase(p, distance, pleat);
+    vec2 px = fwidth(phase);
+    vec2 contrast = 1.0 - smoothstep(vec2(0.17), vec2(0.62), px);
+    vec2 angle = phase * (2.0 * PI);
+    // Evaluate the crossings directly where resolved. At a distance
+    // integrate over the fast carrier but preserve the slow beat term.
+    vec2 line = 0.5 + 0.5 * contrast * cos(angle);
+    float diff = phase.x - phase.y;
+    float slow = 0.5 + 0.5 * cos(diff * 2.0 * PI) * (1.0 - smoothstep(0.17, 0.57, fwidth(diff)));
+    float weave = line.x * line.y + (1.0 - min(contrast.x, contrast.y)) * (slow - 0.5) * 0.25;
+    float u = motif.x + 0.18 * p.y + 0.16 * cos(3.9 * pleat.x);
+    float hold = 0.5 + 0.5 * sin(diff * 1.43 + 0.79 * drift.y);
+    float peak = weave * weave * (0.58 + 0.42 * hold);
+    float lace = (1.0 - line.x) * (1.0 - line.y) * slow * slow;
+    float fringe = abs(line.x - line.y) * (1.0 - slow);
+    vec3 yarn = dye(u);
+    vec3 c = yarn * peak * (0.34 + 0.48 * note() + 0.45 * aim.w);
+    c += dye(u + 0.23) * lace * (0.13 + 0.24 * score.x + 0.28 * snapLight());
+    c += dye(u + 0.42) * fringe * fringe * (0.071 + 0.11 * hold + 0.13 * strike());
+    // Orient two moving reflections with the local surface, including
+    // the tiny ridges on each strand that are visible at this resolution.
+    vec2 slope;
+    vec3 ridge = moireRelief(phase, slow, slope);
+    slope -= 0.00052 * PI * contrast * sin(angle);
+    vec2 grad = vec2(dot(slope, dFdx(phase)), dot(slope, dFdy(phase))) * res.y;
+    vec2 swell = vec2(dFdx(distance), dFdy(distance)) * res.y;
+    vec3 n = normalize(vec3(-0.49 * grad - 0.39 * swell, 1.0));
+    float az = 0.29 * drift.y + 6.28 * motif.x;
+    vec3 key = normalize(vec3(cos(az), sin(az), 0.72));
+    vec3 halfVector = normalize(key + vec3(0.0, 0.0, 1.0));
+    float diffuse = max(0.0, dot(n, key));
+    // Broaden sub-pixel reflections where both line families crowd
+    // together. Conserve their energy instead of leaving flashing dots.
+    float width = fwidth(diff);
+    float focus = 1.0 / (1.0 + 148.0 * width * width);
+    float polish = pow(max(0.0, dot(n, halfVector)), 2.0 + 17.0 * focus) * focus;
+    float rim = pow(max(0.0, 1.0 - n.z), 2.0);
+    float bright = 0.21 + 0.79 * smoothstep(0.003, 0.053, ridge.x);
+    c *= bright * (0.23 + 1.16 * diffuse + 0.39 * ridge.y);
+    vec3 pearl = glintColour(yarn);
+    c += yarn * (0.038 + 0.19 * diffuse * bright);
+    c += pearl * polish * (0.31 + 0.54 * ridge.z + 0.68 * ridge.y) * (0.35 + 0.65 * line.x);
+    c += dye(u + 0.39) * rim * slow * (0.16 + 0.37 * hatEnv() + 0.49 * ridge.y);
+    // At close range a narrow specular thread runs through each broad
+    // strand. It disappears before the strand itself goes sub-pixel.
+    vec2 filament = line * line;
+    filament *= filament;
+    filament *= filament;
+    filament *= filament * contrast;
+    // A silk thread reflects across its axis. Build the actual tangent
+    // on the rolled sheet so the highlight sweeps around each fold.
+    vec3 tangent = cross(n, vec3(dFdx(phase.x), dFdy(phase.x), 0.0));
+    tangent *= inversesqrt(max(1.e-10, dot(tangent, tangent)));
+    float along = dot(tangent, halfVector);
+    float sheen = pow(max(0.0, 1.0 - along * along), 11.0) * focus;
+    float satin = mix(filament.x, filament.y, line.y) * (0.23 + 0.77 * diffuse);
+    c += pearl * satin * (0.18 + 0.41 * timbre.z + 0.31 * hatEnv() + 0.61 * sheen);
+    c += pearl * sheen * bright * (0.026 + 0.18 * line.x) * (0.57 + 0.6 * ridge.z);
+    c *= moireShade(pleat);
+    // Crossings catch two grazing reflections. Sample the filtered
+    // carriers so a distant reflection blends into a continuous sheen.
+    float glint = bell(pleat.x + 0.046, 0.037) * (0.31 + 0.69 * line.x);
+    float reverse = bell(pleat.x - 0.069, 0.017) * (0.42 + 0.58 * line.y);
+    vec3 silk = glintColour(dye(motif.x + 0.16 * distance));
+    float flare = 0.39 + 0.54 * melody.y + 0.62 * melody.w + 0.72 * pleat.y;
+    c += silk * glint * flare * (0.31 + 0.72 * slow + 0.45 * timbre.z * line.y);
+    c += pearl * reverse * (0.16 + 0.56 * motif.y + 0.41 * arrange.z);
+    float haze = smoothstep(1.22, 2.43, distance);
+    float shade = 1.06 - 0.26 * smoothstep(0.88, 2.05, distance) - 0.50 * haze;
+    return base * (0.37 + 0.51 * bright) * (1.0 - 0.61 * haze) + yarn * 0.061 * haze
+         + c * shade * (0.69 + 0.31 * level() + 0.45 * thump() + 0.45 * cue.x);
 }

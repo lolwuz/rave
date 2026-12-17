@@ -65,158 +65,125 @@ vec3 panelRoom(vec2 uv, bool fine) {
     return tiles + lamps * energy * (0.65 + 0.58 * level());
 }
 
-// Kinetic curtain. Three rows of winches suspend glass lamps above a
-// reflecting pool. Work in screen heights, with the water at height zero.
-const float SILK_WATER = 0.21;
-
-// The motors follow the bar. Slower waves cross the room, then the
-// three banks gather into a chevron and pull apart into high arches.
-float silkWinch(float x, float z, float seed, float band, float open) {
-    float ph = barPhase();
-    float side = abs(x);
-    float turn = ph * 0.25 + 6.28 * fx.z;
-    float wave = sin(5.2 * x - turn + 4.6 * z + 0.34 * sin(turn * 2.0));
-    float arch = cos(5.8 * side - 2.3 * z + 1.45 * cos(turn));
-    float weave = smoothstep(-0.67, 0.67, sin(ph * 0.125 + 6.28 * fx.z));
-    float shape = mix(wave, arch, weave);
-    float fold = sin(10.2 * x + 0.5 * ph + 5.3 * z + 0.18 * seed);
-    float y = 0.235 + z * 0.24 + (0.123 + 0.061 * z) * shape + 0.044 * fold;
-    // The front bank lifts into a proscenium. A second, inverted
-    // curve reaches for the water through the opening.
-    float crown = cos(side * PI);
-    float high = 0.33 + 0.17 * z + (z - 0.43) * 0.35 * crown
-               + 0.111 * sin(side * 9.0 - 0.5 * ph + z * 4.4);
-    y = mix(y, high, open * (0.67 + 0.32 * cos(turn * 0.5)));
-    float gathered = 0.15 + 0.38 * side + 0.105 * z + 0.05 * cos(13.0 * side - ph);
-    y = mix(y, gathered, 0.89 * song.z);
-    float lift = 0.058 * (0.54 - band) + 0.013 * sin(ph * 0.5 + 17.0 * seed);
-    float tug = 0.022 * thump() * (1.0 - side) - 0.019 * snapLight() * side;
-    return clamp(y + lift - tug + 0.061 * cue.x * (2.0 * z - 1.0), 0.045, 0.69);
+// Glitch. Horizontal slices of the live waveform shear and smear in
+// different directions. Pitch memory sets the length of each tear.
+vec3 glitchSlice(vec2 uv, vec2 p, float layer, bool fine) {
+    float t = drift.w;
+    float body = mix(1., arrange.x, music());
+    float tear = .008 + (.18 * snapLight() + .082 * note() + .14 * arrange.z) * body;
+    float y = p.y + .039 * sin(3. * p.x + .71 * drift.x) * (.32 + song.z);
+    float row = (y + .023 * sin(.65 * t)) * 37.;
+    float line = floor(row);
+    float salt = hash12(vec2(line, fx.z * 101. + layer));
+    // Sample-and-hold: each strip reads a different moment of the
+    // melody. A sparse passage locks the strips back into one signal.
+    float history = clamp(abs(line) * .052, .0, 1.5);
+    float signal = leadAt(history);
+    float lock = bell(y - .27 * signal, .062 + .064 * melody.y);
+    float ricochet = bell(abs(y) + .47 * log(max(.001, arrange.y)), .073);
+    float lo = floor(y * 13. + .53 * sin(t * .44));
+    float speed = sin(8. * lo + .84 * t + layer) + fx.x;
+    float offset = .087 * speed * body + .12 * sin(y * 6. + t) + tear * (salt - .5) * 2.;
+    offset += .38 * signal + .23 * ricochet * (salt - .5);
+    float x = p.x + offset;
+    float freq = .5 + .5 * sin(y * 8. + .17 * drift.y + .7 * salt);
+    float amp = mix(spectrumAt(freq, .2 + .98 * abs(x)), bandAt(freq), .48);
+    float ridge = .25 * sin(4. * y + drift.y) + .091 * cos(12. * y + .81 * t);
+    float width = .11 + .09 * body + amp * .58 + thump() * .16;
+    float u = (x - ridge) / width;
+    float presence = bell(u, .61);
+    float freqLine = .5 + .5 * sin((x - ridge) * (34. + 13. * salt) + 32. * amp);
+    float ink = traces(clamp(.5 + .49 * u, 0., 1.)).y;
+    float paint = bell(u - .38 * ink, .062 + .13 * salt) + (.062 + .32 * snapLight()) * pow(freqLine, 5.);
+    float strength = .16 + .94 * amp + .46 * note() + .63 * snapLight();
+    vec3 tint = dye(.4 + .33 * speed + .32 * amp + .16 * salt + .11 * layer);
+    vec3 c = tint * strength * presence * (.045 + paint);
+    // A streak of sound fractures into thin slivers of different depths.
+    // Stagger the track speeds so the cuts shear past one another, even
+    // while the centre of the waveform stands still.
+    float lane = fract(row) - .5;
+    float z = hash12(vec2(line * .47, fx.z * 31.7));
+    float bank = floor(line / 4.);
+    float dir = 2. * step(.5, hash12(vec2(bank, .64))) - 1.;
+    float band = abs(fract((line + 24.) / 48.) * 2. - 1.);
+    vec3 v = voice(band);
+    float splitX = dir * (p.x + .26 * offset - .44 * ridge) / (.69 + .65 * z);
+    float dx = splitX - .11 * sin(1.7 * t + bank);
+    float endX = .11 + .59 * v.x + .16 * salt + .11 * snapLight();
+    float lengthX = endX - dx;
+    float mask = smoothstep(-.06, .105, dx) * smoothstep(-.002, .003, lengthX);
+    float cut = smoothstep(.16, .43, z);
+    float attackLight = .23 + .63 * v.z + .45 * snapLight() + .22 * note() + .31 * ricochet;
+    vec3 foil = dye(.37 * z + .59 * band + .067 * drift.y);
+    // A diagonal break in the data catches passing tones. Its upper
+    // face mirrors the preceding layer, its lower lip casts a shadow.
+    float joint = x - ridge + .16 * sin(y * 7. + motif.x * 6.28);
+    float size = .016 + .04 * z + .08 * lock;
+    float edgeLight = bell(joint, .004 + .94 / res.y);
+    float bevelZone = smoothstep(-.006, .004, joint) * (1. - smoothstep(.7 * size, size, joint));
+    float readout = .5 + .5 * cos(13. * y + drift.y + 3. * signal);
+    vec3 tracer = glintColour(foil);
+    c *= .29 + .71 * body;
+    c += tracer * bell(joint, .028) * (.17 + .57 * lock + .4 * ricochet);
+    if (fine) {
+        float wire = bell(lane, .052 + 21. / res.y);
+        float scan = .55 + .45 * sin(uv.y * res.y * 2.1);
+        vec3 split = texture(prevTex, fbUV(uv + vec2(dir * tear * .44, 0.))).rgb;
+        // Alternate opaque voids and razor-thin emissive edges. Reassemble
+        // the pieces in a different order with each snare.
+        float run = lengthX * (13. + 24. * salt) + t * (z + .34);
+        float data = hash12(vec2(floor(run), line + floor(sseed.x * 17.)));
+        float bits = smoothstep(.46, .74, data) * smoothstep(.54, .62, fract(run));
+        float space = smoothstep(.24, .45, abs(lane));
+        float front = cut * mask * (.22 + .78 * body);
+        float bevel = bell(lane + .24, .041 + 16. / res.y);
+        float broken = bell(lane - .10, .086 + 12. / res.y) * bits;
+        vec3 lip = glintColour(foil);
+        vec3 shards = front * (foil * (.18 * (1. - space) + .66 * broken) + lip * .68 * bevel);
+        float pin = bell(lengthX - .006, .004 + .011 * v.z) * bell(lane, .21);
+        shards += lip * cut * pin * (.42 + 1.9 * v.z);
+        float gap = 1. - .82 * front - .16 * space;
+        vec3 behind = (c * (.46 + .74 * wire) + .41 * split) * (.88 + .12 * scan);
+        vec2 shift = vec2((.17 + .09 * motif.y) * dir * z, (salt - .5) * .16);
+        vec3 reflection = texture(prevTex, fbUV(uv + shift)).rgb;
+        // A narrow exposure runs along the moving shutter on the snare.
+        // Between hits the slats form a coherent illuminated surface.
+        float scanX = dx - 1.9 * ages2.x / tscale();
+        float sweep = bell(scanX, .041 + .12 * salt) * mask;
+        float roll = smoothstep(-.44, .36, lane);
+        float face = mask * (1. - space) * (.071 + .24 * roll * roll);
+        vec3 composite = behind * gap + shards * attackLight;
+        composite += foil * (face * (.26 + v.x) + .31 * sweep) * body;
+        composite += lip * bevel * sweep * (.51 + .8 * v.x);
+        composite *= 1. - .82 * bell(joint + .052, .047);
+        composite = mix(composite, reflection * .93 + foil * (.07 + .45 * readout), bevelZone);
+        float beam = .36 + .64 * readout + lock * (.79 + melody.w) + .6 * ricochet;
+        return composite + tracer * edgeLight * beam * (1. - .62 * space);
+    }
+    c += foil * bell(lengthX, .041) * attackLight * cut * .52;
+    return c;
 }
 
-// A fluted glass capsule, an opaque collar and a bright bead at the
-// bottom. Keep the colour in the edges when the centre goes white.
-vec3 silkGlass(vec2 q, float aa, vec3 dye, vec3 spark, float light) {
-    float d = length(vec2(q.x, q.y - clamp(q.y, 0.0, 2.7)));
-    float glass = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, d);
-    float rim = bell(d - 0.85, 0.10 + aa);
-    float core = bell(q.x, 0.21 + aa);
-    float glint = bell(q.x + 0.55, 0.10 + aa) * bell(q.y - 1.78, 1.34);
-    float bead = bell(length(q - vec2(-0.08, 0.04)), 0.46 + aa);
-    float neck = bell(q.y - 3.92, 0.18 + aa) * (1.0 - smoothstep(0.52, 0.72 + aa, abs(q.x)));
-    vec3 c = dye * (0.35 + rim + 0.68 * core) + spark * (glint + 1.52 * bead);
-    return c * glass * light + neck * (0.65 * dye + 0.28 * spark);
-}
-
-vec3 silkBank(vec2 p, float z, bool fine, float open, vec3 truss) {
-    float ph = barPhase();
-    float pitch = 0.020 + 0.042 * z * z;
-    float drift = 0.055 * (z + 0.25) * sin(ph * 0.125 + 1.7 * z + fx.z * 6.28);
-    // A very small pendulum swing at the bottom of each taut cable.
-    float sway = (0.83 - p.y) * (0.013 * sin(ph * 0.5 + 2.8 * p.x + 4.0 * z) + fx.x * 0.041);
-    float slot = (p.x + drift + sway) / pitch + z * 0.71;
-    float i = floor(slot);
-    float dx = (fract(slot) - 0.5) * pitch;
-    float x = 2.0 * (i + 0.5 - z * 0.71) * pitch / aspect();
-    float index = clamp(0.5 + 0.5 * x, 0.0, 1.0);
-    float side = min(1.0, abs(x));
-    float seed = hash12(vec2(i, z + 3.82));
-    float band = mix(bandAt(side), peakAt(side), 0.45);
-    float y = silkWinch(x, z, seed, band, open);
-    float dy = p.y - y;
-    float radius = pitch * (0.166 + 0.040 * seed) * (1.0 + 0.11 * thump());
-    float along = clamp((0.82 - p.y) / (0.82 - y), 0.0, 1.0);
-    float cable = smoothstep(3.55 * radius, 4.1 * radius, dy);
-    float lane = 0.5 + 0.5 * cos(i * PI + 2.0 * ph + z * PI);
-    float chase = 0.5 + 0.5 * cos(11.0 * side - ph + 5.0 * z);
-    float burst = bell(side - 1.56 * ages.x / tscale(), 0.145) * rhythm.y;
-    float front = bell(side - 1.02 * ages2.z / tscale(), 0.16);
-    // Light descends through the cable in two beats. On the answer
-    // a second packet climbs the alternating strands from the lens.
-    float travel = bpos() * 0.5 + 0.17 * z - 0.28 * side;
-    float packet = bell(fract(travel - along * 0.78 + 0.5) - 0.5, 0.068);
-    float answer = bell(fract(travel + along * 0.85) - 0.5, 0.039);
-    float flash = (0.5 + 0.5 * cue.w) * (strike() + 0.83 * snapLight() * lane);
-    float fuel = 0.42 + 0.38 * level() + 0.18 * song.z + 0.34 * cue.x;
-    float lampPower = (0.51 + 0.53 * chase + 0.40 * band + 0.76 * thump()
-                     + 0.95 * flash + 0.77 * burst + 0.72 * note() * (1.0 - lane)) * fuel;
-    float tint = 0.5 + 0.5 * sin(x * 4.8 + z * 3.8 - ph * 0.25);
-    vec3 hue = mix(keyCol.rgb, fillCol.rgb, tint);
-    vec3 signal = histAt(index, along * tscale() * (0.82 + 0.34 * z));
-    vec3 dye = lamp(signal + 0.4 * truss, hue) + hue * music() * (0.36 + 0.24 * z);
-    vec3 spark = mix(accCol.rgb, vec3(1.0), 0.30 + 0.22 * flash) * music();
-    float bank = 0.54 + 0.46 * z;
-    float flow = packet * (0.54 + 0.82 * note()) + answer * (0.16 + 0.84 * snapLight() + song.z) * lane;
-    if (!fine) {
-        // Shafts in mist, including the beam below each pendant and
-        // the coloured ellipse it casts on the surface of the pool.
-        float shaft = bell(dx, pitch * 0.25);
-        float cone = max(0.0, -dy);
-        float beam = bell(dx, 0.68 * radius + cone * 0.032);
-        float wash = (0.022 + 0.080 * chase + 0.12 * flow + 0.043 * burst) * cable;
-        float pool = bell(p.y, 0.017 + 0.021 * y) * (0.18 + 0.42 * thump() + 0.44 * front);
-        float water = (0.036 + 0.075 * open + 0.13 * note() + 0.11 * burst)
-                    * smoothstep(0.0, radius, cone) * exp(-cone * 4.2);
-        float aura = bell(dy - radius, 0.038 + 2.35 * radius) * (0.19 + 0.66 * shaft);
-        return dye * bank * (wash * shaft + lampPower * (aura + beam * (water + pool)));
+vec3 glitchField(vec2 uv, bool fine) {
+    // Send the slices down a twisting corridor. The apparent width of
+    // a scanline follows its distance from the eye, even in reverse.
+    float pos = .92 * travel.x;
+    vec2 p = plane(uv);
+    vec2 focus = vec2(.14 * sin(.71 * pos) + .085 * fx.x, .1 * cos(.58 * pos));
+    vec3 c = vec3(0.);
+    for (int j = 3; j > 0; --j) {
+        float layer = floor(pos) + float(j);
+        float z = .94 * (layer - pos);
+        vec2 q = (p - focus) * z;
+        q = spin2(.11 * sin(.89 * layer) + .084 * travel.w + .27 * motif.z) * q;
+        q.x += .34 * cos(2.7 * layer + fx.z * 6.28);
+        float fade = smoothstep(.12, .57, z) * (1. - smoothstep(1.48, 2.81, z));
+        fade *= 1. - smoothstep(.39, .78, abs(q.y));
+        vec3 slice = glitchSlice(uv, q, layer, fine);
+        c = mix(c, max(c * .59, slice), fade);
     }
-    float px = 0.81 / res.y;
-    float width = pitch * 0.038;
-    float fibre = bell(dx, width + px) * (width + 0.0008) / (width + px);
-    float beads = bell(fract((dy - 4.0 * radius) / (0.018 + 0.012 * z)) - 0.5, 0.17 + px / pitch);
-    float dimmer = 0.23 + 0.49 * chase + 0.28 * band + 0.58 * burst + 0.56 * front + 0.31 * thump();
-    vec3 c = dye * dimmer * (0.34 + 0.83 * beads) * fuel;
-    c += (1.4 * dye + 0.48 * spark) * flow + spark * beads * flash * (0.17 + 0.66 * chase);
-    c *= fibre * cable;
-    if (abs(dy) < 5.0 * radius + px) {
-        c += silkGlass(vec2(dx, dy) / radius, px / radius, dye, spark, lampPower * 1.72);
-    }
-    // A backbeat releases beads of light from the pendants. Vary the
-    // release times so the lowest ones reach the water in a ripple.
-    float fall = max(0.0, ages2.x / tscale() - seed * 0.14);
-    float gap = -dy - fall * fall * 1.23;
-    float tail = bell(gap, 0.003 + min(0.07, fall * 0.12)) * step(gap, 0.0);
-    float drop = bell(gap, 0.0035 + px) + 0.31 * tail;
-    c += (spark + dye) * drop * smoothstep(0.35, 0.89, seed) * smoothstep(0.0, 0.032, -dy)
-       * bell(dx, 0.27 * radius + px) * (0.63 + 0.84 * open);
-    return c * bank;
-}
-
-vec3 silkCurtain(vec2 uv, bool fine) {
-    vec2 p = vec2((uv.x - 0.5) * aspect(), uv.y - SILK_WATER);
-    float reflectionGain = 1.0;
-    float open = smoothstep(0.47, 0.94, level() + 0.14 * song.y + 0.38 * cue.x);
-    vec3 surface = vec3(0.0);
-    if (p.y < 0.0) {
-        float depth = -p.y / SILK_WATER;
-        vec2 water = vec2(p.x * 19.0, depth * 92.0 - tm.x * 0.91);
-        float grain = vnoise(water) - 0.5;
-        float chop = vnoise(water * 2.7 + tm.x * 0.54) - 0.5;
-        float rip = length(vec2(p.x, 1.7 * p.y)) - 1.84 * ages.x / tscale();
-        float ring = bell(rip, 0.067) * rhythm.y;
-        p.x += (grain + 0.53 * chop) * (0.009 + 0.045 * depth + 0.043 * ring);
-        p.y = depth * (0.69 + 0.056 * grain + 0.055 * chop + 0.027 * ring);
-        reflectionGain = (0.62 - 0.31 * depth) * (0.78 + 1.2 * chop);
-        surface = music() * mix(fillCol.rgb, accCol.rgb, depth) * ring * (0.25 + chop) * 0.24;
-    }
-    vec3 truss = ledTop(uv.x);
-    vec3 foot = lamp(led(uv.x), keyCol.rgb);
-    vec3 c = vec3(0.0);
-    int banks = upTo(3);
-    for (int j = 0; j < banks; ++j) {
-        c += silkBank(p, 0.5 * float(j), fine, open, truss);
-    }
-    if (!fine) {
-        float air = fbm(p * vec2(3.9, 6.2) + vec2(0.064, -0.18) * tm.x);
-        c *= 0.32 + 1.54 * air * air;
-        c += foot * air * bell(p.y, 0.133) * (0.26 + 0.44 * thump());
-        c += mix(keyCol.rgb, fillCol.rgb, uv.x) * music() * air * air
-           * (0.075 + 0.066 * note()) * bell(p.y - 0.24, 0.24);
-    } else {
-        float pixel = bell(fract(uv.x * clamp(nLeds(), 52.0, 112.0)) - 0.5, 0.22);
-        float pass = bell(abs(p.x) - ages2.z * 1.45 / tscale(), 0.14);
-        c += foot * (0.48 + 1.73 * pixel + 1.2 * pass + thump()) * bell(p.y - 0.007, 0.0043);
-        c += dust(uv, foot + truss) * 0.60;
-    }
-    return max(vec3(0.0), c * reflectionGain + surface);
+    if (fine) return c;
+    vec2 smear = vec2(.37 * sin(floor(p.y * 23.) + drift.x) + .5 * snapLight(), .12 * cos(4. * p.x + drift.z));
+    vec2 back = uv - min(tm.y, .044) * (smear + (p - focus) * travel.y) / vec2(aspect(), 1.);
+    return max(c * .54, echoAt(back, 7.9 + 3.8 * (1. - arrange.x)));
 }

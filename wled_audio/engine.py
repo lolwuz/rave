@@ -545,10 +545,13 @@ class Engine(threading.Thread):
             top = np.zeros_like(img) if self.director.has_top else None
         # pads, keys, wheels and knobs of the controller, on top of whatever is showing
         has_top = top is not None and self.director.has_top
-        img, live_top = self.midi.render(img, top if has_top else None, f, dt, self.director._current_palette(),
+        # Freeze the gradient mid-fade for MIDI, the game and the frame
+        # queue. The desktop preview may be several frames ahead.
+        palette = self.director._current_palette()
+        img, live_top = self.midi.render(img, top if has_top else None, f, dt, palette,
                                          strobe_ok=bool(self.s["strobe"]), solo=source == "midi")
         if self.game.on:                      # the pad game: every hit flashes its lane's quarter of the strip
-            img = self.game.render(img, self.director._current_palette().lut)
+            img = self.game.render(img, palette.lut)
         top = live_top if has_top else img
         if self.midi.active or source == "midi":
             idle_look = False                 # someone is playing the lights: don't hand back or fade
@@ -577,13 +580,16 @@ class Engine(threading.Thread):
 
         d = self.director
         music = (scr is None or source == "both") and source != "midi"
+        # A soft lighting scene can accompany a rhythmically busy track.
+        # Keep its no-flash policy separate from the speed of the picture.
         show = dict(role=d.role if music else "", lift=d.lift, calm=d.calm or not d.profile().hits,
+                    song_calm=d.calm, speed=self.s["speed"],
                     audio_driven=source == "music" and not self.midi.active and not self.game.on
                                  and not (idle_look and mode == "idle"),
                     seed=d.theme.seed if d.theme else 0, title=d.song_title, scene=d.scene_title(),
                     genre=d.genre, music=music, strobe=d.strobe_ok, build=d.build if music else 0.0,
                     breath=d.breath if music else 0.0, impact=d.impact if music else 0.0,
-                    roles=d._current_palette().roles, wave=self.capture.ring.latest(1536))
+                    roles=palette.roles, lut=palette.lut, wave=self.capture.ring.latest(1536))
         picture = (vis, vis_top, f, max(d.hit, self.midi.blind, self.game.blind), show)
         # With slow speakers, delay the whole frame once. Keep the waveform,
         # live drums, lights and preview together as the song goes in/out of sync.

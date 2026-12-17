@@ -1,175 +1,164 @@
-// Arena. Coordinates are in screen heights, relative to the centre of the deck.
-// The rig and its reflection share the same projection. Keep the fine LED faces
-// in the full-resolution pass and the moving heads in the haze pass.
-const float DECK = 0.235;
-vec2 stagePoint(vec2 uv) {
-    float y = uv.y - DECK;
-    float x = (uv.x - 0.5) * aspect();
-    if (y < 0.0) {
-        // A grazing reflection breaks up in the grain of the floor.
-        float ripple = vnoise(vec2(x * 13.0, y * 360.0 + tm.x * 0.75)) - 0.5;
-        x += ripple * (0.008 - 0.09 * y);
-        y = -y * (1.72 + 0.48 * ripple);
-    }
-    return vec2(x, y);
-}
-float reflection(vec2 uv) {
-    if (uv.y >= DECK) return 1.0;
-    return (0.08 + 0.23 * hash12(floor(uv * vec2(125.0, 620.0)))) * exp((uv.y - DECK) * 5.0);
-}
-float haloRadius() {
-    return (0.181 + 0.038 * level() + 0.014 * kickEnv() + 0.024 * thump() + 0.042 * cue.x - 0.065 * song.z)
-           * min(1.0, aspect() * 1.2);
+// Recursion. Follow a complex quadratic orbit. The spectrum changes the
+// trap rather than the exponent, keeping the fine structure continuous.
+vec2 complexRoot(vec2 z) {
+    vec2 pair = sqrt(max(vec2(0.), .5 * (length(z) + vec2(z.x, -z.x))));
+    return vec2(pair.x, z.y < 0. ? -pair.y : pair.y);
 }
 
-vec3 arenaLight(vec2 uv) {
-    vec2 p = stagePoint(uv);
-    float side = sign(p.x);
-    float x = abs(p.x);
-    float b = song.z;
-    float rig = smoothstep(0.26, 0.95, level() + 0.17 * song.y + 0.50 * cue.x);
-    float pan = side * fx.x;
-    float phase = barPhase();
-    float swing = sin(phase * 0.25 + 6.28 * fx.z);
-    float fan = 0.24 + 0.49 * rig + 0.28 * thump() + 0.26 * cue.x;
-    // Alternate banks answer the melody. The beat opens the floor
-    // fixtures, the backbeat splits the overhead beams in opposition.
-    float call = cos(phase * 2.0 + fx.z * PI);
-    float flare = strike();
-    float smoke = fbm(p * vec2(3.2, 4.9) + vec2(tm.x * 0.085, -tm.x * 0.21));
-    float haze = (0.18 + 1.65 * smoke * smoke) * (1.0 + 0.22 * pan);
-    float radius = haloRadius();
-    float r = length(p - vec2(0.0, 0.355));
-    vec3 sky = mix(keyCol.rgb, fillCol.rgb, smoothstep(0.05, 0.72, x));
-    vec3 c = sky * music() * (0.04 * bell(r - radius, 0.23) + 0.032 * bell(p.y, 0.23));
-    // Both sides are a mirror pair. Each group swings as a unit for four
-    // bars, folds in on a build, then splays out from the downbeat.
-    for (int j = 0; j < 8; ++j) {
-        float i = float(j);
-        bool high = j >= 5;
-        float lane = high ? (i - 6.0) * 0.5 : (i - 2.0) * 0.25;
-        float bank = high ? 0.50 + lane * 0.50 : 0.435 + lane * 0.55;
-        bank *= min(1.0, aspect() / 1.72);
-        float along = high ? 0.79 - p.y : p.y;
-        float reach = high ? 0.37 * cos(phase * 0.5 + 2.2 * lane) - 0.20
-                           : -0.07 + 0.35 * swing + lane * fan;
-        float pair = (j % 2 == 0) ? 1.0 : -1.0;
-        reach += high ? 0.28 * lane * snapLight() : 0.058 * pair * note();
-        float target = -bank * (high ? 1.25 : 1.48) + lane * (0.10 + 0.14 * note());
-        float slope = mix(reach, target, b);
-        float width = 0.0045 + along * (high ? 0.065 + 0.046 * snapLight() : 0.026 + 0.019 * audio.y + 0.018 * thump());
-        float d = x - bank - slope * along;
-        float beam = bell(d, width) + 0.19 * bell(d, width * 2.5);
-        // Stripes from a gobo in the shaft. Only the bright slits open on accents.
-        beam *= 0.87 + 0.13 * cos(d / width * 8.0 + phase * 0.5);
-        float sourceX = 0.5 + side * bank / aspect();
-        vec3 ledC = high ? ledTop(sourceX) : led(sourceX);
-        vec3 tint = high ? fillCol.rgb : mix(keyCol.rgb, accCol.rgb, 0.5 + lane);
-        float chase = 0.5 + 0.5 * cos(phase * 2.0 - lane * 4.0);
-        float open = high ? (0.13 + 0.61 * rig + 1.12 * snapLight()) : (0.35 + 1.42 * thump() + downEnv() * 0.40);
-        if (j % 2 == 1) open *= 0.09 + rig + b * 0.55;
-        open += (0.70 + 0.43 * pair * call) * flare;
-        open *= 0.46 + 0.54 * chase + 0.32 * cue.x;
-        c += lamp(ledC, tint) * beam * open * exp(-along * 1.8);
+vec4 recursionOrbit(vec2 z, vec2 k, float zoom, float t) {
+    float orbit = .47 + .13 * sin(.93 * drift.x + 6.28 * motif.x) + .066 * flex.x;
+    float lead = .16 * leadAt(.0) + .093 * leadAt(.21);
+    float turn = .44 * drift.y + .94 * motif.y;
+    float body = mix(1., arrange.x, music());
+    vec2 trap = vec2(5.);
+    float age = 0., stripe = 0., slope = 0.;
+    float footprint = max(zoom / res.w, .0001);
+    int count = upTo(24);
+    for (int j = 0; j < count; ++j) {
+        float rr = dot(z, z);
+        if (rr > 9.) break;
+        // Beyond one pixel, suppress chaotic flicker and let the echo carry the detail.
+        float coverage = 1. / (1. + footprint * 3.);
+        vec2 d = abs(vec2(rr - orbit, z.y - lead + .24 * sin(4. * z.x + turn)));
+        d += .16 * footprint + float(j) * .0019;
+        trap = min(trap, d);
+        stripe += coverage * cos(z.x * 9. - z.y * 6. + t);
+        slope += coverage * sin(5. * z.y + z.x * 4.1 + t * .6) / (1. + .17 * float(j));
+        age += coverage;
+        footprint *= max(.1, 2. * sqrt(rr));
+        z = vec2(z.x * z.x - z.y * z.y, 2. * z.x * z.y) + k;
     }
-    // A laser scanner at each wing. A narrow, travelling line fans into a
-    // sheet on the snare. Its sweep has the same period at every frame rate.
-    float sourceX = min(0.78, aspect() * 0.47);
-    float blades = 0.023 + 0.048 * rig + 0.078 * snapLight();
-    float laser = 0.0;
-    for (int k = 0; k < 2; k++) {
-        vec2 ray = vec2(sourceX + (k == 1 ? x : -x), p.y - 0.08);
-        float beamAngle = atan(ray.y, ray.x) - (0.37 + 0.24 * sin(phase * 0.5) + 0.35 * b);
-        float lines = bell(fract(beamAngle / blades + 0.5) - 0.5, 0.052);
-        float gate = 1.0 - smoothstep(2.1, 2.6, abs(beamAngle) / blades);
-        laser += (0.06 + lines) * gate * exp(-1.35 * length(ray));
-    }
-    c += accCol.rgb * music() * laser * (rig * 0.32 + b * 0.7 + 0.86 * snapLight() + 0.44 * note()) * (0.55 + 0.45 * cue.w);
-    c *= haze;
-    // The light leaking from behind the halo catches drifting smoke.
-    float rim = bell(r - radius, 0.044) + 0.42 * bell(r - radius, 0.118);
-    c += sky * music() * rim * (0.065 + 0.29 * audio.x + 0.42 * cue.x + 0.38 * thump() + 0.16 * flare) * haze;
-    c *= mix(0.09, 1.0, smoothstep(radius - 0.045, radius + 0.015, r));
-    c += ledSoft(uv.x, 0.03) * bell(p.y, 0.10) * haze * 0.38;
-    return c * reflection(uv);
+    float colour = .022 * age + .023 * stripe + .14 * score.w;
+    float glint = exp(-trap.y * (46. + 22. * body - 12. * flex.z));
+    float lace = exp(-trap.x * 22.);
+    float detail = .5 + .5 * sin(1.47 * age + stripe * .93 + .76 * drift.z);
+    // Keep height independent of feedback. The orbit makes shelves that
+    // can block light from reaching the valley behind them. Where a note
+    // climbs a shelf, a short vein of light runs along its contour.
+    float terrace = .5 + .5 * sin(.91 * slope + .41 * age - .29 * drift.x);
+    float band = clamp(.48 + .039 * stripe + .12 * sin(.39 * slope), 0., 1.);
+    vec3 v = voice(band);
+    float rim = exp(-abs(terrace - .32 - .26 * v.x) * 37.);
+    float relief = clamp(.10 + .47 * terrace + .13 * detail + .22 * lace + .12 * glint + .12 * v.x, .0, 1.);
+    relief = mix(.29 + .48 * glint + .14 * terrace, relief, body);
+    vec3 c = dye(colour) * (.006 + .087 * pow(detail, 4.) + .66 * lace * lace);
+    // Let a hit light just the part of the orbit that carries its note.
+    // Global gain here would hit again in the bloom and hide the valleys.
+    float sweep = pow(.5 + .5 * cos(4. * slope + 7. * band - drift.y * 1.8), 3.);
+    c += dye(.22 + colour) * rim * (.11 + v.z * .73) * (.48 + .74 * sweep);
+    c *= .12 + .88 * body;
+    vec3 tracer = mix(dye(.49 + colour), keyCol.rgb, .33 * (1. - body));
+    c += tracer * glint * (.39 + .49 * v.x + .47 * snapLight() * sweep + .92 * melody.y);
+    // Follow the winding path rather than screen distance. In a sparse
+    // bar the illuminated stratum becomes the only moving contour.
+    float pulse = bell(.056 * age + .61 * log(max(.001, arrange.y)), .061) * sqrt(arrange.y);
+    float ember = pulse * lace + glint * (.68 * melody.w + .28 * arrange.z + .42 * sweep);
+    c += mix(tracer, vec3(music()), .48) * ember;
+    c *= (.66 + .33 * level() + .21 * flex.x);
+    return vec4(c, relief);
 }
 
-vec3 arenaSharp(vec2 uv) {
-    vec2 p = stagePoint(uv);
-    float x = abs(p.x);
-    float aa = max(0.001, 1.0 / res.y);
-    vec2 q = p - vec2(0.0, 0.355);
-    float r = length(q);
-    float a = atan(q.x, q.y) / (2.0 * PI) + 0.5;
-    float angle = a * 2.0 * PI;
-    float phase = barPhase();
-    float radius = haloRadius();
-    float d = r - radius;
-    float power = 0.42 + 0.54 * level() + 0.45 * cue.x;
-    // A ring of 96 short LED battens. Low frequencies sit at 6 o'clock,
-    // hats at the crown. The rotating gaps follow the bar, not wall time.
-    float f = abs(fract(a + 0.5) - 0.5) * 2.0;
-    float band = bandAt(f);
-    float sweep = 0.5 + 0.5 * cos(angle * 2.0 + phase);
-    vec3 core = mix(keyCol.rgb, fillCol.rgb, 0.5 + 0.5 * sin(angle + phase * 0.25));
-    vec3 accent = mix(accCol.rgb, vec3(1.0), 0.18 + 0.26 * cue.x);
-    vec3 ring = lamp(led(a), core) * 1.9 + core * music() * 0.45;
-    float ticks = smoothstep(0.08, 0.24 + 24.0 * aa, abs(fract(a * 96.0) - 0.5));
-    float response = mix(thump(), snapLight(), f) + 0.48 * note();
-    float end = 0.011 + band * (0.074 + 0.064 * song.z + 0.044 * cue.x) + 0.025 * response;
-    float bars = smoothstep(0.009, 0.009 + aa, d) * (1.0 - smoothstep(end, end + aa, d));
-    vec3 c = ring * (bell(d, 0.0035 + aa) * (1.3 + kickEnv()) + ticks * bars * (0.16 + sweep + 0.64 * response));
-    c += accent * music() * (bell(d, 0.0016 + aa) * 0.66 + ticks * bell(d - end, aa + 0.001) * 0.44);
-    float arcs = smoothstep(0.24, 0.35, cos(angle * 4.0 - phase));
-    c += ring * arcs * bell(d + 0.019, 0.0016 + aa) * (0.55 + snareEnv());
-    // Two filaments pick up the actual waveform inside the halo. Read
-    // forwards and backwards around the circle so the seam stays closed.
-    if (r < radius && music() > 0.001) {
-        float u = abs(fract(a + rhythm.x / 16.0) * 2.0 - 1.0);
-        vec2 signal = traces(u);
-        float z = 0.49 + 0.18 * signal.y + 0.088 * sin(angle * 3.0 - phase * 0.5) + 0.082 * note();
-        float braid = 0.10 * cos(angle * 5.0 + phase * 0.5) + (0.11 + 0.11 * snapLight()) * (signal.x - signal.y);
-        float filament = abs(r - z * radius) - abs(braid) * radius;
-        float density = 0.19 + audio.y * 0.54 + 0.54 * note() + 0.32 * strike();
-        vec3 inner = mix(core, accent, 0.35 + 0.35 * cos(2.0 * angle - phase));
-        c += inner * density * music() * (1.0 - 0.34 * kickEnv())
-           * (0.64 * bell(filament, aa + 0.0011) + 0.12 * bell(filament, 0.016));
+vec3 recursionLight(vec2 uv, out float relief) {
+    vec2 p = plane(uv);
+    float t = .19 * drift.w + 6.28 * fx.z;
+    vec2 centre = .144 * vec2(sin(t * 1.53), cos(t * 1.2));
+    centre += vec2(.15 * motif.z, .059 * (leadAt(.33) + leadAt(.55)));
+    vec2 q = spin2(.72 * t + .31 * sin(t) + .11 * travel.x) * (p - centre);
+    q /= max(.61, 1. - .55 * q.y);
+    vec2 k = vec2(-.749 + .043 * sin(t * 1.27 + motif.x * PI), .139 + .084 * cos(t * .91));
+    // A preimage of a repelling fixed point stays on the Julia boundary.
+    // Diving towards it keeps finding smaller detail as the music speeds up.
+    vec2 beta = .5 * (vec2(1., 0.) + complexRoot(vec2(1., 0.) - 4. * k));
+    vec2 focus = complexRoot(-beta - k);
+    focus = -complexRoot(-focus - k);
+    focus = complexRoot(focus - k);
+    focus = -complexRoot(-focus - k);
+    focus = -complexRoot(focus - k);
+    q += .019 * (sin(q.yx * 5. + drift.y * .43) - sin(drift.y * .43)) * (1. + fx.x);
+
+    // Join successive magnifications from the inside out. At a wrap the
+    // incoming scale is precisely the outgoing scale, in both directions.
+    float phase = fract(.39 * travel.x + .17);
+    float zoom = (1.52 + .16 * flex.w - .072 * aim.w + .31 * motif.w - .25 * arrange.w) * exp2(-2.2 * phase);
+    float r = length((p - centre) / vec2(aspect(), 1.));
+    float seam = phase - .43 * min(r, 1.);
+    float blend = smoothstep(.18, .56, seam);
+    vec4 field = vec4(0.);
+    if (blend < 1.) field = recursionOrbit(focus + zoom * q, k, zoom, t);
+    if (blend > 0.) {
+        float inner = zoom * exp2(2.2);
+        field = mix(field, recursionOrbit(focus + inner * q, k, inner, t), blend);
     }
-    // A kick ripples out through the dark centre, like a speaker cone.
-    float echo = ages.x * 2.0 / tscale();
-    float cone = radius * (1.0 - exp(-echo * 2.4));
-    float rim = bell(r - cone, aa + 0.002 + 0.007 * echo);
-    c += ring * rim * rhythm.y * exp(-echo * 2.8) * (0.25 + level());
-    // On the one, light races down the long wings of the stage in perspective.
-    float wing = x - 0.285;
-    float lane = log(1.0 + 1.7 * max(0.0, wing)) * 25.0;
-    float idx = floor(lane);
-    float face = abs(fract(lane) - 0.5);
-    float base = 0.044 - 0.019 * wing;
-    float h = (p.y - base) / (0.32 + wing * 0.6);
-    float meter = bandAt(fract(idx / 16.0));
-    float front = bell(wing - ages2.z * 0.85 / tscale(), 0.065);
-    float height = 0.15 + 0.34 * meter + 0.18 * level() + 0.11 * sin(idx * 0.82 - phase) + 0.12 * front;
-    height += 0.16 * thump() + (0.08 + 0.06 * cos(idx * PI)) * snapLight();
-    float grid = smoothstep(0.09, 0.20, abs(fract(h * 26.0) - 0.5));
-    float slat = 1.0 - smoothstep(0.25, 0.32, face);
-    vec3 side = lamp(led(uv.x), mix(fillCol.rgb, keyCol.rgb, meter));
-    if (wing > 0.0 && h > 0.0 && h < height) {
-        c += side * slat * grid * (0.19 + 0.75 * front + 0.51 * thump() + 0.29 * strike());
-        c += accent * music() * slat * bell(h - height, 0.018) * (0.28 + 0.55 * hatEnv());
+    relief = field.a;
+    vec2 offset = spin2(-.12 * tm.y) * (p - centre) * exp(-tm.y * (.59 * travel.y + .22 * thump()));
+    vec2 back = .5 + (centre + offset) / vec2(aspect(), 1.);
+    return max(field.rgb, echoAt(back, 9.2 + 5. * (1. - arrange.x)));
+}
+
+vec3 recursionSharp(vec2 uv, vec4 field) {
+    float t = .46 * drift.w + 6.28 * fx.z;
+    vec2 size = vec2(aspect(), 1.);
+    vec2 p = plane(uv);
+    // A short, oblique ray through the height in the light buffer's alpha.
+    // Interpolate the first crossing of the surface rather than snapping
+    // between steps when the virtual camera crosses the ridge.
+    vec2 eye = vec2(.65 * sin(t + .64 * travel.x) + fx.x * .37, .47 * cos(.74 * t + .47 * travel.x));
+    vec2 stepUV = (eye - p) * ((.043 + .014 * aim.w + .018 * motif.w) / 5.) / size;
+    vec4 sample0 = field;
+    vec2 hit = uv;
+    float last = 1. - field.a;
+    for (int i = 1; i <= 5; ++i) {
+        vec2 at = uv + float(i) * stepUV;
+        vec4 tap = textureLod(prevTex, fbUV(at), 0.);
+        float delta = 1. - float(i) * .2 - tap.a;
+        if (delta <= 0.) {
+            float blend = last / max(.0001, last - delta);
+            hit = at - (1. - blend) * stepUV;
+            sample0 = mix(sample0, tap, blend);
+            break;
+        }
+        last = delta;
+        sample0 = tap;
     }
-    // Footlights and a runway reflected in the floor.
-    vec3 foot = lamp(led(uv.x), keyCol.rgb);
-    c += foot * bell(p.y - 0.012, 0.002 + aa) * (0.9 + 1.3 * kickEnv());
-    float bulb = abs(fract(uv.x * min(96.0, nLeds())) - 0.5);
-    c += foot * bell(p.y - 0.018, 0.005 + aa) * bell(bulb, 0.25) * 2.0;
-    c *= power * reflection(uv);
-    if (uv.y < DECK) {
-        float z = (DECK - uv.y) / DECK;
-        float u = abs(uv.x - 0.5) * aspect() / (1.0 + 1.95 * z);
-        float tracks = bell(u - 0.14, 0.002 + aa) + 0.3 * bell(u - 0.155, 0.002 + aa);
-        float pass = bell(z - ages.x * 2.3 / tscale(), 0.22) * rhythm.y;
-        c += foot * tracks * (0.18 + 0.65 * pass) * (1.0 - z * 0.55);
-    }
-    return c;
+    // Sweep a grazing source round the shelves. Long shadows tighten on
+    // the kick, while the opposing light catches fine treble ridges.
+    float angle = t * 1.44 + 2.6 * motif.z;
+    vec2 lampDir = vec2(cos(angle), sin(angle));
+    vec2 px = 1.24 / res.zw;
+    vec2 dx = vec2(px.x, 0.), dy = vec2(0., px.y);
+    vec4 lo = texture(prevTex, fbUV(hit - dx));
+    vec4 hi = texture(prevTex, fbUV(hit + dx));
+    float below = texture(prevTex, fbUV(hit - dy)).a;
+    float above = texture(prevTex, fbUV(hit + dy)).a;
+    vec3 n = normalize(vec3(vec2(lo.a - hi.a, below - above) * res.w, 51.));
+    float shade = texture(prevTex, fbUV(hit + .031 * lampDir / size)).a - sample0.a;
+    float shadow = 1. - .76 * smoothstep(.032, .37, shade - .11 * thump());
+    vec3 l = normalize(vec3(lampDir, .41 + .33 * thump()));
+    float sun = max(dot(n, l), 0.);
+    float shine = pow(max(dot(n, normalize(l + vec3(0., 0., 1.))), .0), 22.);
+    float edge = min(1., length(hi.rgb - lo.rgb));
+    vec3 foil = dye(.11 + sample0.a * .48 + .12 * motif.x);
+    float lines = sample0.a * 15. + .27 * drift.z;
+    float contour = bell(fract(lines) - .5, .067) * (1. - smoothstep(.04, .39, fwidth(lines)));
+    vec3 stone = sample0.rgb * (.18 + 1.08 * sun + .13 * flex.y);
+    float crest = bell(sample0.a - .29 - .51 * ages.x / tscale(), .046) * rhythm.y;
+    stone += foil * (edge * (.64 + .47 * strike()) + .17 * contour * sun + .72 * crest * contour);
+    stone += glintColour(foil) * shine * (.42 + .65 * snapLight());
+    // Catch the skyline with a cold backlight. Occlusion at two
+    // distances separates large cliffs from the etched relief.
+    float ridge = textureLod(prevTex, fbUV(hit - .059 * lampDir / size), 0.).a;
+    float cavity = max(.0, .5 * (ridge + sample0.a + shade) - sample0.a);
+    float grazing = pow(1. - n.z, 3.) * max(.0, -dot(n.xy, lampDir));
+    vec3 side = mix(accCol.rgb, foil, .44);
+    stone += side * grazing * (.32 + .68 * timbre.z + .49 * arrange.z) * music();
+    // A ridge in a narrow pool of light stays in focus while the strata
+    // fade into mist beyond it. The player pulls the focus uphill.
+    float ridgeY = p.y + .22 * sin(2.1 * p.x + t) - .18 * leadAt(.29);
+    float focus = bell(ridgeY, .21 + .15 * motif.w);
+    float fog = smoothstep(.036, .58, ridgeY) * (.54 + .35 * (1. - sample0.a));
+    vec3 lit = stone * shadow * exp(-3.4 * cavity) + sample0.rgb * .071;
+    float edgeLight = bell(sample0.a - .63, .064) * (1. - n.z) * focus;
+    lit += glintColour(foil) * edgeLight * (.13 + .34 * melody.y + .33 * timbre.w);
+    lit *= .34 + .82 * focus;
+    return mix(lit, dye(.11) * .042, fog);
 }

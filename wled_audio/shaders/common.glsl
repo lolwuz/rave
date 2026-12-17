@@ -1,15 +1,25 @@
 // Shared by light.frag and composite.frag (build.py pastes it in where they say #include "common.glsl").
-// Every colour on screen comes from the LED strip (dataTex rows 0/1, histTex) or the show's palette (dataTex row 2).
+// The strip, the song's gradient and its key, fill and accent feed every look.
 
 #include "base.glsl"
 
 layout(binding = 1) uniform sampler2D dataTex;  // 256x4: row 0 bottom strip, row 1 top strip, row 2 palette, row 3 audio waveform
 layout(binding = 2) uniform sampler2D histTex;  // 60 rows/s: bottom strip RGB, bass contour in alpha
 layout(binding = 3) uniform sampler2D prevTex;  // light pass: previous light buffer; composite: the new one
+layout(binding = 4) uniform sampler2D spectralTex;  // 24 bands on the same clock as the strip
+
+float spectrumAt(float band, float secondsAgo) {
+    float row = hist.x - clamp(secondsAgo * hist.z, 0., hist.y - 3.);
+    return textureLod(spectralTex, vec2((.5 + 23. * clamp(band, 0., 1.)) / 24., (row + .5) / hist.y), 0.).r;
+}
 
 vec3 lin(vec3 c) { return pow(max(c, vec3(0.0)), vec3(2.2)); }
 float nLeds() { return max(show.z, 1.0); }
 float level() { return song.x; }                // how big this part of the song is
+float pitchAt(int i) {
+    int pc = clamp(i, 0, 11);
+    return harmony[pc >> 2][pc & 3];
+}
 float tscale() { return max(fx2.w, 0.3); }      // flashes last a share of the beat, like on the strip
 // the newest audio as a waveform, -1..1 (x = 0..1 spans about 20 ms, triggered so it stands still)
 vec2 traces(float x) {
@@ -45,6 +55,14 @@ float bandAt(float x) {
     return mix(bands[i >> 2][i & 3], bands[j >> 2][j & 3], fract(f));
 }
 
+// A continuous frequency axis lets a current move through the bands.
+// For discrete details sample the centre of a band at index / 23.
+vec3 voice(float x) {
+    float f = clamp(x, 0., 1.) * 23.;
+    int i = int(f);
+    return mix(voices[i].xyz, voices[min(i + 1, 23)].xyz, fract(f));
+}
+
 float kickEnv() { return rhythm.y * exp(-ages.x * 7.0 / tscale()); }
 float beatEnv() { return exp(-ages.y * 4.5 / tscale()); }
 float dropEnv() { return exp(-ages.z * 0.7) * (0.25 + 0.75 * cue.w); }
@@ -61,6 +79,55 @@ float strike() { return max(accents.w, 0.74 * max(accents.y, accents.z)); }
 float music() { return beat.w * rhythm.w; }
 float barPhase() { return rhythm.x * 2.0 * PI; }
 float bell(float d, float width) { float q = d / width; return exp(-q * q); }
+
+vec2 plane(vec2 uv) { return (uv - .5) * vec2(aspect(), 1.); }
+mat2 spin2(float a) { return mat2(cos(a), sin(a), -sin(a), cos(a)); }
+
+// Backtrace a fluid parcel without pulling in a clamped border texel.
+// As the step runs out of room, shorten it and replace the same share
+// of the parcel with fresh material. Incoming motion keeps all history.
+// A fixed edge fade applied every frame would draw a rectangular seam.
+float fluidHistory(vec2 uv, inout vec2 back) {
+    vec2 delta = back - uv;
+    vec2 room = .5 - (uv - .5) * sign(delta);
+    vec2 fraction = room / (room + abs(delta));
+    back = uv + delta * fraction;
+    vec2 keep = mix(fraction, vec2(1.), smoothstep(vec2(0.), vec2(.26), room));
+    return keep.x * keep.y;
+}
+
+// Work in the song's own gradient, even during a dissolve. Travel back
+// along it at either end so Fire never jumps from white to black. A
+// spare arrangement favours the key. Wide sections reveal more stops.
+vec3 dye(float u) {
+    float ph = u + .14 * motif.x + .08 * fx.z;
+    float ramp = .5 - .499 * cos(2. * PI * ph);
+    float wide = .31 * arrange.x + .36 * motif.w;
+    float fill = smoothstep(.40, .79, ramp) * (.44 + .53 * wide);
+    vec3 anchor = mix(keyCol.rgb, fillCol.rgb, fill);
+    vec3 gradient = pal(ramp);
+    float lit = smoothstep(.004, .12, max(gradient.r, max(gradient.g, gradient.b)));
+    vec3 pigment = mix(anchor, gradient, (.38 + .56 * wide) * lit);
+    float value = .60 + .49 * ramp + .14 * motif.w;
+    return showTint(pigment) * value * (music() + .24 * avg.a) + .086 * avg.rgb;
+}
+
+// A lamp catches the accent on its rim. Only the hottest part goes white.
+vec3 glintColour(vec3 tint) {
+    vec3 light = mix(tint, showTint(accCol.rgb) * music(), .44);
+    return mix(light, vec3(music()), .11 + .16 * strike());
+}
+
+vec3 echoAt(vec2 uv, float decayPerSec) {
+    vec2 inset = min(uv, 1. - uv);
+    // Applying a wide mask every frame cuts a rectangle out of a long
+    // trail. Absorb the edge by elapsed time, cutting only off-screen UVs.
+    float margin = min(inset.x * aspect(), inset.y);
+    float gate = smoothstep(.0, 1.5 / res.w, margin);
+    float fade = decayPerSec + 4. * cue.y + 5. * (1. - max(music(), avg.a));
+    fade += 16. * (1. - smoothstep(.0, .081, margin));
+    return textureLod(prevTex, fbUV(uv), 0.).rgb * gate * exp(-tm.y * fade);
+}
 // A sparse field of dust passing through the light shafts. Particles
 // drift with the haze and only show up where a lamp catches them.
 vec3 dust(vec2 uv, vec3 light) {

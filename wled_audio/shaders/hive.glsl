@@ -1,112 +1,221 @@
-// A field of backlit, motorised hexagons. Each cap has its own travel,
-// from a recessed dark tile to a lit prism with three visible side faces.
-float honeyDist(vec2 p) {
-    p = abs(p);
-    return max(p.x, dot(p, vec2(0.5, 0.8660254)));
+// Culture. Evolve two reacting concentrations (red and green) in an
+// advected stream. Blue is a moving, porous source of fresh material.
+// The concentrations stay in [0,1] even on the 8-bit fallback target.
+// One octave of travel doubles the apparent size. Seed neighbouring
+// magnifications independently and bring each into focus as it passes.
+float cultureFocus(float octave) {
+    return 1.0 - smoothstep(0.06, 1.5, abs(octave - 0.5));
 }
-vec2 honeyCentre(vec2 p) {
-    const vec2 stride = vec2(1.0, 1.7320508);
-    vec2 a = (floor(p / stride + 0.5)) * stride;
-    vec2 b = (floor(p / stride) + 0.5) * stride;
-    return dot(p - a, p - a) < dot(p - b, p - b) ? a : b;
-}
-vec2 honeySpace(vec2 uv) {
-    vec2 p = (uv - vec2(0.5, 0.46)) * vec2(aspect(), 1.0);
-    float rot = 0.18 * sin(barPhase() * 0.125 + fx.z * 6.28);
-    // A pitched camera moves in a little as the panels close on a build.
-    p = mat2(cos(rot), -sin(rot), sin(rot), cos(rot)) * p;
-    p.y = (p.y - 0.043) * 1.56;
-    return p * (6.2 - 1.18 * song.z - 0.36 * cue.x) / max(0.45, 1.0 - p.y * 0.57);
-}
-// x is the cap lift, y the wave, z the spectrum and w the LED position.
-vec4 honeyActuator(vec2 id) {
-    float ph = barPhase();
-    float r = length(id);
-    float a = atan(id.y, id.x + 0.00001);
-    float index = abs(fract(a / (2.0 * PI) + 0.5) * 2.0 - 1.0);
-    float band = bandAt(index);
-    float crown = pow(0.5 + 0.5 * cos(a * 3.0 - 0.78 * r + 0.5 * ph), 3.0);
-    float wave = bell(r - ages.x * 17.0 / tscale(), 1.24) * rhythm.y;
-    float pulse = bell(r - ages2.z * 9.0 / tscale(), 0.98);
-    float tide = 0.5 + 0.5 * sin(r * 1.12 - 0.5 * ph);
-    float gather = bell(r - (1.0 - song.z) * 7.5, 1.25) * song.z;
-    float flash = (0.50 * pulse + 0.91 * wave + gather + cue.x * bell(r, 5.0)) * music();
-    // Kick raises the central pistons. A snare catches alternating
-    // diagonals while new notes lift the petals of the rotating crown.
-    float pair = 0.5 + 0.5 * cos(id.x * PI + id.y * 1.814 + ph * 0.5);
-    flash += 0.39 * thump() * bell(r, 4.3) + 0.29 * pair * snapLight()
-           + 0.41 * note() * crown + 0.10 * strike() * (1.0 - pair);
-    float lift = clamp(0.04 + 0.25 * tide + 0.42 * crown * (0.55 + level())
-                     + 0.19 * band + 0.44 * flash - 0.15 * song.z, 0.04, 0.96);
-    float bank = mod(round(id.x * 2.0), 3.0);
-    float seek = 0.5 + 0.5 * cos(ph * 0.5 - bank * 2.0944);
-    lift *= 0.36 + 0.44 * seek + 0.20 * hash12(id + 17.0);
-    // Soft passages keep a low, gently undulating surface. The travelling
-    // crown and the downbeat no longer throw full-height pistons in a rest.
-    lift = mix(0.19, lift, keyCol.a);
-    return vec4(lift, mix(0.14, flash + 0.3 * crown, keyCol.a), band, index);
-}
-vec3 honeyTint(vec4 m, vec2 id) {
-    float r = length(id);
-    vec3 band = histAt(m.w, min(3.9, r * 0.25 * tscale()));
-    vec3 shade = mix(fillCol.rgb, keyCol.rgb, 0.50 + 0.50 * sin(r * 1.25 - barPhase() * 0.25));
-    vec3 tint = mix(shade, accCol.rgb, smoothstep(0.2, 1.25, m.y));
-    return lamp(band, tint) + music() * tint * (0.095 + 0.24 * m.z + 0.11 * m.y);
-}
-vec3 honeyLight(vec2 uv) {
-    vec2 p = honeySpace(uv) - vec2(0.0, 0.53);
-    vec2 id = honeyCentre(p);
-    vec4 m = honeyActuator(id);
-    vec2 q = p - id;
-    q.y -= 1.60 * m.x - 0.53;
-    float edge = honeyDist(q);
-    float light = (0.024 + 0.09 * m.y) * bell(edge - 0.42, 0.19);
-    return honeyTint(m, id) * light + accCol.rgb * music() * 0.008 * m.y;
+vec2 cultureAxis(float distanceZ) {
+    return vec2(0.123 * sin(0.73 * distanceZ + fx.z * 6.28), 0.075 * cos(0.91 * distanceZ));
 }
 
-vec3 honeySharp(vec2 uv, vec3 base) {
-    vec2 p = honeySpace(uv);
-    float aa = max(0.004, 8.0 / res.y);
-    // Trace the staggered rows from front to back. At most four rows
-    // can intersect this ray even with the pistons fully extended.
-    float front = ceil((p.y - 1.60 - 0.56) / 0.8660254);
-    vec3 c = base * 0.34;
-    float through = 1.0;
-    for (int k = 0; k < 4; k++) {
-        float row = front + float(k);
-        float stagger = 0.5 * mod(row, 2.0);
-        vec2 id = vec2(floor(p.x - stagger + 0.5) + stagger, row * 0.8660254);
-        if (abs(p.x - id.x) > 0.49 || p.y - id.y < -0.56) continue;
-        vec4 m = honeyActuator(id);
-        float h = m.x * 1.60;
-        vec2 local = p - id;
-        float prism = honeyDist(local - vec2(0.0, clamp(local.y, 0.0, h)));
-        if (prism > 0.48 + aa) continue;
-        vec2 q = local - vec2(0.0, h);
-        float d = honeyDist(q);
-        vec3 col = honeyTint(m, id);
-        float bright = 0.27 + m.x * 0.48 + 0.39 * m.y;
-        vec3 hotEdge = mix(col, vec3(1.0), music() * min(0.45, 0.02 + 0.16 * m.y));
-        // Vertical walls are lit from under the cap, with a bright lip.
-        float side = (0.29 + 0.20 * sign(q.x)) * exp(-2.7 * max(0.0, d - 0.44));
-        vec3 casing = col * side * (0.24 + 0.69 * m.y) * (0.84 + 0.16 * sin(d * 50.0));
-        float bar = bell(d - 0.53, aa + 0.018) + 0.34 * bell(d - 0.62, aa + 0.015);
-        casing += hotEdge * (bell(q.x, aa + 0.01) * 0.12 + 0.15 * bell(prism - 0.44, aa + 0.009) + 0.69 * bar);
-        // Concentric bevels and a narrow highlight moving across the glass.
-        float sweep = dot(p, vec2(0.081, 0.063)) + 0.25 * m.x;
-        float gloss = bell(fract(sweep - rhythm.x * 0.25) - 0.5, 0.042);
-        float tick = bell(d - 0.235 - 0.068 * m.z, aa + 0.006);
-        float facet = cos(floor(0.5 + atan(q.y, q.x + 0.0001) * 3.0 / PI) * PI / 3.0 + barPhase() * 0.5);
-        float inset = bell(d - 0.405, aa + 0.012);
-        float lit = smoothstep(0.26, 0.88, m.x);
-        vec3 cap = col * (0.05 + 0.31 * lit + 0.18 * gloss + 0.14 * m.y) * (0.80 + 0.50 * facet);
-        cap += hotEdge * (inset * (0.37 + 0.92 * m.x + 0.64 * m.y) + tick * (0.042 + 0.37 * m.y + 0.12 * hatEnv()));
-        cap += col * bell(d, 0.15) * (0.06 + 0.39 * m.y);
-        vec3 tile = mix(cap, casing, smoothstep(0.434 - aa, 0.434 + aa, d));
-        float coverage = 1.0 - smoothstep(0.455 - aa, 0.455 + aa, prism);
-        c += tile * bright * through * coverage;
-        through *= 1.0 - coverage;
-        if (through < 0.002) break;
+// Several lobes grow from the same nucleus. Their orientation and
+// branching pattern recur with the section. A pulse reaches the outer
+// branches later, taking the long way around dense pockets of tissue.
+vec3 culturePulse(vec2 local, float pores) {
+    vec2 p = spin2(3.14 * motif.x + .39 * motif.z) * local;
+    p.y -= .16 * leadAt(1.61 * length(p));
+    p.x += .093 * sin(7.7 * p.y + .37 * drift.y) + .21 * (pores - .5);
+    float r = length(p);
+    float u = p.x * inversesqrt(dot(p, p) + .0014);
+    float branch = u * (4. * u * u - 3.);
+    float lobes = mix(branch, 2. * branch * branch - 1., .49 * motif.y);
+    float path = r * (1. - .32 * lobes + .45 * (pores - .5));
+    float core = bell(path, .21 + .11 * motif.w - .08 * arrange.w);
+    float vein = bell(branch + 1.31 * (pores - .5), .21 + .17 * core);
+    float kick = rhythm.y * bell(path - 1.54 * ages.x / tscale(), .097);
+    float bloom = arrange.y * bell(path - 1.53 * (1. - arrange.y), .18);
+    return vec3(core, vein, kick + 1.69 * bloom);
+}
+float culturePores(vec2 point, float zoom, float t) {
+    vec2 sampleSum = vec2(0.0);
+    for (int i = 0; i < 3; ++i) {
+        float octave = float(i) - fract(zoom);
+        float depth = floor(zoom) + float(i);
+        // The large and fine layers turn at different speeds, like
+        // successive translucent membranes beneath the microscope.
+        vec2 q = spin2(0.12 * t + depth * 2.4) * point * exp2(octave);
+        q += vec2(2.7 * depth + 0.09 * drift.y, 3.8 * depth + 0.08 * drift.x);
+        float field = 0.74 * vnoise(q) + 0.26 * vnoise(2.07 * q.yx - t);
+        sampleSum += cultureFocus(octave) * vec2(field, 1.0);
     }
-    return (c + 0.56 * base) / (1.0 + 0.43 * luma(c));
+    return sampleSum.x / sampleSum.y;
+}
+
+vec3 cultureLight(vec2 uv) {
+    vec2 p = plane(uv);
+    float zoom = travel.x * 1.16;
+    vec2 local = p - cultureAxis(travel.x);
+    float t = drift.w * 0.21 + fx.z * 6.28;
+    float dt = min(tm.y, 0.05);
+    vec2 eddy = vec2(sin(6.7 * p.y + t + cos(4.0 * p.x)),
+                     cos(5.2 * p.x - t + sin(3.1 * p.y)));
+    float surge = bell(length(p) - ages.x * 2.0 / tscale(), 0.15) * rhythm.y;
+    vec2 flow = 0.058 * eddy + vec2(0.063 * mix(fx2.x, fx2.y, uv.x), 0.027 * fx.x);
+    flow += p * (0.53 * surge - 0.19 * song.z + 0.33 * cue.x);
+    flow += local * (0.73 * timbre.w - 0.38 * arrange.w);
+    // Transport the chemistry with the lens. During a retreat the edges
+    // come from the new layer instead of stretching the last texel.
+    float delta = dt * travel.y;
+    vec2 back = cultureAxis(travel.x - delta) + (local - dt * flow) * exp2(-1.16 * delta);
+    vec2 src = 0.5 + back / vec2(aspect(), 1.0);
+    float keep = fluidHistory(uv, src) * exp(-1.26 * abs(delta));
+    src = fbUV(src);
+    vec3 last = texture(prevTex, src).rgb;
+
+    // Sample the Laplacian in picture heights. Use neighbouring texels
+    // at low resolutions so diffusion still works in a small preview.
+    vec2 ds = max(vec2(1.0) / res.zw, vec2(1.0 / aspect(), 1.0) * 0.0032);
+    vec2 dx = vec2(ds.x, 0.0), dy = vec2(0.0, ds.y);
+    vec2 lap = texture(prevTex, src + dx).rg + texture(prevTex, src - dx).rg
+             + texture(prevTex, src + dy).rg + texture(prevTex, src - dy).rg - 4.0 * last.rg;
+
+    float pores = culturePores((local + eddy * .042) * (3.17 + .93 * score.w), zoom, t);
+    vec3 nerve = culturePulse(local, pores);
+    float activity = nerve.x * (0.46 * melody.y + melody.w) + nerve.z;
+    // Let each pore respond to its own frequency. Small treble attacks
+    // feed the fastest-growing parts first.
+    vec3 band = voice(0.22 * uv.x + 0.78 * pores);
+    float seed = smoothstep(0.38, 0.61, pores + 0.065 * thump() + 0.042 * band.z);
+    seed = mix(seed, 1., nerve.y * smoothstep(.02, 1.4, activity));
+    vec2 fresh = vec2(0.97 - 0.7 * seed, 0.01 + 0.41 * seed);
+    if (last.r + last.g < 0.01) return vec3(fresh, pores);
+
+    // Keep an explicit diffusion step within its stability limit even
+    // if the renderer stalls. The snare seeds a new generation of pores.
+    float feed = 0.030 + 0.010 * score.x + 0.007 * note();
+    float loss = 0.061 - 0.005 * song.z;
+    float growth = last.r * last.g * last.g;
+    vec2 react = vec2(feed * (1.0 - last.r) - growth, growth - (feed + loss) * last.g);
+    vec2 state = last.rg + min(1.25, 60.0 * dt) * (react + vec2(0.17, 0.082) * lap);
+    float supply = (0.48 + 0.42 * band.x + 1.6 * band.z + 2.8 * snapLight() + 1.9 * surge) * seed * dt;
+    supply += 3.2 * dt * nerve.y * min(1.5, activity);
+    state = mix(state, vec2(0.39, 0.36), supply);
+    state = mix(fresh, state, keep);
+    return vec3(clamp(state, 0.0, 1.0), pores);
+}
+
+float cultureGrowth(vec3 state) { return dot(state, vec3(-0.22, 2.45, 0.53)); }
+
+float cultureRelief(float h) {
+    return 0.56 * smoothstep(0.12, 1.29, h) + 0.31 * bell(h - 0.64, 0.17)
+         + 0.13 * bell(h - 1.14, 0.23);
+}
+float cultureHeight(vec2 uv) {
+    return cultureRelief(cultureGrowth(textureLod(prevTex, fbUV(uv), 0.0).rgb));
+}
+
+// Translucent inclusions in the tissue. Their centres shift under the
+// membrane, and their radii follow the local band. Return coverage,
+// a bright crescent on the light side, and a shaded opposite edge.
+vec3 cultureVesicles(vec2 q, float pulse, vec2 key) {
+    vec2 cell = floor(q);
+    float h = hash12(cell);
+    float radius = .112 + .24 * hash12(1.7 * cell + 2.) + .085 * pulse;
+    vec2 p = fract(q) - 0.5 + (0.94 - 2.16 * radius) * (vec2(h, hash12(cell + 17.0)) - 0.5);
+    p /= radius;
+    float r = length(p);
+    float s = dot(p, key);
+    float cover = 1.0 - smoothstep(0.83, 1.09, r);
+    float edge = bell(r - 0.84, 0.18);
+    float glint = bell(length(p - key * .52), .18) + .27 * bell(length(p + key * .66), .32);
+    float cluster = smoothstep(0.19, 0.57, vnoise(cell * 0.33) - 0.32 * h);
+    return cluster * vec3(cover, edge * max(s, 0.0) + glint, edge * max(-s, 0.0));
+}
+
+vec3 cultureSharp(vec2 uv, vec3 base) {
+    float growth = cultureGrowth(base);
+    vec2 local = plane(uv) - cultureAxis(travel.x);
+    vec3 nerve = culturePulse(local, base.b);
+    // The microscope tracks one colony. Its boundary breathes with
+    // the camera and extends into the neighbouring reaction fronts.
+    vec2 cluster = spin2(.41 * sin(.22 * drift.w) + .46 * motif.z) * local;
+    cluster.y -= .072 * leadAt(1.5 * abs(cluster.x));
+    float radius = .251 + .083 * arrange.x + .117 * motif.w + .045 * travel.w;
+    float rim = length(cluster * vec2(.79, 1.14)) - radius;
+    rim += .15 * (.51 - base.b) + .084 * (.56 - growth) - .064 * nerve.x;
+    float colony = 1. - smoothstep(-.067, .055, rim);
+    float shell = bell(rim, .007 + .009 * nerve.y + .71 * fwidth(rim));
+    vec3 band = voice(0.22 * uv.x + 0.78 * base.b);
+    float pulse = 0.48 * band.x + 0.36 * band.z + 0.16 * thump();
+    float membrane = growth - 0.57 - 0.083 * flex.x - 0.062 * pulse;
+    float aa = max(fwidth(membrane), 0.002);
+    float lip = bell(membrane, 0.039 + aa) * (0.039 / (0.039 + aa));
+    float vein = bell(membrane + 0.16, 0.022 + aa) * (0.022 / (0.022 + aa));
+    // A convex lip rises above each reaction front. Its shadow moves
+    // through the fluid below, attenuated by the membrane's thickness.
+    vec2 toUV = vec2(1.0 / aspect(), 1.0);
+    vec2 d = toUV * max(0.0037, 1.0 / res.w);
+    vec2 dx = vec2(d.x, 0.0), dy = vec2(0.0, d.y);
+    vec2 grad = vec2(cultureHeight(uv - dx) - cultureHeight(uv + dx),
+                     cultureHeight(uv - dy) - cultureHeight(uv + dy));
+    vec3 n = normalize(vec3(grad * (.039 + .022 * pulse) + 3.6 * d.y * local, 2.0 * d.y));
+    vec2 key = spin2(0.39 * drift.y + fx.z * 6.28 + .66 * motif.z) * vec2(0.8, 0.6);
+    float h = cultureRelief(growth);
+    float shadow = max(cultureHeight(uv + key * toUV * 0.023) - h,
+                       cultureHeight(uv + key * toUV * 0.059) - h - 0.14);
+    float light = 0.13 + 0.87 * max(dot(n, vec3(key * 0.87, 0.49)), 0.0);
+    light *= 1.0 - 0.87 * smoothstep(0.021, 0.38, shadow);
+    float gloss = pow(max(0.0, dot(n, vec3(key * 0.74, 0.67))), 14.0);
+    float hue = .086 + .17 * base.b + .21 * motif.x;
+    vec3 tissue = dye(hue);
+    vec3 luminous = dye(hue + .32 + .07 * flex.y);
+    vec3 pearl = glintColour(luminous);
+    // Fine, concentric filaments follow the reaction front. Suppress
+    // unresolved bands on the steep side of a cell.
+    float fibre = 3.6 * growth + .74 * base.b - .22 * drift.z;
+    float spacing = fwidth(fibre);
+    float lines = bell(fract(fibre) - 0.5, 0.074 + spacing) * (1.0 - smoothstep(0.08, 0.51, spacing));
+    // The luminous inclusions sit at two depths under the moving lens.
+    // Each group grows to become the foreground before it defocuses.
+    float zoom = 0.52 * travel.x + 0.11 * travel.w;
+    vec2 inner = local - n.xy * (.013 + .015 * nerve.x);
+    inner += 0.038 * vec2(base.b, base.g) + 0.013 * sin(13.0 * inner.yx + 0.43 * drift.x);
+    vec3 bubbles = vec3(0.0);
+    for (int i = 0; i < 2; ++i) {
+        float section = floor(zoom) + float(i);
+        float distanceZ = float(i) - fract(zoom);
+        mat2 angle = spin2(0.53 + 1.23 * section);
+        vec2 micro = angle * inner * (8.5 * exp2(2.5 * distanceZ)) + 7.3 * section;
+        micro += 0.11 * drift.w;
+        float focus = 1.0 - smoothstep(0.11, 0.97, abs(distanceZ));
+        bubbles += cultureVesicles(micro, pulse, angle * key) * focus;
+    }
+    float skin = smoothstep(0.48, 0.99, growth);
+    float crest = sin(17.0 * base.b + 5.2 * growth - 2.6 * drift.x);
+    float spark = pow(max(0.0, crest), 6.0) * (0.16 + 0.82 * band.z + 0.36 * pulse);
+    vec3 c = tissue * (0.033 + 0.27 * base.g + 0.26 * bell(membrane - 0.29, 0.19));
+    c *= 1.0 - skin * (0.29 * bubbles.x + 0.44 * bubbles.z);
+    c += luminous * (.13 + .29 * note() + .27 * spark) * bell(membrane, .24);
+    c += (luminous + .23 * tissue) * (.29 * vein + lines * (.075 + .24 * strike() + .34 * spark));
+    // The finer capillaries run in groups through the high tissue.
+    // Their leading edge is a delayed trace of this region's spectrum.
+    float vessels = 4.7 * base.b + 0.67 * growth + 0.23 * sin(37.0 * inner.y + drift.w);
+    float aaV = fwidth(vessels);
+    float threads = bell(fract(vessels) - 0.5, 0.034 + aaV) * (0.034 / (0.034 + aaV));
+    float flow = spectrumAt(0.22 * uv.x + 0.78 * base.b, 0.68 * smoothstep(0.0, 0.78, membrane));
+    c += tissue * threads * skin * (0.18 + 0.86 * flow + 0.53 * band.z);
+    c *= 0.17 + 1.24 * light;
+    c += pearl * ((0.48 + 0.65 * snapLight() + 0.63 * pulse) * lip + 1.31 * gloss);
+    float glow = nerve.x * (.38 + melody.y + 1.2 * melody.w) + .91 * nerve.z;
+    c += (luminous + pearl) * bubbles.y * (.31 + .76 * skin) * (.38 + .5 * pulse + .43 * timbre.z + .36 * glow);
+    // The nucleus backlights the gaps and the thinner walls. Keep dark
+    // pockets on the lee side so the pulse passes under the outer skin.
+    c *= .58 + .36 * arrange.x + .45 * nerve.x;
+    float through = (1. - .82 * skin) * (1. - .66 * smoothstep(.06, .37, shadow));
+    vec3 plasma = mix(showTint(accCol.rgb) * music(), pearl, .34);
+    c += plasma * glow * through * (.18 + .73 * nerve.y + .37 * vein);
+    c += (pearl + luminous) * (lines + .71 * lip) * (.13 + .73 * nerve.y)
+       * (glow + arrange.z * nerve.x);
+    // The backlit wall is sharp on the lit side. Scattered light from
+    // its edge carries into the dim tissue outside the focal plane.
+    float scatter = bell(rim, .074);
+    float edgeLight = smoothstep(-.21, .22, dot(local, key));
+    c *= .059 + .087 * motif.w + .91 * colony + .18 * nerve.z;
+    c += (luminous + plasma) * scatter * (.051 + .14 * edgeLight + .16 * pulse);
+    c += pearl * shell * (.15 + edgeLight * (.62 + .51 * timbre.w + .47 * band.z));
+    c += plasma * bubbles.y * colony * (.24 + .86 * melody.y + .53 * timbre.z);
+    float dark = smoothstep(.10, .48, abs(membrane));
+    return c * (1. - .51 * dark) * (.62 + .28 * level() + .32 * thump() + .16 * cue.x);
 }

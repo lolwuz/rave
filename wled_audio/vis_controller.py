@@ -15,20 +15,35 @@ from .visualizer import (CALM_LOOKS, LOOK_KEYS, LOOKS, WALL_KEYS, VisState, VisW
 
 
 def auto_look(st: VisState, role: str) -> str:
-    """Give the song a recurring verse and chorus, with a different rig for the drop."""
+    """Give the song a recurring verse and chorus, with a different pattern for the drop."""
     rng = random.Random(st.seed)
     if st.calm:
-        verse, chorus, rest = rng.sample(CALM_LOOKS, 3)
+        rest, chorus = rng.sample(["horizon", "stage", "afterimage", "nebula"], 2)
+        verse = rng.choice([k for k in CALM_LOOKS if k not in (rest, chorus)])
         drop = chorus
     else:
-        verse = rng.choice(["stage", "eq", "floor", "hive", "curtain"])
-        rest = rng.choice(["liquid", "scope"])
+        # A consistent place to return to, with a more adventurous
+        # change of scale reserved for the strongest passage.
         if st.genre in ("rock", "metal"):
-            chorus, drop = "arena", rng.choice(["burst", "wall", "prism"])
+            verses = ("eq", "curtain", "scope", "liquid", "floor")
+            choruses = ("horizon", "nebula", "wall", "tunnel", "afterimage")
+            peaks = ("burst", "arena", "horizon", "ferrofluid", "wall")
         elif st.genre in ("pop", "latin", "hiphop"):
-            chorus, drop = rng.choice(["wall", "burst"]), "arena"
+            verses = ("eq", "curtain", "scope", "stage")
+            choruses = ("afterimage", "wall", "horizon", "nebula")
+            peaks = ("wall", "burst", "nebula", "horizon", "prism")
+        elif st.genre in ("acoustic", "classical", "jazz", "chill"):
+            verses = ("eq", "scope", "liquid", "afterimage", "floor")
+            choruses = ("stage", "horizon", "nebula")
+            peaks = ("nebula", "ferrofluid", "horizon", "stage")
         else:
-            chorus, drop = rng.sample(["arena", "tunnel", "wall", "prism"], 2)
+            verses = ("eq", "floor", "hive", "curtain", "scope", "liquid")
+            choruses = ("stage", "tunnel", "horizon", "wall", "afterimage", "nebula")
+            peaks = ("arena", "tunnel", "wall", "prism", "afterimage", "nebula", "ferrofluid", "burst")
+        verse, chorus = rng.choice(verses), rng.choice(choruses)
+        drop = rng.choice([k for k in peaks if k != chorus])
+        rest = rng.choice([k for k in ("stage", "horizon", "afterimage", "nebula")
+                           if k not in (verse, chorus, drop)])
     return {"intro": rest, "breakdown": rest, "chorus": chorus, "drop": drop}.get(role, verse)
 
 
@@ -316,9 +331,6 @@ class VisController(QObject):
         """The engine's frame queue (Engine.vis_frames) and its pad game."""
         self.state.source = frames
         self.state.game = game
-
-    def set_style(self, lut, brightness):
-        self.state.set_style(lut, brightness)
 
     def _failed(self, msg: str):
         self.backend.live("v_fail_text", msg + ".\nThe LED strip and the rest of RAVE keep working.")

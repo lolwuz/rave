@@ -1,122 +1,171 @@
-// Spectrum skyline. The meter faces, peak lights and the skyline they
-// cast in the water use the same height field, including the rear tier.
-const float QUAY = 0.248;
-vec2 cityPoint(vec2 uv) {
-    vec2 p = vec2((uv.x - 0.5) * aspect(), uv.y - QUAY);
-    if (p.y < 0.0) {
-        float z = -p.y / QUAY;
-        float chop = vnoise(p * vec2(22.0, 670.0) + vec2(tm.x * 0.4, -tm.x * 1.4)) - 0.5;
-        p.x += chop * (0.008 + 0.064 * z);
-        p.y = -p.y * (1.63 + 0.49 * chop);
+// Spectral. Each thread carries its own band of the real spectrogram.
+// Scroll former notes along both sides of a travelling, folded seam.
+// The live bar tips stand over a succession of earlier beats. Looking
+// down the seam, near crests overtake distant ones and pass below us.
+vec3 spectralWake(vec2 ray, float width, float t) {
+    float position = travel.x * 1.43;
+    vec2 focus = vec2(.15 + .065 * sin(.48 * position), .13 * sin(.62 * position + t));
+    vec3 sum = vec3(0.);
+    for (int j = 6; j > 0; --j) {
+        float planeId = floor(position) + float(j);
+        float z = .69 * (planeId - position);
+        float bank = .26 * sin(planeId * .72 + t) + .13 * travel.w + .35 * motif.z;
+        vec2 q = spin2(bank) * (ray - focus) * z;
+        q.y += .093 * cos(planeId * .92) + .21 * leadAt(.37 * z);
+        float index = 23. * (.5 - q.y / width);
+        float bin = floor(index + .5);
+        float offset = index - bin;
+        float band = clamp(bin / 23., 0., 1.);
+        float amp = spectrumAt(band, min(3.9, .45 * z * tscale()));
+        float bend = .079 * sin(.34 * index + planeId * 1.22 + .26 * drift.y);
+        float h = q.x + .39 + bend + .061 * cos(planeId * 1.72);
+        float top = .023 + .15 * amp;
+        float px = .84 * z / res.y;
+        float tip = bell(h - top, .007 + px) * bell(offset, .21);
+        float body = smoothstep(-.037, .0, h) * (1. - smoothstep(top - .009, top, h));
+        float line = bell(offset, .105 + min(.21, px * 13.));
+        float sheet = bell(h, .007 + px);
+        float fade = smoothstep(.16, .43, z) * (1. - smoothstep(2.4, 4.12, z));
+        fade *= (1. - smoothstep(11., 12., abs(index - 11.5))) / (.63 + .54 * z);
+        vec3 hue = dye(.44 * band + .07 * planeId + .042 * drift.y);
+        sum *= 1. - .68 * body * fade;
+        sum += hue * fade * (.20 * sheet + amp * (1.23 * tip + .55 * line * body));
     }
-    return p;
-}
-vec3 citySky(vec2 p) {
-    float ph = barPhase();
-    vec2 q = p - vec2(0.043 * sin(ph * 0.125), 0.416 + 0.035 * level() + 0.048 * song.z);
-    q.x += 0.022 * fx.x;
-    float r = length(q);
-    float radius = (0.145 + 0.020 * audio.x + 0.026 * cue.x - 0.041 * song.z) * min(1.0, aspect() * 1.12);
-    float edge = r - radius;
-    // A rotating ring system over a night skyline. Its far half is
-    // occluded by the planet. The tilt follows a four-bar phrase.
-    float tilt = -0.29 + 0.14 * sin(ph * 0.25);
-    vec2 orbit = mat2(cos(tilt), sin(tilt), -sin(tilt), cos(tilt)) * q;
-    float aa = max(0.0007, 0.84 / res.w);
-    float disc = 1.0 - smoothstep(-aa, aa, edge);
-    vec3 normal = vec3(orbit / radius, sqrt(max(0.0, 1.0 - dot(q, q) / (radius * radius))));
-    float sun = max(dot(normal, normalize(vec3(0.77, 0.44, -0.26 + 0.26 * cue.x))), 0.0);
-    float clouds = fbm(vec2(orbit.x * 6.0 + tm.x * 0.092, orbit.y * 46.0 - normal.z * 1.8));
-    vec3 rim = mix(keyCol.rgb, mix(accCol.rgb, vec3(1.0), 0.21), smoothstep(-0.72, 0.91, normal.x));
-    vec3 c = fillCol.rgb * (0.12 + level() * 0.33) * bell(p.y - 0.11, 0.231);
-    c += rim * (0.074 + 0.23 * song.z + 0.28 * cue.x) * bell(edge, 0.124);
-    vec2 sky = p * 38.0;
-    float rand = hash12(floor(sky) + 32.0 * fx.z);
-    vec2 offset = 0.12 + 0.76 * fract(rand * vec2(39.1, 213.0));
-    c += mix(accCol.rgb, vec3(1.0), 0.6) * smoothstep(0.86, 1.0, rand)
-       * bell(length(fract(sky) - offset), 0.034 + aa * 22.0) * (0.42 + 0.62 * hatEnv());
-    c = mix(c, rim * (0.013 + sun * (0.21 + clouds * clouds * 1.54)), disc);
-    c += rim * (0.78 * bell(edge, 0.0014 + aa) + 0.12 * bell(edge, 0.012));
-    vec2 ellipse = orbit / vec2(1.0, 0.19 + 0.052 * sin(ph * 0.125));
-    float lane = length(ellipse) / radius;
-    float start = 1.29 + 0.17 * kickEnv();
-    float w = smoothstep(start, start + 0.08, lane) * (1.0 - smoothstep(2.13, 2.32, lane));
-    float turn = atan(ellipse.y, ellipse.x + 0.0001);
-    float sparkle = 0.5 + 0.5 * cos(turn * 5.0 - ph - 0.7 * lane);
-    float stripes = (0.32 + 0.38 * sin(lane * 34.0)) * (0.7 + 0.24 * sparkle);
-    float rails = bell(lane - start, 0.028) + 0.6 * bell(lane - 2.41, 0.022);
-    float rings = (0.32 + stripes + 0.44 * sparkle) * w + rails;
-    float light = 0.26 + 0.31 * level() + 0.25 * snareEnv() + 0.35 * song.z;
-    c += mix(keyCol.rgb, rim, 0.67) * rings * (orbit.y > 0.0 ? 1.0 - disc : 1.0) * light;
-    return c * music();
+    return sum;
 }
 
-vec3 cityTier(vec2 p, vec3 behind, bool near, bool fine) {
-    float unit = clamp(aspect() / (near ? 40.0 : 68.0), near ? 0.032 : 0.018, near ? 0.062 : 0.039);
-    float u = p.x / unit + (near ? 0.0 : 0.5);
-    float id = floor(u);
-    float x = 0.5 + (id + (near ? 0.5 : 0.0)) * unit / aspect();
-    float f = clamp(abs(x - 0.5) * 2.0, 0.0, 1.0);
-    // Low frequencies sit just outside the clear central sightline.
-    float bin = near ? abs(f - 0.28) / 0.72 : 1.0 - f;
-    vec3 signal = near ? led(x) : histAt(x, 0.17 + 0.33 * f);
-    float gain = max(max(signal.r, signal.b), signal.g);
-    float meter = mix(sqrt(gain), bandAt(bin), music());
-    // Near towers carry the bass, the back row answers the upper notes.
-    float lift = mix(thump(), snapLight(), bin) * (near ? 0.24 : 0.16) + 0.18 * note();
-    meter += (1.0 - meter) * lift;
-    float peak = mix(meter, max(peakAt(bin), meter), music());
-    float rand = hash12(vec2(id, near ? 14.0 : 7.0));
-    float profile = (near ? 0.46 : 0.28) * (0.32 + 0.68 * smoothstep(0.04, 0.46, f));
-    profile *= (0.65 + 0.51 * rand) * (0.8 + 0.24 * level() + 0.21 * cue.x);
-    float low = (near ? 0.011 : 0.061) + 0.044 * rand;
-    float h = low + meter * profile;
-    float pk = low + peak * profile;
-    float face = fract(u) - 0.5;
-    float side = face * sign(p.x);
-    float top = p.y - unit * (0.13 - abs(side - 0.19) * 0.32);
-    float halfW = near ? 0.417 : 0.48;
-    float aa = 1.0 / res.y;
-    float wall = 1.0 - smoothstep(halfW - aa / unit, halfW, abs(face));
-    float alpha = (1.0 - smoothstep(h - aa, h + aa, top)) * wall;
-    float lit = smoothstep(-0.43, 0.44, side);
-    float zap = bell(f - ages2.z * 1.32 / tscale(), 0.12);
-    vec3 hue = mix(fillCol.rgb, keyCol.rgb, 0.20 + rand * 0.64);
-    vec3 tint = mix(hue * music(), signal / max(gain, 0.32), 0.67);
-    vec3 windows = (near ? 1.0 : 0.47) * (lamp(signal, hue) + tint * 0.33);
-    vec3 lip = mix(accCol.rgb, vec3(1.0), 0.40) * music() + 0.43 * signal;
-    float brightest = (near ? 1.0 : 0.38) * (0.43 + 0.48 * snapLight() + 0.69 * zap + 0.36 * strike());
-    if (fine) {
-        float y = p.y / unit * 3.8;
-        float levelY = floor(y);
-        float win = smoothstep(0.08, 0.24, abs(fract(y) - 0.5));
-        float block = 0.39 + 0.61 * hash12(vec2(levelY, id));
-        float mask = mix(win * block, 0.37, smoothstep(0.18, 0.80, aa * 3.8 / unit));
-        float ledge = bell(side - 0.20, aa / unit + 0.024);
-        windows *= (0.075 + mask) * (side > 0.20 ? 0.26 : 0.41 + 0.69 * lit);
-        windows *= (0.24 + 0.88 * p.y / max(h, 0.01)) * (0.48 + 0.46 * thump() + 0.76 * lift);
-        windows += lip * mask * 0.52 * strike() * bell(top - 0.75 * h, 0.032);
-        windows += lip * (0.10 * ledge + 0.44 * bell(top - h, 0.003 + aa));
-    } else {
-        windows *= 0.26 + 0.16 * lit;
-    }
-    vec3 c = mix(behind, windows, alpha);
-    // Falling caps are separate from the roofs. Meter peaks hang in air.
-    float cap = bell(top - pk - 0.009, (fine ? 0.0016 : 0.009) + aa);
-    return c + lip * cap * wall * brightest * (fine ? 1.0 : 0.26);
+vec3 spectralThreads(vec2 ray, bool fine, float depth, float t, float width) {
+    vec2 p = spin2(.15 * depth) * ray * exp(.95 * depth);
+    p.x += .185 * depth;
+    // The front of the fold is a bank of reeds. Each note pushes out
+    // a new tip while its reflection travels down the underside.
+    float span = p.y / width;
+    float bend = .082 * sin(6. * span + .44 * drift.x) + .028 * sin(11. * span + t + motif.x * 6.28);
+    float seam = p.x + bend + .061 - .064 * fx.x;
+    // Warp the old threads more than the live edge. Keeping the two
+    // coordinates attached avoids sliding the reeds across their roots.
+    float rear = smoothstep(.11, .77, abs(seam));
+    p.y += rear * (.14 * sin(4.1 * seam + t) + .033 * sin(9. * seam - drift.y));
+    seam += rear * .087 * sin(5.5 * p.y + t);
+    float age = min(abs(seam) * (2.8 - aim.w), 3.94);
+    float f = .5 - p.y / width + .035 * sin(6. * seam + drift.z);
+    f += sin(11. * f + t) * (.012 + .017 * flex.x);
+    float row = f * 23.;
+    float k = floor(row + .5);
+    float band = clamp(k / 23., 0., 1.);
+    // At A4 the lead plays reed ten. Each octave spans about 2.65
+    // more of the analyzer's log-spaced frequency bins. Keep the
+    // overtones separate so a glissando sweeps across several tips.
+    float fundamental = 9.55 + 2.86 * atanh(clamp(melody.x, -.96, .96));
+    float lead = bell(k - fundamental, .77) * melody.y;
+    float harmonic = bell(k - fundamental - 2.65, .85) * melody.y;
+    float strike = lead + harmonic * (.22 + .62 * motif.y);
+    float wave = bell(band + .97 * log(max(.001, arrange.y)), .15) * sqrt(arrange.y);
+    float solo = music() * (1. - arrange.x);
+    float amp = spectrumAt(band, age);
+    amp = mix(amp, bandAt(band), .56 * bell(age, .17));
+    float before = spectrumAt(band, age + .09);
+    float spark = max(0., amp - before);
+    float phase = fract(row + .5) - .5 + .36 * (.46 - amp);
+    float px = max(.01, min(.28, fwidth(row) * .59));
+    float w = .019 + .58 * px + .048 * amp * amp;
+    float gate = smoothstep(-.5, 1., row) * (1. - smoothstep(22., 23.5, row));
+    gate *= .26 + .74 * exp(-age * .65);
+    vec3 colour = dye(.43 * band + .26 * seam + .04 * drift.y);
+    vec3 other = dye(.27 * band + .61 + .036 * drift.y);
+    float head = bell(seam, .05 + .073 * thump());
+    float pulse = bell(abs(seam) - 1.46 * ages.x / tscale(), .081) * rhythm.y;
+    float brightness = (.21 + 2.4 * amp * amp + 2. * spark) * (.54 + head + .5 * pulse + .33 * snapLight());
+    // Break each band into note-length knots, leaving holes between
+    // attacks even on sustained or heavily compressed passages.
+    float earlier = spectrumAt(band, age + .18);
+    float stitch = .5 + .5 * cos(11. * amp - 5. * earlier + k * 1.5 + 6. * age);
+    brightness *= .18 + .82 * stitch * stitch + .72 * spark;
+    float fineLine = bell(phase, w * (fine ? 1. : 1.9));
+    vec3 c = colour * (fineLine + .15 * bell(phase, .38)) * brightness;
+    float sparks = 1.2 * spark + .66 * note() + .47 * snapLight();
+    c += other * bell(phase - .23, .046 + px) * sparks * (.54 + amp);
+    // Foreshorten the tips at the receding end. The same 24 bands
+    // drive the near filaments and their time-displaced reflections.
+    float z = 1. + .53 * span * sin(.83 * t) + .10 * cos(8. * span - t);
+    float s = seam / max(.56, z);
+    float lane = row - k;
+    float limit = smoothstep(-.51, -.18, row) * (1. - smoothstep(23.18, 23.51, row));
+    vec3 v = voice(band);
+    float lengthScale = .31 + .096 * aim.w + .068 * cue.x + .079 * motif.w;
+    lengthScale += .28 * wave + (.23 + .17 * melody.w) * strike;
+    float tip = .014 + v.x * lengthScale;
+    float crest = .014 + v.y * lengthScale;
+    float shaft = smoothstep(-.049, .006, s) * (1. - smoothstep(tip - .01, tip + .004, s));
+    float lift = s / max(tip, .027);
+    float axis = lane - (.081 + .091 * strike) * sin(2.3 * lift + 6. * band - drift.y);
+    float profile = bell(axis, .245 - .082 * smoothstep(.2, 1., lift));
+    float fibre = bell(axis + .12, .023 + px) + .32 * bell(axis - .19, .023 + px);
+    float crown = bell(s - tip, .006 + .007 * v.z) * bell(axis, .17 + px);
+    float cap = bell(s - crest - .019, .003 + .86 / res.y) * bell(lane, .134 + px);
+    float ripple = bell(s + .43 * tip, .013) * bell(lane, .16 + px);
+    float throat = bell(s, .024) * bell(lane, .39);
+    float energy = .26 + .67 * v.x + .51 * v.z;
+    vec3 core = dye(.35 * band + .076 * motif.x + .46 * s + .088);
+    vec3 sparkCol = glintColour(core);
+    vec3 reed = core * (shaft * profile * (.39 + .47 * v.x) + .23 * throat + .36 * ripple);
+    float reflection = pow(.5 + .5 * sin(14. * band - drift.z * 2.4 + s * 17.), 5.);
+    reed += sparkCol * (crown * 2.24 + cap * (.35 + 1.37 * v.y) + shaft * fibre * (.25 + .64 * reflection));
+    // Sculpt a rounded bank of polished reeds. A moving source catches
+    // the bevel as each frequency rises, leaving the far side in shade.
+    float curved = clamp(axis * 3.8, -1., 1.);
+    float normalZ = sqrt(max(.0, 1. - curved * curved));
+    float incidence = .76 * sin(5. * band - .74 * drift.y) + .19 * motif.z;
+    float highlight = bell(curved - incidence, .12 + 1.8 * px) * normalZ;
+    float fluteLight = .61 + .55 * normalZ + .42 * incidence * curved;
+    reed *= mix(1., fluteLight, shaft);
+    float stop = smoothstep(.003, .03, s) * (1. - smoothstep(.65, 1.04, lift));
+    reed += sparkCol * highlight * shaft * (.46 + .77 * v.x + .55 * note());
+    reed += core * normalZ * stop * (.17 + .53 * thump()) * v.x;
+    float rail = bell(s, .003 + .75 / res.y);
+    float baseGlint = bell(s + .065 * v.y, .029) * bell(lane, .24);
+    reed += core * (rail * (.21 + .51 * v.z) + baseGlint * (.27 + .57 * v.x));
+    // A sliding highlight runs up the reed to the falling cap, where
+    // the next octave catches it. The shadow beneath stays attached.
+    float lightPos = 1. - melody.w + .23 * cos(13. * band + t);
+    float shine = bell(lift - lightPos, .15) * profile * shaft;
+    float flute = .46 * profile * shaft + 1.7 * shine + crown + cap;
+    vec3 ivory = glintColour(dye(.63 + .23 * band + .23 * motif.x));
+    reed *= 1. - .39 * solo;
+    // When the pitch estimate fades, let the actual sounding reeds
+    // carry the solo. An unknown pitch must not select the centre bin.
+    float played = bell(k - fundamental, 1.32) * timbre.y;
+    float fallback = smoothstep(.34, .94, max(v.x, amp)) * (.31 + .56 * v.z);
+    float soloVoice = mix(fallback, played, smoothstep(.0, .34, melody.y)) * solo;
+    reed += ivory * (3.3 * strike + wave + 1.34 * soloVoice) * (flute + .14 * shaft);
+    energy += .56 * soloVoice;
+    // Space behind the tips keeps a falling crest separate from the
+    // sustained note underneath, even at the brightest part of the song.
+    float shade = smoothstep(.0, .17, abs(s)) * (1. - .92 * shaft);
+    float distanceFade = .044 + .32 * shade + .15 * rear;
+    float gap = smoothstep(-.044, .053, s) * (1. - smoothstep(crest + .02, crest + .23, s));
+    vec3 old = c * gate * distanceFade * (1. - .89 * gap) * (1. - smoothstep(.34, .51, abs(lane)));
+    old *= (1. - .67 * solo) * (1. - .62 * bell(axis - .28, .22) * shaft);
+    float trail = bell(band - .41 - .16 * leadAt(age), .046) * melody.y;
+    old += ivory * trail * gate * fineLine * (.11 + 2. * solo) * smoothstep(.11, .26, -s);
+    if (fine) return old * (.29 + .32 * motif.w) + reed * limit * energy;
+    vec3 halo = core * (.39 * shaft + .78 * bell(s - tip, .041)) * bell(axis, .32);
+    return old + halo * energy * limit;
 }
-vec3 cityScene(vec2 uv, bool fine) {
-    vec2 p = cityPoint(uv);
-    vec3 c = fine ? vec3(0.0) : citySky(p);
-    c = cityTier(p, c, false, fine);
-    c = cityTier(p, c, true, fine);
-    float z = max(0.0, QUAY - uv.y);
-    if (z > 0.0) {
-        float glint = hash12(floor(uv * vec2(130.0, res.y * 0.75)));
-        c *= (0.15 + 0.43 * glint) * exp(-z * 4.5);
-        float line = bell(z - ages.x * 0.54 / tscale(), 0.012) * rhythm.y;
-        c += music() * mix(accCol.rgb, keyCol.rgb, glint) * glint * glint * line * 0.24;
-    }
-    c += lamp(led(uv.x), keyCol.rgb) * bell(p.y, fine ? 0.003 : 0.043) * (0.43 + 0.45 * kickEnv());
-    return c;
+
+vec3 spectralScene(vec2 uv, bool fine) {
+    float t = drift.w * .43 + fx.z * 6.28;
+    vec2 ray = spin2(.21 * sin(t * .71) - 1.46 + .17 * sin(.62 * travel.x)) * plane(uv);
+    float width = clamp(.88 * aspect(), .6, 1.98);
+    // The front crest travels underneath the eye as the next one rises
+    // from the distance. The wake keeps moving through the handoff.
+    float phase = fract(.82 * travel.x);
+    vec3 nearBank = spectralThreads(ray, fine, -phase, t, width);
+    vec3 farBank = spectralThreads(ray, fine, 1. - phase, t, width);
+    vec3 c = mix(nearBank, farBank, smoothstep(.21, .94, phase));
+    if (fine) return c + spectralWake(ray, width, t) * (1. - smoothstep(.04, .35, luma(c)))
+                      * (.81 - .67 * music() * (1. - arrange.x) + .32 * motif.y);
+    vec2 back = uv + .085 * tm.y * vec2(sin(uv.y * 17. + drift.w), cos(uv.x * 14. + drift.y));
+    back -= (uv - .5) * min(tm.y, .05) * travel.y * .72;
+    return max(c * .35, echoAt(back, 10.1));
 }

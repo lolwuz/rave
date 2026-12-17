@@ -89,6 +89,9 @@ class Features:
     # tonal
     chroma: np.ndarray = field(default_factory=lambda: np.zeros(12, np.float32))
     centroid: float = 0.5       # 0 (dark) .. 1 (bright)
+    lead_note: float = 0.0      # MIDI pitch of a distinct melodic line, 0 when unclear
+    lead_conf: float = 0.0      # 0..1, independent of overall volume
+    movement_visit: int = 0     # 1 on a movement's first visit, 2 on its return, 0 if unknown
 
     @property
     def pulse(self) -> bool:
@@ -108,11 +111,15 @@ def _ema_coef(tau_s: float) -> float:
     return 1.0 - math.exp(-1.0 / (HOP_RATE * tau_s))
 
 
+def tone_confidence(clarity: int) -> float:
+    """Map the recorder's peak share (1..255) to confidence above a dense mix."""
+    return min(1., max(0., (clarity - 64.) / 96.))
+
+
 class Analyzer:
     def __init__(self, rate: int):
         self.lead_s = 0.0          # predict beats this far ahead (latency compensation)
         self.recorder = None       # song learning recorder (learn.Recorder) or None
-        self._tone = (0, 1)
         self.tone_on = False       # work out the leading note every hop (song learning asks for it)
         self.tone_log = deque(maxlen=64)   # (hop number, MIDI note, how clear 0..255) of the last hops
         self.set_rate(rate)
@@ -212,6 +219,7 @@ class Analyzer:
         # tonal
         self.chroma = np.zeros(12, np.float32)
         self.centroid = 0.5
+        self._reset_lead()
         # slow stats for heuristic genre
         self.stat = dict(onset_rate=0.0, bass_ratio=0.3, centroid=0.5, flatness=0.2,
                          dyn=6.0, beat_conf=0.0, bpm=120.0)
@@ -254,27 +262,72 @@ class Analyzer:
             fr = self.frame                      # slide the FFT window in place (np.roll copies)
             fr[:-self.hop] = fr[self.hop:]
             fr[-self.hop:] = chunk
+            # Share the long FFT. Learning needs the unfiltered answer every
+            # hop, but live visuals only need a fresh estimate every 20 ms.
+            fr = self.tone_frame
+            fr[:-self.hop] = fr[self.hop:]
+            fr[-self.hop:] = chunk
             tone = self.tone_on or self.recorder is not None
-            if tone:
-                fr = self.tone_frame
-                fr[:-self.hop] = fr[self.hop:]
-                fr[-self.hop:] = chunk
-                self._tone = self._lead_note()
+            live = self.hops % 2 == 1 and not self.silent
+            if tone or live:
+                note, clarity, confidence = self._lead_note()
+                self._tone = note, clarity
             self._hop()
             if tone:
                 self.tone_log.append((self.hops, *self._tone))
+            if self.silent_count:
+                self.lead_note = self.lead_conf = 0.
+                self._candidate = self._candidate_count = 0
+            elif live:
+                self._track_lead(note, confidence)
 
-    def _lead_note(self) -> tuple[int, int]:
-        """(MIDI note, how clear 1..255) of the note that stands out of the music right now.
-        Every semitone's energy plus that of its overtones; a drum hit or noise has no clear one."""
-        spec = np.fft.rfft(self.tone_frame * self.tone_window)[self.tone_bins]
+    def _reset_lead(self):
+        self.tone_frame.fill(0.)
+        self.tone_log.clear()
+        self._tone = (0, 1)
+        self.lead_note = self.lead_conf = 0.
+        self._candidate = self._candidate_count = 0
+
+    def _lead_note(self) -> tuple[int, int, float]:
+        """Return the original map note and clarity plus live peak separation."""
+        fft = np.fft.rfft(self.tone_frame * self.tone_window)
+        spec = fft[self.tone_bins]
         s = np.sqrt(np.bincount(self.tone_semi, weights=spec.real ** 2 + spec.imag ** 2, minlength=TONE_N + 19))
         sal = s[:TONE_N] + 0.6 * s[12:TONE_N + 12] + 0.4 * s[19:TONE_N + 19]
         tot = float(sal.sum())
         if tot < 1e-6:
-            return 0, 1
+            return 0, 1, 0.
         m = int(np.argmax(sal))
-        return TONE_LO + m, int(min(255, max(1, float(sal[m]) / tot * 900.0)))
+        peak = float(sal[m])
+        clarity = int(min(255, max(1, peak / tot * 900.0)))
+        # A chord can score highly on peak share alone. Reject ties, bass
+        # leakage and pitches inferred entirely from upper harmonics.
+        sal[m] = 0.
+        margin = 1. - float(sal.max()) / peak
+        conf = tone_confidence(clarity) * min(1., max(0., (margin - .06) / .24))
+        if s[m] < max(.00028 * self.tone_n, .16 * peak):
+            conf = 0.
+        if m == 0 and abs(fft[self.tone_bins[0] - 1]) > abs(spec[0]):
+            conf = 0.
+        return TONE_LO + m, clarity, conf
+
+    def _track_lead(self, note, confidence):
+        # Wait for a repeat before switching notes, longer for overtones.
+        # Fade confidence through a brief tie without sliding through pitches.
+        if confidence < .1:
+            note = 0
+        self._candidate_count = self._candidate_count + 1 if note == self._candidate else 1
+        self._candidate = note
+        needed = 4 if abs(note - self.lead_note) == 12 else 2
+        if note and (note == self.lead_note or self._candidate_count >= needed):
+            if note == self.lead_note:
+                self.lead_conf += .45 * (confidence - self.lead_conf)
+            else:
+                self.lead_note, self.lead_conf = float(note), confidence
+        else:
+            self.lead_conf *= .65
+            if self.lead_conf < .1:
+                self.lead_note = self.lead_conf = 0.
 
     def _onset_stats(self, fluxes, opening):
         """Add this hop's fluxes (all, kick, snare, hat) to the 60-hop histories; their means
@@ -668,6 +721,7 @@ class Analyzer:
 
     def new_song(self):
         self._reset_sections()
+        self._reset_lead()
         self._forget_rhythm()
         self._seed_period = None
         self.period_t = 50.0
@@ -800,6 +854,7 @@ class Analyzer:
             intensity=float(self.intensity), section=self.section,
             section_age=self.t - self.section_t,
             part=self.part, part_age=self.t - self.part_t, song_age=self.t - self.song_t0,
-            chroma=self.chroma.copy(), centroid=float(self.centroid), **ev,
+            chroma=self.chroma.copy(), centroid=float(self.centroid),
+            lead_note=self.lead_note, lead_conf=self.lead_conf, **ev,
         )
         return f
