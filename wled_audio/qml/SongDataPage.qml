@@ -194,6 +194,13 @@ PageView {
                 text: page.song.summary || ""
                 Layout.fillWidth: true; wrapMode: Text.Wrap
             }
+            AppButton {
+                visible: !!page.song.canPrepareHooks && !!S.prelearn_full && !!S.learn_songs
+                enabled: !library.busy
+                glyph: "music"; text: "Prepare hooks"
+                tip: "Fetch and verify this song for Play Along. Only the notes are saved."
+                onClicked: library.prepareHooks()
+            }
         }
         SongTimeline {
             id: timeline

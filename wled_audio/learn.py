@@ -1309,6 +1309,7 @@ class SongLearner:
         self.analyzing = 0
         self.keep_stems = False
         self._backfill = False
+        self._hook_study = False
         self.preview = None            # PreviewSong (30 s pre-listened fragment), placed once heard
         self.preview_sync: SongSync | None = None
         self._pv_try = 0.0
@@ -1401,21 +1402,25 @@ class SongLearner:
         if analyzer is not self._analyzer:
             self._bind(analyzer)
 
-    def start_song(self, key, title, media_pos, analyzer, learn_enabled: bool, duration: float = 0.0):
+    def start_song(self, key, title, media_pos, analyzer, learn_enabled: bool, duration: float = 0.0,
+                   *, play_along=False):
         self.recognized_title = ""
         self.key = key
         self.full_status = ""
         self._backfill = False
+        self._hook_study = False
         self.song = self.load(key)
         self._bind(analyzer)
         # learn when unknown, or when the stored recording missed the start / was short
         if learn_enabled and key:
-            from .song_data import needs_study
+            from .song_data import needs_melody, needs_study
             sg = self.song
             partial = sg is not None and (
                 sg.pos0 > 5.0 or sg.meta["seconds"] < 60
                 or (sg.meta.get("duration", 0) > 0 and sg.end < sg.meta["duration"] - 10))   # stopped early
-            if sg is None or partial or needs_study(sg.meta, self.keep_stems):
+            study = sg is None or partial or needs_study(sg.meta, self.keep_stems)
+            self._hook_study = play_along and not study and needs_melody(sg.meta)
+            if study or self._hook_study:
                 self._backfill = sg is not None and not partial
                 dur = duration or (sg.meta.get("duration", 0) if sg else 0)
                 self._learn_ctx = (title, analyzer, dur, time.time())
@@ -1447,13 +1452,20 @@ class SongLearner:
         # genre or arrangement simply because the new take ran a few hops longer.
         reuse = old is not None and (self._backfill or
                                      (old.pos0 <= rec.pos0 + .5 and old.end >= rec.song_time() - 2))
-        if reuse and (not needs_study(old.meta, keep) or rec.song_time() < old.end - 3
+        hooks = self._hook_study
+        if hooks and (not reuse or self.song is None or old.meta.get("learned_at") != self.song.meta.get("learned_at")):
+            return
+        if reuse and ((not hooks and not needs_study(old.meta, keep)) or rec.song_time() < old.end - 3
                       or abs(old.pos0 - rec.pos0) > 5):
             return
         checks = list(genre_results)
 
         def work():
             try:
+                if hooks:
+                    from .song_data import add_replay_melody
+                    add_replay_melody(old, rec)
+                    return
                 if reuse:
                     result = read_map(rec.key)
                 else:

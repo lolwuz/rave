@@ -19,12 +19,13 @@ import numpy as np
 from .learn import song_file
 
 VERSION = 3
+MELODY_VERSION = 2  # Refresh lead timing independently of the rest of the study.
 _worker = threading.Lock()
 _files = threading.RLock()
 STEMS = ("vocals", "bass", "drums", "other")
 STREAMS = {
     "sections": "Song map", "structure": "Arrangement", "chords": "Chords", "keys": "Key changes",
-    "notes": "Polyphonic notes", "bassline": "Bassline", "instruments": "Instruments",
+    "notes": "Polyphonic notes", "melody": "Play Along leads", "bassline": "Bassline", "instruments": "Instruments",
     "voices": "Vocal activity", "solos": "Solos", "drums": "Drum hits", "groove": "Groove",
     "emotion": "Mood", "stem_levels": "Stem levels", "vocals_text": "Transcription",
     "lyrics": "Lyrics", "meaning": "Meaning",
@@ -115,6 +116,80 @@ def needs_study(meta, keep_stems):
             or any(present and not state.get("models", {}).get(k) for k, present in available().items())
             or not path_for(meta["key"]).is_file()
             or (keep_stems and not all(stem_path(meta, n).is_file() for n in STEMS)))
+
+
+def needs_melody(meta):
+    """A complete older study can gain the two leads on a Play Along replay."""
+    from .song_stems import _weights
+    ready = _read(path_for(meta["key"], ".ready.json"))
+    return (ready.get("version") == VERSION and meta.get("learned_at") is not None
+            and ready.get("learned_at") == meta["learned_at"]
+            and (not ready.get("melody") or ready.get("melody_version", 1) != MELODY_VERSION)
+            and _weights() is not None)
+
+
+def _replay_offset(song, rec):
+    """Locate the original capture in a replay. Reject seeks and remixes
+    even when the player supplies the same title and duration.
+    """
+    from .hook_audio import verified_offset
+    from .learn import HOP_RATE
+    env = .5 * rec.flux[:rec.n].astype(float) + .5 * rec.fkick[:rec.n].astype(float)
+    shift = verified_offset(song, env, replay=rec)
+    return None if shift is None else shift * (rec.sr // HOP_RATE)
+
+
+def add_replay_melody(song, rec):
+    """Use a full live replay if no verified download was available."""
+    if not rec.sr or not rec._audio_n:
+        return
+    skip = _replay_offset(song, rec)
+    if skip is None or not needs_melody(song.meta):
+        return
+    size = round(song.meta["seconds"] * rec.sr)
+    audio = rec.audio()[skip:skip + size]
+    if len(audio) != size or not np.isfinite(audio).all():
+        return
+    add_melody(song, audio, rec.sr)
+
+
+def _separate(audio, sr, on_leads):
+    from . import song_stems
+    if on_leads is None:
+        return song_stems.separate(audio, sr)
+    return song_stems.separate(audio, sr, on_leads=on_leads)
+
+
+def add_melody(song, audio, sr, on_leads=None):
+    """Add leads from aligned audio without replacing any other analysis."""
+    from . import song_leads
+    meta = song.meta
+    path = path_for(meta["key"])
+    marker = path_for(meta["key"], ".ready.json")
+    with _worker:
+        if not needs_melody(meta) or not _current(meta):
+            return False
+        stamp = path.stat().st_mtime_ns
+        parts, method = _separate(audio[:round(meta["seconds"] * sr)], sr, on_leads)
+        if method != "hdemucs_high":
+            return False
+        notes = song_leads.extract(parts, sr)
+        with _files:
+            if not _current(meta) or not needs_melody(meta) or path.stat().st_mtime_ns != stamp:
+                return False
+            data = _read(path)
+            if (data.get("version") != VERSION or not data.get("complete") or data.get("key") != meta["key"]
+                    or data.get("learned_at") != meta["learned_at"]):
+                return False
+            if not notes and data.get("melody"):
+                return False
+            data["melody"] = notes
+            data.pop("melody_error", None)
+            _write(path, data)
+            _write(marker, dict(_read(marker), melody=True, melody_version=MELODY_VERSION))
+    if on_leads:
+        on_leads(data["melody"])
+    return True
 
 
 def import_song(path, keep_stems, progress, classifier=None):
@@ -264,11 +339,11 @@ def _refine(data, parts, audio, sr, meta, arrays):
         retain("instruments", tagged, "YAMNet mix and HDemucs accompaniment")
 
 
-def study(audio, sr, result, keep_stems=False, progress=None, *, persist=True):
+def study(audio, sr, result, keep_stems=False, progress=None, *, persist=True, on_leads=None):
     """Analyze a saved map. Batch callers can validate the result before publishing."""
     if keep_stems and not persist:
         raise ValueError("A staged study cannot save audio")
-    from . import song_harmony, song_instruments, song_lyrics, song_models, song_rhythm, song_stems
+    from . import song_harmony, song_instruments, song_lyrics, song_models, song_rhythm
     meta, arrays = result["meta"], result["arrays"]
     data = dict(version=VERSION, key=meta["key"], learned_at=meta.get("learned_at"),
                 sample_rate=sr, errors={}, complete=False, saved_stems=False)
@@ -296,32 +371,58 @@ def study(audio, sr, result, keep_stems=False, progress=None, *, persist=True):
             data["errors"][stage] = str(exc)[:240] or type(exc).__name__
         return True
 
+    def separate():
+        try:
+            parts, method = _separate(audio, sr, on_leads)
+            data.update(stem_method=method, stem_levels=_levels(parts, sr))
+            if method == "hdemucs_high":
+                # Save only note events. Play Along can still use the mix if
+                # tracing the two leads fails or this is an older study.
+                try:
+                    from . import song_leads
+                    melody = song_leads.extract(parts, sr)
+                    json.dumps(melody, allow_nan=False)
+                    data["melody"] = melody
+                    if on_leads:
+                        on_leads(melody)
+                except Exception as exc:
+                    data["melody_error"] = str(exc)[:240] or type(exc).__name__
+            return parts
+        except Exception as exc:
+            data["errors"]["Stems"] = str(exc)[:240]
+
     with _worker:
         audio = audio[:round(sr * meta["seconds"])]
+        # A first play gets the pitch track as soon as possible. Reuse
+        # exactly the same separation for all remaining study stages.
+        if on_leads:
+            if not publish("Separating stems"):
+                return
+            parts = separate()
         if not run("Rhythm and arrangement", song_rhythm.analyze, audio):
             return
         if not run("Harmony and notes", song_harmony.analyze, audio):
             return
         if not run("Instruments and voice", song_instruments.analyze, audio):
             return
-        if not publish("Separating stems"):
-            return
+        if not on_leads:
+            if not publish("Separating stems"):
+                return
+            parts = separate()
         voice = audio
-        try:
-            parts, method = song_stems.separate(audio, sr)
-            data.update(stem_method=method, stem_levels=_levels(parts, sr))
-            if method == "hdemucs_high":
-                voice = parts["vocals"]
-                try:
-                    _refine(data, parts, audio, sr, meta, arrays)
-                except Exception as exc:
-                    data["errors"]["Stem analysis"] = str(exc)[:240]
-            if keep_stems:
+        if parts and data["stem_method"] == "hdemucs_high":
+            voice = parts["vocals"]
+            try:
+                _refine(data, parts, audio, sr, meta, arrays)
+            except Exception as exc:
+                data["errors"]["Stem analysis"] = str(exc)[:240]
+        if parts and keep_stems:
+            try:
                 data["stem_gain"] = _save_stems(meta, parts, sr)
                 data["saved_stems"] = True
-            del parts
-        except Exception as exc:
-            data["errors"]["Stems"] = str(exc)[:240]
+            except Exception as exc:
+                data["errors"]["Stems"] = str(exc)[:240]
+        del parts
         models = song_models.available()
         if any(models.values()):
             if not publish("Checking chords and instruments"):
@@ -341,5 +442,6 @@ def study(audio, sr, result, keep_stems=False, progress=None, *, persist=True):
             with _files:
                 if _current(meta):
                     _write(path_for(meta["key"], ".ready.json"),
-                           dict(version=VERSION, learned_at=meta.get("learned_at"), models=models))
+                           dict(version=VERSION, learned_at=meta.get("learned_at"), models=models,
+                                melody="melody" in data, melody_version=MELODY_VERSION))
     return data

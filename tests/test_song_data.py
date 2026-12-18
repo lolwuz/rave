@@ -105,6 +105,77 @@ class SongDataTests(unittest.TestCase):
         lr.start_song("test", "Test", 0., a, False, 60)
         self.assertIsNone(lr.rec)
 
+    def test_play_along_backfills_only_missing_leads_on_a_verified_replay(self):
+        rng = np.random.default_rng(42)
+        lr, a = learn.SongLearner(), Analyzer(16000)
+        wave = np.tile(self.audio, 16) * rng.uniform(.03, 1., 640).repeat(1600).astype(np.float32)
+        lr.start_song("test", "Test", 0., a, True, 64)
+        a.feed(wave)
+        with patch("wled_audio.song_data.study"):
+            lr.finish_song(a, [], a.bass_idx, a.treble_idx)
+            lr.wait_saved()
+        stored = lr.load("test")
+        key, meta = stored.meta["key"], stored.meta
+        base = dict(version=data.VERSION, learned_at=meta["learned_at"])
+        study = dict(base, key=key, complete=True, drums=[dict(start=.2, end=.3, label="kick")],
+                     notes=[dict(start=.1, end=1., midi=64)], lyrics=[dict(label="Hello")])
+        data._write(data.path_for(key), study)
+        data._write(data.path_for(key, ".ready.json"), dict(base, models={}))
+        with (patch("wled_audio.song_stems._weights", return_value=self.folder / "model"),
+              patch("wled_audio.song_models.available", return_value={}),
+              patch("wled_audio.song_stems.separate", return_value=({}, "hdemucs_high")) as separate,
+              patch("wled_audio.song_leads.extract", return_value=study["notes"]) as extract,
+              patch("wled_audio.song_data.study") as full):
+            for enabled, along in ((True, False), (False, True)):
+                a.new_song()
+                lr.start_song(key, "Test", 0., a, enabled, 64, play_along=along)
+                self.assertIsNone(lr.rec)
+            for audio in (wave[:16000*45], wave[::-1], wave):
+                a.new_song()
+                lr.start_song(key, "Test", 0., a, True, 64, play_along=True)
+                self.assertIsNotNone(lr.rec)
+                self.assertFalse(lr.learning)
+                a.feed(audio)
+                lr.finish_song(a, [], a.bass_idx, a.treble_idx)
+                lr.wait_saved()
+                if audio is not wave:
+                    separate.assert_not_called()
+                    self.assertEqual(data.read_study(meta), study)
+            full.assert_not_called()
+            extract.assert_called_once()
+            self.assertEqual(data.read_study(meta), dict(study, melody=study["notes"]))
+            self.assertEqual(meta, lr.load(key).meta)
+            lr.start_song(key, "Test", 0., a, True, 64, play_along=True)
+            self.assertIsNone(lr.rec)
+
+    def test_leads_roundtrip_without_saved_audio_or_changes_to_drum_events(self):
+        from wled_audio.musical_timeline import Timeline
+        from tests.test_song_leads import tone
+
+        sf.write(self.song, np.concatenate([tone(m, .5) for m in (60, 62, 65, 64)*2]), 16000)
+
+        def stems(samples, sr):
+            parts = {k: np.zeros_like(samples) for k in data.STEMS}
+            parts["other"] = samples.copy()
+            return parts, "hdemucs_high"
+
+        with patch("wled_audio.song_stems.separate", side_effect=stems):
+            key = data.import_song(self.song, False, lambda _: None)
+            saved = learn.LearnedSong(learn.song_file(key))
+            report = data.read_study(saved.meta)
+            self.assertFalse(report["saved_stems"])
+            self.assertFalse(any(data.stem_path(saved.meta, k).exists() for k in data.STEMS))
+            line = Timeline.load(saved)
+            self.assertTrue(line.melody.events)
+            self.assertEqual({e.label for e in line.melody.events}, {"instrumental"})
+            with patch("wled_audio.song_leads.extract", side_effect=ValueError("missing lead")):
+                data.import_song(self.song, False, lambda _: None)
+            fallback = data.read_study(data.read_map(key)["meta"])
+            self.assertEqual(fallback["melody_error"], "missing lead")
+            self.assertEqual(fallback["drums"], report["drums"])
+            self.assertEqual(fallback["notes"], report["notes"])
+            self.assertFalse(fallback["errors"])
+
     def test_do_not_transcribe_vocal_leakage(self):
         levels = dict(vocals=-75., other=-32., drums=-29., bass=-31.)
         info = dict(voices=[dict(label="Instrumental")], stem_method="hdemucs_high",

@@ -24,7 +24,7 @@ HOW = {
     "harmony": "Play chord roots on Easy or paired notes on Normal and Hard. Improvise on D F J K between changes.",
     "director": "Use D F J K or pads 1–4. Follow the part named beside the lanes as bass, lead and drums trade places.",
     "band": "Play bass on bank A or D F J K and drums on bank B or 1 2 3 4. Build ten hits each for a shared bonus.",
-    "along": "Follow the melody on pads 1 – 4 of bank A or D F J K in the visualizer. "
+    "along": "Play vocal hooks and instrumental riffs on pads 1 – 4 of bank A or D F J K in the visualizer. "
              "Hold notes with tails. Add your own fills or leave the gaps quiet.",
     "pads": "Pads 1 – 4 of bank A are the four lanes; pads 5 – 8 are the same lanes again, for your other hand. "
             "A lane is how the note sounds: low on the left, high on the right. Any bank B pad fires show time.",

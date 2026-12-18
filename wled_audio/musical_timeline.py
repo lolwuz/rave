@@ -17,7 +17,7 @@ from . import song_data
 
 PITCHES = "C C# D D# E F F# G G# A A# B".split()
 CHANNELS = ("bassline", "chords", "keys", "drums", "voices", "instruments", "structure",
-            "groove", "solos", "emotion", "stem_levels", "notes")
+            "groove", "solos", "emotion", "stem_levels", "notes", "melody")
 RATE = 25
 POINTS = 48
 # Five melodic parts, then low end and percussion. Match the names emitted by

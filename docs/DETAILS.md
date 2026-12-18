@@ -62,13 +62,19 @@ RAVE matches the pitch intervals and rhythm of phrases of four to sixteen notes.
 
 Turn off **Teach riffs** to play every note for a score. RAVE keeps separate best scores for the two settings. Changing the setting mid-round, looping or going back to repeat a passage makes that round practice. **Let RAVE play** under Practice demonstrates the entire chart and takes precedence over lessons. Switch it off to take your turn.
 
-The guide follows the strongest clear melodic line in a learned recording. RAVE checks pitch and clarity every 10 ms and uses nearby attacks to refine the timing. A new strike in the same frequency band can start a repeated note. The guide keeps offbeat entries and rests. Easy leaves more space between notes and Hard keeps quicker changes. Tails start at 0.4 seconds and last up to 12 seconds.
+RAVE looks for sung hooks and instrumental riffs across the song. It compares patterns of pitches and attacks and gives more weight to a moving line that comes back. During an instrumental break, a prominent bass riff can take the lead. RAVE checks for a rise in the note’s own frequency band before asking you to hit a held note again. A pickup before the beat and a rest keep their own timing. On Beginner through Normal, RAVE can leave out a short passing note to keep the returning riff familiar. Hard and Expert keep quicker changes. Tails start at 0.4 seconds and last up to 12 seconds.
+
+Existing songs use the recorded pitch trace and any overlapping notes available in Song Data. HDemucs can also track vocals and instruments separately, so a fast accompaniment can give way to a sung line.
+
+With **Learn songs** and **Pre-learn whole songs** on, RAVE uses the same download to prepare Play Along. The first phrases can arrive while later sections are still being processed. Visible notes and active holds stay in place. A new play uses the saved notes from the start.
+
+For an older complete map missing separate leads, select the song in **Song data** and choose **Prepare hooks** before playing, or start Play Along and let RAVE prepare it automatically. RAVE fetches the recording again because the original download was temporary. It checks the audio against the saved timing and frequency bands before adding notes. If whole-song pre-learning is off or no recording matches, a complete replay with **Learn songs** on and Play Along active from the start can fill in the leads for next time. **Keep FLAC stems** can stay off.
 
 The four pads change with the phrase. When the tune needs a fifth pitch, RAVE moves to another set of four. It compares intervals and timing to recognise returning riffs and repeat their fingering. A dense mix can hide a melody or make another instrument briefly take the lead. The pads add a new instrument over the original recording.
 
 Every press plays a note and lights its lane, even in a rest or while paused. Extra notes earn no points and never break your run. A missed target still counts against your score. The recording stays at your chosen volume. With no saved melody you can play freely without a score. The pads start in A minor until RAVE has a key or a melody to use. Older songs can pick up pitch data on a later play with song learning enabled.
 
-In **Sound**, choose Auto, Keys, Guitar, Synth or Bass. Bass takes the whole line down two octaves. Play Along uses Auto when another mode has Drums or Click selected. Off and the volume slider still apply.
+In **Sound**, choose Auto, Keys, Guitar, Synth or Bass. Bass takes a high melody down one or two octaves and keeps a low riff in its original register. Play Along uses Auto when another mode has Drums or Click selected. Off and the volume slider still apply.
 
 ## Settings
 
@@ -97,7 +103,7 @@ The AI model (`models/ast_audioset_q8.onnx`, 87 MB) comes from Hugging Face (`Xe
 - `wled_audio/genre.py`: AST feature extraction (a numpy port of Kaldi fbank, checked against torchaudio), classifier, label mapping, smoothing
 - `wled_audio/effects.py` and `palettes.py`: effects and colours
 - `wled_audio/hits.py`: the effects the pads play
-- `wled_audio/play_along.py` extracts the lead notes, matches repeated riffs and assigns pitches to Play Along’s four pads.
+- `wled_audio/song_leads.py` tracks pitched events in the isolated vocals and accompaniment. `wled_audio/hook_attacks.py` checks the recorded attack times and identifies foreground bass phrases. `wled_audio/hooks.py` chooses the hook and simplifies it for each difficulty. `wled_audio/play_along.py` supplies live pitch tracking, riff matching and pad assignments.
 - `wled_audio/game.py`, `game_view.py`, `bridge_game.py` and `game_sound.py`: the pad game (note charts from a learned song, modes, judging, show time, scores), its picture over the selected visualizer, its page and its sound (the instruments, and the music player's volume); `wled_audio/drums.py`: the kicks, snares and hi-hats of a learned song, found again from its stored spectrum, for the pad game's drum parts
 - `wled_audio/midi.py` and `bridge_controller.py`: the MIDI controller (winmm input, pads / knobs / keys / wheels, recorded hits) and its page
 - `wled_audio/preview.py`: pre-listen (Deezer 30 s previews: fetch, analyse, landmarks)

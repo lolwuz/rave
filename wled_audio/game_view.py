@@ -168,7 +168,9 @@ class GameView:
     def _field(self, qp: QPainter, g: Game, p: Player, f: Field, now: float, T: float, cols: list, notes: bool):
         c = p.chart
         mode = c.mode if c is not None else g.mode
-        pitches = g.pad_notes() if mode in GUIDED and notes else None
+        # A Play Along hand change can fall between the last engine tick and
+        # this frame. Show the pitches a free tap would play at this instant.
+        pitches = g.pad_notes(T if mode == "along" else None) if mode in GUIDED and notes else None
         teaching = pitches is not None and g.teaching
         showing = p.show > 0
         beat = 0.5 + 0.5 * math.sin(now * 9.0)
@@ -179,12 +181,12 @@ class GameView:
             gl.setColorAt(0.0, _a(cols[ln], 0.0))
             gl.setColorAt(1.0, _a(cols[ln], (0.20 + 0.12 * beat) if showing else 0.10))
             qp.fillRect(QRectF(f.x0 + ln * f.lw + 3, top, f.lw - 6, HIT_Y - top), gl)
-        line_y = HIT_Y + TILE * f.k / 2 + 7
+        label_edge = HIT_Y + TILE * f.k / 2 + 7
         playing = notes and c is not None and len(c.t) > 0
         if playing:
             if pitches is not None:                         # late notes pass behind the pitch labels
                 qp.save()
-                qp.setClipRect(QRectF(0, 0, GAME_SIZE[0], line_y))
+                qp.setClipRect(QRectF(0, 0, GAME_SIZE[0], label_edge))
             lead = c.lead
             if mode == "director":
                 for start, _, part in c.sections:
@@ -247,6 +249,8 @@ class GameView:
         if mode == "band":
             labels = ("KICK", "SNARE", "HAT", "CRASH") if p.idx else ("D", "F", "J", "K")
         word = len(labels[0]) > 1
+        # Center the two-pixel timing line on the Play Along note at its onset.
+        line_y = HIT_Y - 1 if mode == "along" else label_edge
         qp.fillRect(QRectF(f.x0, line_y, f.w, 2), QColor(255, 255, 255, 50))
         for ln in range(f.n):
             cx = f.cx(ln)

@@ -47,6 +47,7 @@ import numpy as np
 from .analysis import HOP_RATE
 
 SR = 48000
+PREVIEW_WARMUP = 2 * HOP_RATE        # hops omitted from preview fingerprints
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _BUNDLED_NODE = os.path.join(_ROOT, "node", "node.exe")
 BASE = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "WLEDAudio")
@@ -369,21 +370,22 @@ def _env(rec) -> np.ndarray:
 def preview_env(preview48: np.ndarray) -> np.ndarray:
     """The Deezer preview's onset curve, to look for inside the full recording."""
     _, prec = _run_analyzer(preview48, "pv", "pv", 0.0)
-    return _env(prec)[2 * HOP_RATE:]                  # skip the analyzer's warm-up
+    return _env(prec)[PREVIEW_WARMUP:]
 
 
 def preview_match(full_env: np.ndarray, preview48: np.ndarray | None = None,
-                  pe: np.ndarray | None = None) -> tuple[float, float, float]:
-    """(correlation, seconds into the full song, how far it stands out) of the Deezer preview
-    inside the full recording. Stands out: the correlation at the best place minus that of
+                  pe: np.ndarray | None = None, *, skipped_hops: int = PREVIEW_WARMUP) -> tuple[float, float, float]:
+    """Return correlation, clip start in capture seconds, and match distinctness.
+    Distinctness is the correlation at the best place minus that of
     nearly every other place (more than two seconds away) in the recording.
-    pe: preview_env() of the preview, when it was worked out already.
+    Supply pe to reuse preview_env(). For an untrimmed map window set skipped_hops=0.
     Both curves are blurred first (learn._smooth): the preview's 10 ms analysis frames fall
     anywhere against the recording's, and the raw curves of the very same audio then match
     anywhere from 0.6 to 0.99 depending on that offset alone."""
     from .learn import _ncc, _smooth
     if pe is None:
         pe = preview_env(preview48)
+        skipped_hops = PREVIEW_WARMUP
     if len(pe) < 10 * HOP_RATE or len(full_env) < len(pe):
         return 0.0, 0.0, 0.0
     c = _ncc(_smooth(full_env), _smooth(pe))
@@ -393,7 +395,8 @@ def preview_match(full_env: np.ndarray, preview48: np.ndarray | None = None,
     r = float(c[off])
     rest = c[np.abs(np.arange(len(c)) - off) > 2 * HOP_RATE]
     out = r - float(np.percentile(rest, 99.9)) if len(rest) > 10 * HOP_RATE else 0.0
-    return r, off / HOP_RATE + 2.0, out
+    # The first matched hop is already inside the clip after warm-up.
+    return r, (off - skipped_hops) / HOP_RATE, out
 
 
 def preview_ok(r: float, out: float) -> bool:
@@ -466,7 +469,48 @@ def _remember_miss(key: str, why: str):
 
 
 # ----------------------------------------------------------------------------- the job
-def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn, video=None, mapped=None):
+def _upgrade_hooks(song, audio, status, leads):
+    """Keep the original song clock. A matching title alone isn't enough."""
+    from .hook_audio import aligned_audio
+    from .song_data import add_melody
+    status("checking the recording against the song map")
+    aligned = aligned_audio(song, audio)
+    if aligned is None:
+        return False, "recording didn't match the learned song"
+    status("learning vocal and instrumental hooks")
+    callback = (lambda notes: leads(song.meta["learned_at"], notes)) if leads else None
+    if not add_melody(song, aligned, SR, callback):
+        return False, "using the existing Play Along map"
+    return True, "Play Along hooks ready"
+
+
+def prelearn_hooks(key, learned_at, artist, title, duration, status, leads=None, video=None):
+    """A previous pre-learn kept the map but discarded the temporary audio.
+    Retrieve it once for a missing pitch track, without rerunning the show.
+    """
+    from .learn import LearnedSong, song_file
+    from .song_data import needs_melody
+    song = LearnedSong(song_file(key))
+    meta = song.meta
+    if (meta.get("key") != key or meta.get("learned_at") != learned_at or meta.get("source") == "file"
+            or meta["seconds"] > MAX_SECONDS + 2 or not needs_melody(meta)):
+        return False, "no hook update needed"
+    saved = meta.get("yt") or ""
+    if re.fullmatch(r"[a-zA-Z0-9_-]{11}", saved):
+        candidates = [(saved, "exact", duration)]
+    elif artist and title:
+        candidates = _candidates(artist, title, video, duration)
+    else:
+        return False, "missing artist or title"
+    status("fetching the song for Play Along")
+    audio, info = fetch_full(artist, title, duration, cands=candidates)
+    if audio is None:
+        return False, f"no full song: {info}"
+    return _upgrade_hooks(song, audio, status, leads)
+
+
+def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn, video=None, mapped=None,
+             leads=None):
     """Find, download, check and learn the full song; save it like a heard song.
     video: (channel, video title) when a video page plays it (YouTube in a browser): that very
     video is looked for first, and learned without the preview check (it IS what's playing).
@@ -512,17 +556,23 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
         from .learn import LearnedSong
         try:
             old = LearnedSong(song_file(key))
-            if old.pos0 <= 1.0 and old.meta["seconds"] >= res["meta"]["seconds"] - 2:
-                return True, f"already learned: {display}"
         except Exception:
-            pass
+            old = None
+        if old is not None and old.pos0 <= 1.0 and old.meta["seconds"] >= res["meta"]["seconds"] - 2:
+            from .song_data import needs_melody
+            if old.meta.get("key") == key and needs_melody(old.meta):
+                if mapped:
+                    mapped()
+                _upgrade_hooks(old, audio, status, leads)
+            return True, f"already learned: {display}"
     save_song(res)
     if mapped:
         mapped()
     # The show has its grid already. Study the temporary audio in the child
     # while it is still available, without retaining any downloadable stems.
     from .song_data import study
-    study(audio, SR, res)
+    callback = (lambda notes: leads(res["meta"]["learned_at"], notes)) if leads else None
+    study(audio, SR, res, on_leads=callback)
     return True, f"learned ahead: {display}"
 
 
@@ -602,10 +652,20 @@ def _child():
         c = GenreClassifier(kind)
         return c if c.load(kind) else None
 
+    def leads(learned_at, notes):
+        send(op="leads", learned_at=learned_at, notes=notes)
+
+    def status(text):
+        send(op="status", text=text)
+
     try:
-        ok, msg = prelearn(job["key"], job["artist"], job["title"], job["display"], job["duration"],
-                           lambda s: send(op="status", text=s), online, classifier, job.get("video"),
-                           mapped=lambda: send(op="mapped"))
+        if job.get("hooks_at") is not None:
+            ok, msg = prelearn_hooks(job["key"], job["hooks_at"], job["artist"], job["title"],
+                                     job["duration"], status, leads, job.get("video"))
+        else:
+            ok, msg = prelearn(job["key"], job["artist"], job["title"], job["display"], job["duration"],
+                               status, online, classifier, job.get("video"),
+                               mapped=lambda: send(op="mapped"), leads=leads if job.get("send_leads") else None)
     except Exception as e:
         ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
     send(op="done", ok=ok, msg=msg)
@@ -628,7 +688,7 @@ class FullSongWorker(threading.Thread):
     while it works. classifier: the app's GenreClassifier, only its model choice is used."""
 
     def __init__(self, key, artist, title, display_title, duration, classifier, online_fn, done_cb,
-                 status_cb=None, video=None):
+                 status_cb=None, video=None, *, hooks_at=None, leads_cb=None, background=False):
         super().__init__(daemon=True)
         self.key, self.artist, self.title, self.display = key, artist, title, display_title
         self.video = list(video) if video else None   # (channel, video title) of a video page
@@ -636,28 +696,32 @@ class FullSongWorker(threading.Thread):
         self.genre_model = getattr(classifier, "kind", None) if getattr(classifier, "available", False) else None
         self.online_fn = online_fn
         self.done_cb, self.status_cb = done_cb, status_cb or (lambda k, s: None)
+        self.hooks_at, self.leads_cb = hooks_at, leads_cb
+        self.background = background
 
     def run(self):
         ok, why = available()
         if not ok:
             self.done_cb(self.key, False, f"whole-song pre-learn {why}")
             return
-        if recently_missed(self.key):
+        if not self.background and recently_missed(self.key):
             self.done_cb(self.key, False, "")
             return
         # the song changed while an older one was still being fetched / learned (skipping
         # through a playlist): that job stops, so this one doesn't wait behind it. The skipped
         # song is simply tried again the next time it plays.
-        _latest[0] = self.key
-        for p, k in list(_procs.items()):
-            if k != self.key:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+        # A manual preparation from Song Data waits for the current song.
+        if not self.background:
+            _latest[0] = self.key
+            for p, k in list(_procs.items()):
+                if k != self.key:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
         self.status_cb(self.key, "fetching the whole song")
         with _one:
-            if _latest[0] != self.key:                # skipped while it waited
+            if not self.background and _latest[0] != self.key:  # skipped while it waited
                 ok, msg = False, ""
             else:
                 try:
@@ -681,7 +745,8 @@ class FullSongWorker(threading.Thread):
         _procs[p] = self.key
         try:
             job = dict(key=self.key, artist=self.artist, title=self.title, display=self.display,
-                       duration=self.duration, genre_model=self.genre_model, video=self.video)
+                       duration=self.duration, genre_model=self.genre_model, video=self.video,
+                       hooks_at=self.hooks_at, send_leads=self.leads_cb is not None)
             p.stdin.write(json.dumps(job) + "\n")
             p.stdin.flush()
             for line in p.stdout:
@@ -692,6 +757,8 @@ class FullSongWorker(threading.Thread):
                 elif op == "mapped":
                     self._mapped = True
                     self.done_cb(self.key, True, "")
+                elif op == "leads" and self.leads_cb:
+                    self.leads_cb(self.key, m["learned_at"], m["notes"])
                 elif op == "online":
                     online = None
                     try:

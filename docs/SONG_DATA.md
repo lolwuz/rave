@@ -2,6 +2,8 @@
 
 Open **Song data** in the left navigation. With **Learn songs** on, play a named track from the start and let it finish. The base map appears first. Background analysis adds detail as each stage finishes. Replay an older song from the start to fill in missing analysis. RAVE needs the original sound to do this. Seeking interrupts learning, and a live recording needs at least 40 seconds. An incomplete job can be retried on the next play.
 
+**Prepare hooks** adds missing Play Along notes or refreshes an older version of the lead analysis. The button appears for eligible songs with HDemucs installed and **Learn songs** and **Pre-learn whole songs** on. Select a song and let the job finish before playback. RAVE verifies a temporary download against the saved song and preserves the existing drum track, lyrics and timing. **Play Along leads** lists the separate vocal and instrumental notes. The game selects one line for the four pads and can also follow a prominent bass riff during instrumental passages.
+
 **Import audio** analyzes a local file between 3 seconds and 15 minutes long. Each import is identified by its decoded audio, so two versions with the same filename can coexist. Import the file again to reanalyze it. This creates a separate library entry from a player-reported song with the same title.
 
 Choose a song, click or drag on the intensity graph, and pick a measurement or an event type. The cursor moves through the data without seeking the player. A dash means no estimate at that instant. The arrows step through events. Times start at the beginning of the captured audio.
@@ -76,7 +78,7 @@ Choose **Visualizer › Bassline** or press **B** with the picture focused. The 
 | Mode | What to play |
 |---|---|
 | Bass | Follow the recorded bass pitch and rhythm. A gap is a rest. Holds and successful runs brighten the ribbon. |
-| Play Along | Follow the lead. Older maps can use the estimated simultaneous notes to recover a plausible melodic line. |
+| Play Along | Follow a sung hook or instrumental riff. Existing maps combine pitch tracking and overlapping notes where available. New HDemucs studies also save separate vocal and instrumental pitches in `melody`, even when stem audio is discarded. |
 | Harmony | Improvise on four chord tones. Beginner and Easy score roots. Higher levels add pairs and Expert can ask for three simultaneous keys. |
 | Vocals | Follow the lead during estimated vocal passages. The chart can include backing instruments and excludes songs with very little detected singing. No microphone or lyric recognition is involved. |
 | Director | Watch for the next part beside the lanes. The chart changes between lead, drums and bass at section or phrase boundaries. |
@@ -87,6 +89,10 @@ The five new modes use completed Song Data. RAVE checks that the saved analysis 
 **Practice** can loop a section, a nearby recognized riff, a chorus, the busiest eight seconds or a cluster of misses. These controls need a player that supports seeking. Practice, autoplay and two-player rounds do not update best scores.
 
 For read-only regression checks, run `python tools/check_performance.py`. Add `--play --jitter` and one or more eight-character map IDs to simulate all new modes and human timing variation. Add `--out build/results.csv` for per-song statistics. The test uses recorded measurements without sending MIDI, changing volume or playing audio. The tests measure playability and timing, not musical transcription accuracy.
+
+Run `python tools/check_hook_audio.py --pairs` to compare Play Along notes with cached audio previews. The tool reports where the **first sample** of each matched preview falls on the player's clock. It skips two seconds of analyzer warm-up when matching, subtracts that interval from the match position and adds the map's capture offset once. A preview may begin before a partial capture.
+
+Run `python tools/check_along_timing.py --per-song` for attack timing and fingering checks. Add `--contains "Adult DVD"` to select matching titles. The tool compares each cue with rises in its pitch or second harmonic in the recording. A nearby rise can belong to a different instrument. The check cannot measure display or speaker delay.
 
 ## Reanalyzing a learned library
 

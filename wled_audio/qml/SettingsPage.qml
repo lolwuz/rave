@@ -38,8 +38,8 @@ PageView {
             key: "prelisten"
         }
         SwitchCard {
-            glyph: "download"; title: "Pre-learn whole songs (YouTube)"; content: "New songs: the whole first play in sync"
-            info: "RAVE fetches the album version from YouTube Music, learns all of it in about 10 seconds and deletes the audio. It is checked against the official preview. Uses yt-dlp. Downloading is against YouTube's terms, so this is off by default."
+            glyph: "download"; title: "Pre-learn whole songs (YouTube)"; content: "Learn new songs and prepare missing Play Along hooks"
+            info: "RAVE uses yt-dlp to fetch a recording and deletes the audio after analysis. Play Along can also fetch an older song once to add missing vocal and instrumental hooks. The recording must match its saved map. Downloading is against YouTube's terms, so this is off by default."
             key: "prelearn_full"
         }
         SwitchCard {

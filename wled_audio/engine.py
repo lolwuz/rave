@@ -155,6 +155,8 @@ class Engine(threading.Thread):
         self._scene_upd = 0.0
         self._preview_event = None
         self._full_event = None
+        self._lead_events = deque(maxlen=1)
+        self._pending_hooks = None
         self.auto_lead = 0.0
         self.lead = 0.0
         self._pulse = self._pulse_to = 0.0
@@ -282,6 +284,8 @@ class Engine(threading.Thread):
             self.learner.finish_song(a, tr.song_results, a.bass_idx, a.treble_idx, tr.online)
             a.new_song()
         self._song_key = key
+        self._pending_hooks = None
+        self._lead_events.clear()
         self._delay.clear()
         self.genre.tracker.song_changed()
         self.director.new_song(key, title)
@@ -292,7 +296,8 @@ class Engine(threading.Thread):
             pos = np_.position()
             if pos is not None and time.time() - np_._pos_wall > 1.5:
                 pos = None                      # stale report from the previous track
-            self.learner.start_song(key, title, pos, a, self.s.get("learn_songs", True), np_.duration)
+            self.learner.start_song(key, title, pos, a, self.s.get("learn_songs", True), np_.duration,
+                                    play_along=self.game.on and self.game.mode == "along")
             self._use_learned()
         # pre-listen: analyse the official 30 s preview of a song we have not learned yet
         if a and key and artist and self.learner.song is None and self.s.get("prelisten", True):
@@ -309,12 +314,51 @@ class Engine(threading.Thread):
                 lambda: tr.online,
                 lambda k, ok, msg: setattr(self, "_full_event", (k, ok, msg)),
                 lambda k, s: k == self._song_key and setattr(self.learner, "full_status", s + "…"),
-                video=video).start()
+                video=video, leads_cb=self._on_leads).start()
+        elif a and key and self.learner.song is not None and not self.learner.learning:
+            # Play Along can also be started after the player changes song.
+            self._pending_hooks = self.learner.song, artist, song_title or title, video
+            self._prepare_hooks()
         # what the music world says this artist is (cached after the first lookup)
         if key and artist and self.s.get("online_genres", True):
             self.online.lookup(artist, song_title or title, lambda info, k=key: self._on_online(k, info))
         if self._online_event:            # cached answers arrive synchronously
             self._apply_online()
+
+    def _prepare_hooks(self):
+        """Only request a missing lead once, and only for an opted-in player."""
+        if not (self._pending_hooks and self.game.on and self.game.mode == "along"
+                and self.s.get("learn_songs", True) and self.s.get("prelearn_full", False)):
+            return
+        from . import fullsong, song_data
+        song, artist, title, video = self._pending_hooks
+        self._pending_hooks = None
+        meta = song.meta
+        if (song is not self.learner.song or meta.get("key") != self._song_key
+                or meta.get("source") == "file" or not (artist or meta.get("yt"))
+                or not song_data.needs_melody(meta)):
+            return
+        # Never adopt the song again. Only the remaining Play Along targets
+        # change, and the live recording stays available if the lookup fails.
+        def finished(key, ok, message):
+            if self.learner.song is song:
+                self.learner.full_status = "" if ok else message
+
+        fullsong.FullSongWorker(
+            self._song_key, artist, title, meta["title"], self.nowplaying.duration or meta.get("duration"),
+            None, None, finished, video=video, hooks_at=meta["learned_at"], leads_cb=self._on_leads).start()
+
+    def _on_leads(self, key, learned_at, notes):
+        if key == self._song_key:
+            self._lead_events.append((key, learned_at, notes))
+
+    def _apply_leads(self):
+        from .musical_timeline import Track, _events
+        key, learned_at, notes = self._lead_events.popleft()
+        song = self.learner.song
+        if (song is not None and key == self._song_key == song.meta.get("key")
+                and learned_at is not None and learned_at == song.meta.get("learned_at")):
+            song.hook_track = Track(_events(notes, song.pos0, song.end))
 
     def _use_learned(self):
         """The current song is learned: its colour groups and genre from second 0."""
@@ -439,6 +483,10 @@ class Engine(threading.Thread):
             self._apply_preview()
         if self._full_event:
             self._apply_full()
+        if self._lead_events:
+            self._apply_leads()
+        if self._pending_hooks:
+            self._prepare_hooks()
         # concert scene from the detailed style (Discogs styles + online tags)
         tr = self.genre.tracker
         if tr.result.updated != self._scene_upd:

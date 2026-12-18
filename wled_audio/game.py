@@ -29,7 +29,8 @@ import numpy as np
 from .drums import HAT, bar_places, drum_candidates, nearest_onsets
 from .learn import HOP_RATE
 from .pad_chart import pad_notes
-from .play_along import PadMap, melody
+from .play_along import PadMap, Riff, melody
+from .hooks import play_hooks
 from .performance import BASS_SCALE, director_part, guided_part
 
 GUIDED = ("along", "bass", "vocal", "harmony")
@@ -116,6 +117,12 @@ class Chart:
         self.scale = list(scale if scale is not None else FREE_NOTES)
         self.led = float(led)                                # how much of the song the tune leads
         self.pad_map = pad_map
+        # Preserve intervals across the entire Play Along chart. A low
+        # synth hook can already be in the bass instrument's register.
+        self.bass_shift = 0 if mode == "bass" else -24
+        if mode == "along" and len(self.pitch):
+            low = self.pitch.min()
+            self.bass_shift = 0 if low < 40 else -12 if low < 52 else -24
         self.state = np.zeros(len(self.t), np.uint8)
         self.hold = np.zeros(len(self.t), np.uint8)          # a long note: being held, held to the end, let go early
         self.held = self.t.copy()                            # song time up to which it was held
@@ -165,21 +172,90 @@ class Chart:
                      self.lanes, self.mode, self.beats, self.sections, self.pitch, self.kind,
                      self.scale if self.own_scale else None, self.led, self.pad_map)
 
+    def _join_riffs(self, detailed: "Chart", n: int, start: int) -> tuple[Riff, ...]:
+        """Riff numbers are local to a chart. Match returning phrases by
+        their intervals and relative timing, as in play_along._riffs."""
+        kept = [r for r in self.riffs if r.stop <= n]
+        known = {}
+        for r in self.riffs:
+            if r.stop <= n or r.number in self.visits:
+                steps = tuple(np.diff(self.pitch[r.first:r.stop]))
+                known.setdefault(steps, {})[r.number] = self.t[r.first:r.stop] - self.t[r.first]
+        next_number = max(set(self.visits) | {r.number for r in kept}, default=0) + 1
+        numbers = {}
+        for r in detailed.riffs:
+            if r.first < start:
+                continue  # never start a lesson halfway through a phrase
+            if r.number not in numbers:
+                steps = tuple(np.diff(detailed.pitch[r.first:r.stop]))
+                times = detailed.t[r.first:r.stop] - detailed.t[r.first]
+                for number, ref in known.get(steps, {}).items():
+                    ratio = times[-1] / ref[-1]
+                    if .75 <= ratio <= 1.25 and np.all(abs(times - ref * ratio) <= .08):
+                        numbers[r.number] = number
+                        break
+                else:
+                    numbers[r.number] = next_number
+                    next_number += 1
+            kept.append(Riff(n + r.first - start, n + r.stop - start, numbers[r.number]))
+        return tuple(kept)
+
+    def _join_pad_map(self, detailed: "Chart", n: int, start: int, now: float) -> PadMap:
+        """Keep the current hand position until the next incoming phrase."""
+        old, new = self.pad_map, detailed.pad_map
+        riffs = self._join_riffs(detailed, n, start)
+        if not n:
+            return PadMap(new.changes, new.notes, riffs, new.gates)
+        last = max(now, self.t[n-1])
+        left = np.searchsorted(old.changes, last, side="right")
+        changes, notes = old.changes[:left], old.notes[:left+1]
+        if start < len(detailed.t):
+            first = detailed.t[start]
+            right = np.searchsorted(new.changes, first, side="right")
+            if notes[-1] != new.notes[right]:
+                switch = max(first - .45, (last + first) * .5, min(first - .08, self.t[n-1] + old.gates[n-1]))
+                changes += (switch,)
+                notes += (new.notes[right],)
+            changes += new.changes[right:]
+            notes += new.notes[right+1:]
+        return PadMap(changes, notes, riffs, old.gates[:n] + new.gates[start:])
+
     def update_ahead(self, detailed: "Chart", now: float) -> "Chart":
         """Upgrade a running pad chart without moving notes already on screen.
         The retained indices include active holds and the player's score history.
         """
         boundary = now + self.lead
         n = self.t.searchsorted(boundary)
-        if n:
+        if self.mode == "along":
+            if detailed.pad_map is None:
+                return self
+            if n:
+                # Finish the entire displayed lesson, including its last sustain.
+                n = next((r.stop for r in self.riffs if r.first < n < r.stop), n)
+                gap = max(self.pad_map.gates[n-1], DIFFS[self.diff]["step"])
+                boundary = max(boundary, self.t[n-1] + gap - 1e-6)
+            else:
+                boundary = -math.inf   # Include a newly found pickup after a rewind.
+        elif n:
             boundary = max(boundary, self.t[n-1] + self.dur[n-1] + DIFFS[self.diff]["gap"])
         start = detailed.t.searchsorted(boundary)
         fields = {name: np.concatenate((getattr(self, name)[:n], getattr(detailed, name)[start:]))
                   for name in ("t", "lane", "dur", "pitch", "kind", "big")}
         updated = Chart(self.key, self.title, self.diff, bars=self.bars, end=self.end, lanes=self.lanes,
                         mode=self.mode, beats=self.beats, sections=self.sections, led=detailed.led,
-                        scale=self.scale if self.own_scale else None, **fields)
+                        scale=self.scale if self.own_scale else None,
+                        pad_map=self._join_pad_map(detailed, n, start, now) if self.mode == "along" else None, **fields)
         updated.state[:n], updated.hold[:n], updated.held[:n] = self.state[:n], self.hold[:n], self.held[:n]
+        if self.mode == "along":
+            # Plan beyond the retained lessons as if they finish. Only the
+            # actual performances count when the player seeks or loops.
+            updated.visits = self.visits.copy()
+            for r in updated.riffs:
+                if r.stop <= n and self.stage[r.first]:
+                    updated.visits[r.number] = max(updated.visits.get(r.number, 0), int(self.stage[r.first]))
+            updated.plan_lessons(n, self.teaching)
+            updated.visits = self.visits.copy()
+            updated.stage[:n], updated.optional[:n] = self.stage[:n], self.optional[:n]
         return updated
 
 
@@ -312,7 +388,7 @@ def build_chart(song, diff: str = "normal", mode: str = "pads", part: str = "aut
         if mode in ("bass", "band"):
             scale = BASS_SCALE
         part_mode = "bass" if mode == "band" else mode
-        t, lane, dur, pitch, pads = (melody(song, diff, scale or FREE_NOTES) if mode == "along" else
+        t, lane, dur, pitch, pads = (play_hooks(song, diff, scale or FREE_NOTES) if mode == "along" else
                                      guided_part(song, diff, part_mode, scale or FREE_NOTES))
         return Chart(key, title, diff, t, lane, song.downbeats, song.end, dur, pitch=pitch,
                      scale=scale, led=1., pad_map=pads, **extra)
@@ -454,7 +530,7 @@ class Game:
         self.result_t = -1e9
         self.dirty = False            # settings changed (the UI saves them)
         self._inbox: deque = deque(maxlen=256)
-        self._song = self._timeline = None
+        self._song = self._timeline = self._hook_track = None
         self._scale_t = 0.0           # when the notes heard so far were last looked at for the song's key
         self._scale_open = False      # the song's key may still change with what is heard
         self._key = None              # the key the lanes play in (0..11 major, 12..23 minor), while it may change
@@ -687,7 +763,9 @@ class Game:
             notes = (c.scale if c is not None else BASS_SCALE if self.mode == "bass" else FREE_NOTES)[:4]
         # Move the whole line for bass. Folding individual notes into the
         # instrument's range would turn an upward step into a downward leap.
-        shift = -24 if self.mode != "bass" and self._instrument() == "bass" else 0
+        shift = c.bass_shift if c is not None else (0 if self.mode == "bass" else -24)
+        if self._instrument() != "bass":
+            shift = 0
         return tuple(m + shift for m in notes)
 
     @staticmethod
@@ -779,7 +857,7 @@ class Game:
             return ("bass" if part == "Bass" else self._instrument()), int(c.pitch[i])
         if c.mode in GUIDED:
             inst = self._instrument()
-            return inst, int(c.pitch[i]) - (24 if inst == "bass" else 0)
+            return inst, int(c.pitch[i]) + (c.bass_shift if inst == "bass" else 0)
         s = self.s.get("game_sound", "auto")
         if s == "click":
             return "click", lane
@@ -843,7 +921,7 @@ class Game:
             inst = self._instrument()
             notes = {(inst, m, 2) for m in self.pad_notes()}
             if c is not None and c.pad_map is not None:
-                shift = -24 if self.mode != "bass" and inst == "bass" else 0
+                shift = c.bass_shift if inst == "bass" else 0
                 notes.update((inst, m + shift, 2) for pads in c.pad_map.notes for m in pads)
                 notes.update((inst, int(m) + shift, math.ceil(d)) for m, d in zip(c.pitch, c.dur) if d > 2)
             snd.prepare(notes)
@@ -1044,11 +1122,17 @@ class Game:
         return True
 
     # ---------------------------------------------------------------- every frame
+    def _chart_sources(self, song):
+        # Whole-song learning can publish several lead tracks independently
+        # of the full analysis. Only Play Along consumes those early notes.
+        hook = getattr(song, "hook_track", None) if self.mode == "along" else None
+        return getattr(song, "timeline", None), hook
+
     def _chart_for(self, song):
-        line = getattr(song, "timeline", None)
-        if self._timeline is not line:
+        line, hook = self._chart_sources(song)
+        if self._timeline is not line or self._hook_track is not hook:
             self._charts.clear()
-        self._timeline = line
+        self._timeline, self._hook_track = line, hook
         ck = (id(song), self.diff, self.mode, self.part)
         if ck not in self._charts:
             self._charts.clear()
@@ -1260,7 +1344,8 @@ class Game:
             self.status = ("unknown" if song_key and song is None else "waiting") if self.chart is None else "paused"
         else:
             replay = self._ended and song_t < self.gt - .35
-            arrived = not self._ended and getattr(song, "timeline", None) is not self._timeline
+            line, hook = self._chart_sources(song)
+            arrived = not self._ended and (line is not self._timeline or hook is not self._hook_track)
             refresh = arrived and (self.mode in DETAILED or (self.chart is not None and not len(self.chart.t)))
             if song is not self._song or self.chart is None or replay or refresh:
                 self._finish()
@@ -1268,6 +1353,17 @@ class Game:
                 self.gt = song_t
                 self.running = False
                 self._skip_to(song_t)
+            elif arrived and self.mode == "along":
+                chart = self._chart_for(song)
+                p = self.players[0]
+                audible = max(song_t, self.gt) - self.offset
+                shown = p.chart.t.searchsorted(audible + p.chart.lead)
+                if chart.pad_map is not None:
+                    untouched = not p.chart.visits and np.all(p.chart.state[:shown] == SKIPPED)
+                    p.chart = chart.fresh() if untouched else p.chart.update_ahead(chart, audible)
+                    if untouched or not shown:
+                        self._skip_to(song_t)
+                    self._prepare_sound(p.chart)
             elif arrived and self.mode in ("pads", "kit", "keys", "duel"):
                 # The loader runs in the background. Never reset a combo or
                 # change a note under someone's fingers when it finishes.

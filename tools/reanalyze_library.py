@@ -60,8 +60,8 @@ def alignment(stored, downloaded):
         return None
     checks = []
     for i in np.linspace(200, len(stored) - size - 100, 5).astype(int):
-        r, at, margin = fullsong.preview_match(downloaded, pe=stored[i:i+size])
-        offset = round(float(at - 2 - i / 100), 3)
+        r, at, margin = fullsong.preview_match(downloaded, pe=stored[i:i+size], skipped_hops=0)
+        offset = round(float(at - i / 100), 3)
         if fullsong.preview_ok(r, margin):
             checks.append((offset, float(r), int(i)))
     if len(checks) < 3:
@@ -86,7 +86,8 @@ def verify(audio, meta, stored, exact):
             i = int((duration - 14) * pos * 100)
             chunk = audio[i*480:(i+1400)*480]
             probe = fullsong.preview_env(chunk)
-            expected = stored[i+200:i+200+len(probe)]
+            start = i + fullsong.PREVIEW_WARMUP
+            expected = stored[start:start + len(probe)]
             if len(expected) != len(probe):
                 break
             c = learn._ncc(learn._smooth(expected), learn._smooth(probe))
@@ -224,7 +225,8 @@ def publish(meta, data, match, original):
                 shutil.copy2(path, backup)
     data["youtube_backfill"] = match
     data["saved_stems"] = all(song_data.stem_path(meta, n).is_file() for n in song_data.STEMS)
-    marker = dict(version=song_data.VERSION, learned_at=meta.get("learned_at"), models=song_models.available())
+    marker = dict(version=song_data.VERSION, learned_at=meta.get("learned_at"), models=song_models.available(),
+                  melody="melody" in data, melody_version=song_data.MELODY_VERSION)
     song_data._write(files[0], data)
     check = song_data._read(files[0])
     if check.get("key") != key or check.get("youtube_backfill") != match or not check.get("complete"):

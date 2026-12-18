@@ -32,7 +32,7 @@ def _weights() -> Path | None:
     return None
 
 
-def _demucs(audio, sr, weights, stems):
+def _demucs(audio, sr, weights, stems, on_leads=None):
     import torch
     from torchaudio.models import hdemucs_high
 
@@ -43,17 +43,45 @@ def _demucs(audio, sr, weights, stems):
         model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True, mmap=True))
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model.eval().to(device)
-        _infer(audio, sr, stems, model, device)
+        _infer(audio, sr, stems, model, device, on_leads)
     finally:
         torch.set_num_threads(threads)
 
 
-def _infer(audio, sr, stems, model, device):
+def _residual(audio, stems):
+    # Put the residual (including resampling error) in the backing track.
+    other = stems["other"]
+    np.add(stems["vocals"], stems["bass"], out=other)
+    other += stems["drums"]
+    np.subtract(audio, other, out=other)
+
+
+def _preview(audio, sr, stems, first, committed):
+    """Trace only the new interval with four seconds of pitch context on
+    each side. The first and last boundaries are whole capture seconds.
+    """
+    from .song_leads import extract
+
+    left = max(0, first - 4)
+    last = committed // sr - 4
+    window = slice(left * sr, committed)
+    parts = {k: v[window] for k, v in stems.items()}
+    # No model output is stored in 'other'. Rebuild just this interval.
+    _residual(audio[window], parts)
+    for wave in parts.values():
+        wave.flags.writeable = False
+    events = [dict(e, start=round(left + e["start"], 4), end=round(left + e["end"], 4))
+              for e in extract(parts, sr) if first - left <= e["start"] < last - left]
+    return last, events
+
+
+def _infer(audio, sr, stems, model, device, on_leads=None):
     import torch
 
     rate = 44100
     length, overlap = 6 * sr, sr // 2
     fade = np.linspace(0, 1, overlap, dtype=np.float32)
+    due, first, preview = 35 * sr, 0, []
     with torch.inference_mode():
         for start in range(0, len(audio), length - overlap):
             stop = min(start + length, len(audio))
@@ -80,6 +108,18 @@ def _infer(audio, sr, stems, model, device):
                 out[:] = part
             if stop == len(audio):
                 break
+            # The next crossfade can still change this block's tail. The
+            # caller publishes the full melody once separation finishes.
+            committed = stop - overlap
+            if on_leads is not None and due <= committed < len(audio) - 12 * sr:
+                due = committed + 60 * sr
+                try:
+                    first, notes = _preview(audio, sr, stems, first, committed)
+                    preview.extend(notes)
+                    on_leads([note.copy() for note in preview])
+                except Exception:
+                    logging.getLogger(__name__).debug("Skipping early melody", exc_info=True)
+                    on_leads = None
 
 
 def _spectral(audio, sr, stems):
@@ -118,8 +158,12 @@ def _spectral(audio, sr, stems):
             stems[name][start:stop] = wave[start - left:stop - left]
 
 
-def separate(audio: np.ndarray, sr: int) -> tuple[dict[str, np.ndarray], str]:
-    """Return four float32 mono waves at the original rate and the method used."""
+def separate(audio: np.ndarray, sr: int, *, on_leads=None) -> tuple[dict[str, np.ndarray], str]:
+    """Return four float32 mono waves at the original rate and the method used.
+
+    During long HDemucs runs, on_leads receives cumulative melody previews in
+    capture seconds. The caller computes the final melody from the full stems.
+    """
     audio = np.asarray(audio, dtype=np.float32)
     if audio.ndim != 1 or sr <= 0 or not np.isfinite(audio).all():
         raise ValueError("Expected finite mono audio and a positive sample rate")
@@ -130,16 +174,15 @@ def separate(audio: np.ndarray, sr: int) -> tuple[dict[str, np.ndarray], str]:
     try:
         weights = _weights()
         if weights is not None:
-            _demucs(audio, sr, weights, stems)
+            if on_leads is None:
+                _demucs(audio, sr, weights, stems)
+            else:
+                _demucs(audio, sr, weights, stems, on_leads)
             method = "hdemucs_high"
     except Exception:
         # Optional runtime missing, incompatible weights or out of VRAM.
         logging.getLogger(__name__).debug("Falling back to spectral stems", exc_info=True)
     if method == "spectral":
         _spectral(audio, sr, stems)
-    # Put the residual (including resampling error) in the backing track.
-    other = stems["other"]
-    np.add(stems["vocals"], stems["bass"], out=other)
-    other += stems["drums"]
-    np.subtract(audio, other, out=other)
+    _residual(audio, stems)
     return stems, method

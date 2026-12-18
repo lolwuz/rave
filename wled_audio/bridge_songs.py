@@ -33,8 +33,12 @@ def overview(key):
             counts.append(f"{len(events[field]):,} {caption}")
     if events["keys"]:
         counts.insert(0, events["keys"][0]["label"])
+    if events["melody"]:
+        counts.append("Play Along hooks ready")
     methods = {"spectral": "Spectral estimates", "hdemucs_high": "HDemucs"}
     report = dict(key=key, title=m["title"], seconds=m["seconds"], bpm=float(m.get("bpm", 0)),
+                  canPrepareHooks=(m.get("source") != "file" and bool(m.get("yt") or " – " in m["title"])
+                                   and data.needs_melody(m)),
                   meter=m.get("beats_per_bar", 4), genre=(m.get("genre") or "").upper(),
                   stage=info.get("stage", "Replay to analyze"), summary="  ·  ".join(counts),
                   lyricsStatus=info.get("lyrics_status", ""), stemMethod=methods.get(info.get("stem_method"), ""),
@@ -213,6 +217,37 @@ class SongLibrary(QObject):
                 self._progress.emit(stage)
 
             self._load(action=lambda: data.import_song(file, keep, progress, classifier))
+
+    @Slot()
+    def prepareHooks(self):
+        """Learn the selected song before playback without interrupting the show."""
+        if not (self._report.get("canPrepareHooks") and self.backend.settings.get("prelearn_full")
+                and self.backend.settings.get("learn_songs", True)):
+            return
+        key = self._report["key"]
+
+        def prepare():
+            from .fullsong import FullSongWorker
+            from .nowplaying import song_identity
+            meta = data.read_map(key)["meta"]
+            if meta.get("source") == "file" or not data.needs_melody(meta):
+                return
+            artist, sep, title = meta["title"].partition(" – ")
+            artist, title, _ = song_identity(artist, title) if sep else ("", artist, False)
+            result = []
+            # _load already runs off the UI thread. Keep the download and
+            # stem inference in the same child process used during playback.
+            worker = FullSongWorker(
+                key, artist, title, meta["title"], meta.get("duration"), None, None,
+                lambda k, ok, msg: result.append((ok, msg)),
+                lambda k, status: self._progress.emit(status.capitalize() + "…"),
+                hooks_at=meta["learned_at"], leads_cb=self.backend.engine._on_leads, background=True)
+            worker.run()
+            ok, message = result[0]
+            if not ok and data.needs_melody(meta):
+                raise RuntimeError(message or "Couldn't verify a recording for this song.")
+
+        self._load(key, prepare, rescan=False)
 
     @Slot()
     def importLyrics(self):
