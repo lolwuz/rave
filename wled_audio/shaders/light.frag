@@ -14,6 +14,7 @@
 #include "galaxy.glsl"
 #include "ferrofluid.glsl"
 #include "horizon.glsl"
+#include "bass.glsl"
 
 void main() {
     int look = int(cfg.x + 0.5);
@@ -34,6 +35,7 @@ void main() {
     else if (look == 12) c = afterLight(vUV);
     else if (look == 13) c = swarmLight(vUV);
     else if (look == 14) c = mercuryLight(vUV, relief);
-    else c = horizonLight(vUV);
+    else if (look == 15) c = horizonLight(vUV);
+    else c = bassLight(vUV);
     fragColor = vec4(max(c, vec3(0.0)), relief);
 }

@@ -38,4 +38,6 @@ MoreText 1.0 MoreText.qml
 PlayPage 1.0 PlayPage.qml
 SetupPage 1.0 SetupPage.qml
 ShowPage 1.0 ShowPage.qml
+SongDataPage 1.0 SongDataPage.qml
+SongTimeline 1.0 SongTimeline.qml
 TabPage 1.0 TabPage.qml

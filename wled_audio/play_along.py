@@ -7,7 +7,7 @@ the same notes without having to reconstruct the preceding melody.
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 import numpy as np
@@ -68,7 +68,7 @@ def _notes(song, diff):
     # of weak guesses to a melody just because they are all we have.
     threshold = np.clip(np.percentile(clarity[heard], 35), 55, 78)
     pitch = np.where(heard & (clarity >= 40), tone[:n], 0).astype(int)
-    min_run, gap = {"easy": (10, 30), "normal": (10, 16), "hard": (7, 10)}[diff]
+    min_run, gap = {"beginner": (14, 48), "easy": (10, 30), "normal": (10, 16), "hard": (7, 10), "expert": (6, 9)}[diff]
     edges = np.r_[0, np.flatnonzero(np.diff(pitch)) + 1, n]
     starts, ends = edges[:-1], edges[1:]
     valid = (pitch[starts] > 0) & (ends - starts >= 4)
@@ -201,6 +201,34 @@ def melody(song, diff, scale):
     """Times, lanes, sounding lengths, MIDI pitches and the four playable notes
     at any time. There is deliberately no minimum note count or beat requirement."""
     notes = _notes(song, diff)
+    if not notes and getattr(song, "timeline", None):
+        notes = estimated_lead(song, diff)
+    return assign_pads(song, notes, scale)
+
+
+def estimated_lead(song, diff):
+    """Trace one plausible voice through simultaneous notes on maps without live tone."""
+    gap = {"beginner": 55, "easy": 38, "normal": 23, "hard": 15, "expert": 12}[diff]
+    notes = []
+    for e in song.timeline.notes.events:
+        if e.confidence < .6 or not 50 <= e.midi <= 86 or e.end-e.start < .115:
+            continue
+        a, b = round((e.start-song.pos0)*HOP_RATE), round((e.end-song.pos0)*HOP_RATE)
+        replacing = notes and a-notes[-1][0] < gap
+        prev = notes[-2] if replacing and len(notes)>1 else notes[-1] if notes and not replacing else None
+        score = e.confidence + .005*min(b-a, 45)
+        if prev and a-prev[1] < 70:
+            score -= min(.23, abs(prev[2]-e.midi)*.018)
+        if replacing:
+            if notes[-1][3] >= score:
+                continue
+            notes.pop()
+        notes.append((a, b, e.midi, score))
+    return notes
+
+
+def assign_pads(song, notes, scale, *, hold=.4, span=4, max_hold=12., clearance=0., anchor=False):
+    """Use one fingering per recurring phrase, with an optional smaller hand span."""
     if not notes:
         return [], [], [], [], None
     t = song.pos0 + np.array([a for a, *_ in notes]) / HOP_RATE
@@ -210,16 +238,25 @@ def melody(song, diff, scale):
     # the synth has to render even on an erroneous constant pitch.
     duration = np.minimum(np.minimum(ends, song.end) - t, 12.)
     gates = tuple(duration)
-    duration[duration < .4 - 1e-6] = 0.
+    duration = np.minimum(duration, max_hold)
+    duration[:-1] = np.minimum(duration[:-1], np.diff(t) - clearance)
+    duration[duration < hold - 1e-6] = 0.
     pitches = [m for _, _, m, _ in notes]
     riffs = _riffs(notes)
     limits = {r.first: r.stop for r in riffs}
-    if len(set(pitches)) <= 4:
+    if len(set(pitches)) <= span:
         # A small melody can keep the same pads throughout, unless the
         # fingering has to follow a riff up or down into a different key.
         roots = {}
         if all(roots.setdefault(r.number, pitches[r.first]) == pitches[r.first] for r in riffs):
             limits.clear()
+    # A two-note ostinato should keep the middle fingers even if an
+    # occasional passing note makes the full song span five pitches.
+    home = ()
+    if anchor:
+        common = Counter(pitches).most_common(2)
+        if len(common) == 2 and sum(n for _, n in common) >= .68 * len(pitches):
+            home = _pads({m for m, _ in common}, scale)
     lanes, changes, maps = [], [], []
     i = riff_end = 0
     while i < len(t):
@@ -232,11 +269,11 @@ def melody(song, diff, scale):
         while j < limit:
             if j > i and j in limits:
                 break
-            if pitches[j] not in used and len(used) == 4:
+            if pitches[j] not in used and len(used) == span:
                 break
             used.add(pitches[j])
             j += 1
-        pads = _pads(used, scale)
+        pads = home if home and used.issubset(home) else _pads(used, scale)
         if not maps or maps[-1] != pads:
             if maps:
                 change = max(t[i] - .45, (t[i - 1] + t[i]) * .5)

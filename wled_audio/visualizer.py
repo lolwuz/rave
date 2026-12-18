@@ -1,7 +1,7 @@
 """Music visualizer rendered with Qt's QRhi on Direct3D 11.
 
 The strip colours, song palette, waveform and spectrum feed abstract fields.
-Light wall keeps the physical layout of the LEDs and the pad game.
+Light wall keeps the physical layout of the LEDs. The pad game overlays any look.
 
 * VisState    – the engine's frames with their song palette, taken in order at each
                 displayed frame (main thread), shared by all windows.
@@ -58,11 +58,11 @@ LOOKS = (("stage", "Mirage"), ("wall", "Light wall"), ("tunnel", "Undertow"), ("
          ("curtain", "Glitch"), ("floor", "Moiré"), ("eq", "Spectral"), ("hive", "Culture"),
          ("scope", "Phase"), ("burst", "Scatter"), ("arena", "Recursion"), ("prism", "Kaleido"),
          ("afterimage", "Afterimage"), ("nebula", "Swarm"), ("ferrofluid", "Mercury"),
-         ("horizon", "Horizon"))
+         ("horizon", "Horizon"), ("bass", "Bassline"))
 LOOK_KEYS = [k for k, _ in LOOKS]
 NEBULA = LOOK_KEYS.index("nebula")
 LOOK_SHORTCUTS = {Qt.Key.Key_Minus: "arena", Qt.Key.Key_Equal: "prism", Qt.Key.Key_I: "afterimage",
-                  Qt.Key.Key_N: "nebula", Qt.Key.Key_R: "ferrofluid", Qt.Key.Key_H: "horizon"}
+                  Qt.Key.Key_N: "nebula", Qt.Key.Key_R: "ferrofluid", Qt.Key.Key_H: "horizon", Qt.Key.Key_B: "bass"}
 # Camera travel during a build, kick travel, drop refraction, glow gain.
 # Most of the movement now comes from the field itself, especially on the snare.
 LENSES = {
@@ -74,6 +74,7 @@ LENSES = {
     "arena": (.036, .0, .0, .69), "prism": (.054, .009, .21, .94),
     "afterimage": (.0, .0, .0, .62), "nebula": (.042, .0, .0, 1.18),
     "ferrofluid": (.032, .0, .0, .60), "horizon": (.035, .006, .0, .93),
+    "bass": (.0, .0, .0, .74),
 }
 # what the light wall plays: the strip's own history (the original), or a pattern of its own
 WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"), ("chevron", "Chevrons"),
@@ -84,10 +85,11 @@ WALLS = (("history", "Strip history"), ("blocks", "Blocks"), ("rings", "Rings"),
 WALL_KEYS = [k for k, _ in WALLS]
 CALM_LOOKS = ["stage", "liquid", "eq", "scope", "nebula", "afterimage", "horizon"]
 LIGHT_BUDGETS = (3840 * 2160, 1920 * 1080, 1280 * 720)  # pixels in each of four history textures
-UBUF_SIZE = (49 + 24 + 8 + 1 + 3) * 16   # see shaders/base.glsl
+UBUF_SIZE = (49 + 24 + 8 + 1 + 3 + 30 + 7) * 16   # see shaders/base.glsl
 _RELEASE = np.array([.145, .105, .078, .060], np.float32)
 BLOOM_LEVELS = 5
 TITLE_SIZE = (1024, 160)
+BAND_KEYS = {Qt.Key.Key_1: 0, Qt.Key.Key_2: 1, Qt.Key.Key_3: 2, Qt.Key.Key_4: 3}
 GAME_KEYS = {Qt.Key.Key_D: 0, Qt.Key.Key_F: 1, Qt.Key.Key_J: 2, Qt.Key.Key_K: 3}     # the pad game without a controller
 # how big each part of the song is for the picture (the lights use the same idea)
 PART_LEVEL = {"": 0.55, "idle": 0.1, "intro": 0.3, "verse": 0.5, "breakdown": 0.25, "build": 0.6,
@@ -434,6 +436,11 @@ class VisState:
         self.flex = np.zeros(4, np.float64)
         self._velocity = np.zeros(4, np.float64)
         self.camera = _Camera()
+        self.performance = None
+        self.position = None
+        self.arrangement = np.zeros(8, np.float32)
+        self.colour_score = np.zeros(8, np.float32)
+        self.visual_parts = np.zeros(28, np.float32)
         self.score = VisualScore()
         self.bands = np.zeros(24, np.float32)
         self._band_ref = np.zeros_like(self.bands)
@@ -494,6 +501,11 @@ class VisState:
         self.flex.fill(0)
         self._velocity.fill(0)
         self.camera = _Camera()
+        self.performance = None
+        self.position = None
+        self.arrangement = np.zeros(8, np.float32)
+        self.colour_score = np.zeros(8, np.float32)
+        self.visual_parts = np.zeros(28, np.float32)
         self.score = VisualScore()
         self.centroid = .5
         self.opening = 0.
@@ -553,6 +565,30 @@ class VisState:
             self._palette(show["lut"])
         if not self.fed or self.song_t == t or abs(f.beat_count - self._beats) > 2:
             self._reset_motion(f)
+        line = show.get("timeline")
+        position = show.get("song_position")
+        if line is not self.performance or position is None or self.position is None or abs(position-self.position) > .3:
+            self.arrangement.fill(0.)
+            self.colour_score.fill(0.)
+            self.visual_parts.fill(0.)
+        self.performance, self.position = line, position
+        if line is not None and position is not None:
+            values = np.zeros(108, np.float32)
+            line.write(values, position)
+            self.arrangement += (values[100:108]-self.arrangement)*(1.-math.exp(-dt*5.))
+            extra = np.zeros(8, np.float32)
+            line.accents(extra, position)
+            parts = np.zeros(28, np.float32)
+            line.visual_parts(parts, position)
+            # Let the spotlight breathe across brief classification gaps, but
+            # preserve the articulation of each new note inside the phrase.
+            self.visual_parts[12:15] += (parts[12:15]-self.visual_parts[12:15])*(1.-math.exp(-dt*3.))
+            self.visual_parts[15] = parts[15]
+            blend = 1.-math.exp(-dt*5.)
+            self.visual_parts[:12] += (parts[:12]-self.visual_parts[:12])*blend
+            self.visual_parts[16:] += (parts[16:]-self.visual_parts[16:])*blend
+            self.colour_score[:3] = extra[:3]
+            self.colour_score[3:] += (extra[3:]-self.colour_score[3:])*(1.-math.exp(-dt*3.))
         self._waveform(show.get("wave"), dt)
         # Smooth once per engine frame. Two displays must show the same motion,
         # even if they refresh at different rates or drain several frames at once.
@@ -986,14 +1022,16 @@ class VisState:
         u[88:91], u[92:95], u[96:99] = self.roles[0], self.roles[1], self.roles[2]
         if self.timeline is not None:
             u[95], u[99] = 1.0 - game, self.timeline.overlay_x(self.map_pos)
-        activity = self.activity if self.music and game == 0 else 1.
+        # The game is composited after the scene. Keep the underlying look
+        # moving through fades, including both sides of a look handover.
+        activity = self.activity if self.music else 1.
         u[91] = activity
         u[16] *= activity
         u[56] *= activity
         u[100:104] = (whole % 4096, (whole - self._bar0) % 4, cur, 0.0 if quiet else self.live)
         u[104:128] = self.peaks
         u[128:132] = (prev, handover, kind, inten)
-        u[132:136] = (layer, layer_amt, self.camera.pace if self.music and not game else 1., rich)
+        u[132:136] = (layer, layer_amt, self.camera.pace if self.music else 1., rich)
         cw = int(np.floor(clock))
         u[136:140] = (cw % 4096, clock - cw, dip, game)
         if game_fx is not None:                       # the pad game's hits and show time light the wall
@@ -1008,9 +1046,9 @@ class VisState:
         # A faster monitor can draw between audio ticks. Project at most
         # one tick from the last shared position without advancing history.
         ahead = min(age(self.fed), 1. / self.RATE)
-        if not quiet and self.music and game < 1:
+        if not quiet and self.music:
             # Decay between engine ticks without advancing state per display.
-            gain = (.30 if self.calm else 1.) * (1. - game) * activity
+            gain = (.30 if self.calm else 1.) * activity
             u[156:160] = self._accents * gain * np.exp(-age(self.fed) / (_RELEASE * self._tscale))
             u[160:172] = self.chroma * activity
             u[188:284] = self.voices.ravel() * gain
@@ -1026,7 +1064,7 @@ class VisState:
         if self.calm:
             u[180:183] *= (.4, .25, 0.)
         u[184:188] = self.drift + self._speed * ahead
-        if self.music and game < 1:
+        if self.music:
             running = not quiet and self.live_to
             u[288:292] = self.camera.sample(ahead, running)
             # Advance on the engine clock, even when this look isn't
@@ -1043,6 +1081,17 @@ class VisState:
             if not quiet:
                 self.score.write(u[292:324])
                 u[324:328] = self.kick_bass
+        if not quiet and self.music and self.performance is not None and self.position is not None:
+            self.performance.write(u[340:448], self.position + ahead)
+            u[440:448] = self.arrangement
+            u[452:460] = self.colour_score
+            if u[436]:
+                u[460:488] = self.visual_parts
+        if game and self.game is not None and self.game.on:
+            g = self.game
+            p = g.players[0]
+            u[448:452] = (float(p.flash.max()), g.heat, g.dip,
+                          float(g.mode == "band" and len(g.players)>1 and g.players[1].flash.max()>.4))
         return u.tobytes()
 
 
@@ -1829,7 +1878,10 @@ class VisWindow(QWindow):
     def keyPressEvent(self, e):
         k = e.key()
         g = self.state.game
-        if g is not None and g.on and k in GAME_KEYS:
+        if g is not None and g.on and g.mode == "band" and k in BAND_KEYS:
+            if not e.isAutoRepeat():
+                g.press(BAND_KEYS[k], 1.0, time.perf_counter(), player=1)
+        elif g is not None and g.on and k in GAME_KEYS:
             if not e.isAutoRepeat():
                 g.press(GAME_KEYS[k], 1.0, time.perf_counter())
         elif g is not None and g.on and k == Qt.Key.Key_Space:
@@ -1862,7 +1914,9 @@ class VisWindow(QWindow):
 
     def keyReleaseEvent(self, e):
         g = self.state.game
-        if g is not None and g.on and e.key() in GAME_KEYS and not e.isAutoRepeat():
+        if g is not None and g.on and g.mode == "band" and e.key() in BAND_KEYS and not e.isAutoRepeat():
+            g.release(BAND_KEYS[e.key()], time.perf_counter(), player=1)
+        elif g is not None and g.on and e.key() in GAME_KEYS and not e.isAutoRepeat():
             g.release(GAME_KEYS[e.key()], time.perf_counter())
         else:
             super().keyReleaseEvent(e)

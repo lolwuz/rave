@@ -155,9 +155,13 @@ vec3 inkSilk(vec2 uv, bool fine, vec3 drums, out float occlusion) {
     float path = abs(x) * (1.35 + .21 * sign(x));
     float line = leadAt(path);
     float turn = t + 6.28 * motif.x;
+    vec4 part = playing();
+    turn += .91 * rootTurn() + .57 * part.w;
     float roll = sin(4.6 * x + .93 * turn) + .41 * sin(10.3 * x - 1.17 * t);
     float offset = (.088 - .065 * solo) * roll + (.22 + .079 * solo) * line + .078 * motif.z;
     offset += .052 * sin(2. * x - .67 * t);
+    offset += .034 * part.x * sin(22.*x-turn) + .055 * part.y * cos(9.*x+t);
+    offset += .128 * soloLift() * bell(x, .41) + .053 * voicing.z;
     float ripple = 14. * x - motion.z * 2.7 + 4.1 * line;
     offset += (.012 + .010 * support + .05 * melody.w) * sin(ripple) + (.003 + .009 * support) * traces(uv.x).x;
     // The returning bass opens a moving lens in the strand. The middle
@@ -178,7 +182,9 @@ vec3 inkSilk(vec2 uv, bool fine, vec3 drums, out float occlusion) {
     float peel = inkRelease(fract(tm.z - .10 * smoothstep(0., 1., path)));
     span *= 1. + cue.z * music() * support * motionRate() * (.94 * peel - .54);
     span *= 1. - .82 * max(arrival, drums.y);
-    span += .12 * kick + .11 * drums.x;
+    span += .12 * kick + .11 * drums.x + .061 * (part.z + backingParts.x);
+    span += .033 * lowPart() + .014 * drumPart() * (1.+cos(13.*x));
+    span *= 1. - .62 * spot.x;
     float fold = twist * span * (.50 + .39 * sin(4. * x + t));
     float y = p.y - offset - .14 * wave * roll - drums.z;
     float d = y - fold;

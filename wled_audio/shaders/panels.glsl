@@ -60,6 +60,17 @@ vec3 panelRoom(vec2 uv, bool fine) {
     vec3 hue = mix(fillCol.rgb, keyCol.rgb, 0.5 + 0.5 * sin(at.y * 3.14 - ph * 0.5));
     float sweep = bell(abs(at.y) - 0.65 * bandAt(orbit), 0.14);
     tiles += energy * hue * (0.012 + 0.050 * sweep + 0.047 * crest);
+    // Twelve fixture banks spell the chord. Players occupy separate
+    // columns, yielding the middle of the back wall to the lead.
+    vec4 part = playing();
+    float lane = 12. * cell.x / cols;
+    float seat = dot(part, exp(-.72 * pow(abs(lane - vec4(2., 4.5, 7.5, 10.)), vec4(2.))));
+    seat += backingParts.x * bell(lane-6., 1.) + lowPart() * bell(at.y+.82, .13) + drumPart() * bell(orbit-.89, .11);
+    float beam = bell(at.x - .42 * spot.z - .39 * spot.y, .16 + .28 * abs(at.y));
+    tiles *= 1. - .31 * spot.x * (1.-beam);
+    tiles += energy * (.22 * hue * seat * (.48+.52*cos(cell.y * .57 - ph))
+             + accCol.rgb * (.14 * chordTone(lane) * bell(at.y-.33*voicing.z, .35)
+             + (.44 * spot.x + .16 * spot.w) * beam));
     float diagonalBank = bell(abs(at.y) - orbit, 0.105);
     // The kick moves the frame. The snare lights a diamond of tiles
     // that runs out from the centre along the four diagonals.
@@ -154,6 +165,13 @@ vec3 glitchSlice(vec2 uv, vec2 p, float layer, bool fine) {
     // Splice the waveform back together before the bass throws the
     // two tracks apart. Keep the lead visible down the centre.
     offset = mix(offset, ridge + .16 * signal, .93 * cutIn);
+    // Interleaved tracks shear in opposite directions, then splice
+    // back together around the solo waveform.
+    vec4 part = playing();
+    float track = dot(part, vec4(side, sign(salt-.5), sin(y*7.), cos(y*18.)));
+    offset += .093 * track + .074 * backingParts.x * speed + .058 * side * rootTurn();
+    ridge += .083 * voicing.z + .052 * voicing.w * side;
+    offset = mix(offset, ridge + .16*spot.z - .23*spot.y, .7*spot.x);
     float x = p.x + offset;
     float freq = .5 + .5 * sin(y * 8. + .17 * flow.y + .7 * salt);
     float amp = mix(spectrumAt(freq, .2 + .98 * abs(x)), bandAt(freq), .48);
@@ -165,6 +183,8 @@ vec3 glitchSlice(vec2 uv, vec2 p, float layer, bool fine) {
     float ink = traces(clamp(.5 + .49 * u, 0., 1.)).y;
     float paint = bell(u - .38 * ink, .062 + .13 * salt) + (.062 + .32 * snapLight()) * pow(freqLine, 5.);
     float strength = .16 + .94 * amp + .46 * note() + .63 * snapLight();
+    strength += .34 * chordTone(line) + .41 * spot.x + .27 * drumPart() * salt;
+    strength += .26 * lowPart() * bell(y, .33);
     vec3 tint = dye(.4 + .33 * speed + .32 * amp + .16 * salt + .11 * layer);
     vec3 c = tint * strength * presence * (.045 + paint);
     // A streak of sound fractures into thin slivers of different depths.

@@ -59,11 +59,12 @@ DEFAULTS = dict(
     silence="handback",           # handback | idle | off
     sync_ms=0,                    # light timing offset: + later, - earlier (0 = automatic only)
     learn_songs=True,             # learn each song on first play, predict it on the next
+    keep_stems=False,             # opt in to retaining separated live/imported audio
     genre_model="effnet",          # effnet (Discogs, default) | maest (30 s, GPU) | clap (free licence) | ast (legacy)
     online_genres=True,
     midi=True,                    # a MIDI controller (pads, knobs, keys) plays along with the show
     game_diff="normal",           # pad game: easy / normal / hard
-    game_mode="pads",             # pads / along / kit / keys / duel
+    game_mode="pads",             # one of game.MODES
     game_part="auto",             # what is played: auto / tune / drums
     game_click=False,             # (before game_sound: a soft click on every pad hit)
     game_sound="",                # what the pads play: off / auto / keys / pluck / lead / bass / drums / click ("" = not chosen yet)
@@ -142,6 +143,8 @@ class Engine(threading.Thread):
         from .homeassistant import HomeLights
         self.homelights = HomeLights(self.s)
         self.learner = SongLearner()
+        from .musical_timeline import TimelineLoader
+        self.timeline_loader = TimelineLoader()
         from .midi import Controller
         self.midi = Controller(self)
         from .game import Game
@@ -193,6 +196,7 @@ class Engine(threading.Thread):
         if self.analyzer:
             self.analyzer.sensitivity = s["sensitivity"]
         self.genre.use_ai = s["use_ai"]
+        self.learner.keep_stems = bool(s.get("keep_stems", False))
 
     def start_audio(self, device: AudioDevice):
         if self.capture is None:
@@ -458,6 +462,11 @@ class Engine(threading.Thread):
         media_pos = np_.position() if same else None
         playing = np_.playing if same else not f.silent
         self.learner.check_recording(media_pos, playing)
+        # A player can stop at the end of its queue without changing the title.
+        rec = self.learner.rec
+        if (rec is not None and rec.duration >= 40 and rec.song_time() >= rec.duration
+                and media_pos is not None and media_pos >= rec.duration - .25):
+            self.learner.finish_song(a, tr.song_results, a.bass_idx, a.treble_idx, tr.online)
         self.learner.tick(now, a.oenv, media_pos, playing, a.raw_ring, a.silent_count)
         if self.s.get("learn_songs", True) and self.s.get("source", "music") in ("music", "both"):
             matched = self.learner.recognize(now, a.oenv, a.raw_ring, np_.text, not f.silent, a)
@@ -495,7 +504,9 @@ class Engine(threading.Thread):
         song_t = sy.time(now) if (sy is not None and sy.locked and sy.playing) else (media_pos if playing else None)
         self.midi.tick(now, dt, self._song_key, song_t)
         locked = sy is not None and sy.locked and sy.playing
-        self.game.tick(now, dt, self._song_key, sy.song if sy is not None else None, sy.time(now) if locked else None)
+        current = sy.song if sy is not None else None
+        self.timeline_loader.update(current, now)
+        self.game.tick(now, dt, self._song_key, current, song_t if locked else None)
         if self.game.seek_to is not None:     # practice: back to the start of the part
             self.nowplaying.seek(self.game.seek_to)
             self.game.seek_to = None
@@ -588,6 +599,8 @@ class Engine(threading.Thread):
                     # In Screen + Music the screen owns brightness, but the
                     # sound still sets the pace of the visualizer.
                     music_motion=source in ("music", "both") and not self.midi.active and not self.game.on,
+                    timeline=getattr(current, "timeline", None) if locked and music and f.learned else None,
+                    song_position=song_t + a.lead_s if locked and song_t is not None else None,
                     meter=sy.song.meta.get("beats_per_bar") if f.mapped_grid and locked else None,
                     audio_driven=source == "music" and not self.midi.active and not self.game.on
                                  and not (idle_look and mode == "idle"),
@@ -682,19 +695,9 @@ class Engine(threading.Thread):
         from . import fullsong
         fullsong.stop_all()
         a = self.analyzer
-        if a is not None and self.learner.rec is not None:   # keep what was learned so far
-            rec = self.learner.rec
-            self.learner.rec = None
-            a.recorder = None
-            if rec.seconds >= 40 and not rec.aborted:
-                try:
-                    from .learn import analyze, save_song
-                    old = self.learner.load(rec.key)
-                    if old is None or old.meta["seconds"] < rec.seconds:
-                        save_song(analyze(rec, a.bass_idx, a.treble_idx, list(self.genre.tracker.song_results),
-                                          self.genre.tracker.online))
-                except Exception:
-                    pass
+        if a is not None and self.learner.rec is not None:
+            tr = self.genre.tracker
+            self.learner.finish_song(a, tr.song_results, a.bass_idx, a.treble_idx, tr.online)
         self.learner.save_tones()
         self.learner.wait_saved()            # songs still being analysed: let them finish saving
         if self.capture:

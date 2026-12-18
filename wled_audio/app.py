@@ -70,6 +70,7 @@ def load(app: QApplication, backend) -> tuple:
     ctx.setContextProperty("vis", backend.vis)
     ctx.setContextProperty("ctl", backend.ctl)
     ctx.setContextProperty("game", backend.game)
+    ctx.setContextProperty("library", backend.library)
     engine.load(QUrl.fromLocalFile(os.path.join(QML_DIR, "Main.qml")))
     roots = engine.rootObjects()
     if not roots:
@@ -83,7 +84,7 @@ def load(app: QApplication, backend) -> tuple:
 
 
 # every page and every tab (Play: controller, game; Setup: devices, screen, house)
-PAGES = ("home", "visualizer", "show", "controller", "game", "devices", "screen", "house", "settings")
+PAGES = ("home", "songs", "visualizer", "show", "controller", "game", "devices", "screen", "house", "settings")
 
 
 def selftest(app: QApplication) -> int:

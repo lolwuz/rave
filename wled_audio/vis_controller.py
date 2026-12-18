@@ -9,13 +9,21 @@ import random
 from PySide6.QtCore import Property, QObject, Slot
 from PySide6.QtGui import QGuiApplication
 
-from .game import DIFF_KEYS
+from .game import DETAILED, DIFF_KEYS
 from .visualizer import (CALM_LOOKS, LOOK_KEYS, LOOKS, WALL_KEYS, VisState, VisWindow, WallShow, screen_key,
                          screen_label)
 
 
 def auto_look(st: VisState, role: str) -> str:
     """Give the song a recurring verse and chorus, with a different pattern for the drop."""
+    if role in ("verse", "bridge", "breakdown") and getattr(st, "performance", None) and st.position is not None:
+        line = st.performance
+        # Choose on entry to a part, never on a single loud note.
+        section = line.structure.at(st.position)
+        start = section.start if section else st.position
+        end = min(start+8, section.end if section else line.end)
+        if end-start >= 4 and len(line.bass.between(start, end)) >= 2.4*(end-start):
+            return "bass"
     rng = random.Random(st.seed)
     if st.calm:
         rest, chorus = rng.sample(["horizon", "stage", "afterimage", "nebula"], 2)
@@ -57,6 +65,8 @@ class VisController(QObject):
         self._last_output = ""
         if self.settings.get("vis_look") not in LOOK_KEYS:
             self.settings["vis_look"] = LOOK_KEYS[0]
+        if self.settings.get("game_look", "mode") not in ("mode", "follow", *LOOK_KEYS):
+            backend.put("game_look", "mode")
         self._shown = self.settings["vis_look"]
         self._in_t, self._fade_s, self.look_epoch = -1e9, 0.4, 0
         self.wall_show = WallShow()                # what the light wall plays
@@ -79,8 +89,26 @@ class VisController(QObject):
         return self.win
 
     # ------------------------------------------------------------------ looks
+    def _game_background(self):
+        """None lets the regular visualizer (including Auto) run unchanged."""
+        g = self.state.game
+        if g is None or not g.on:
+            return None
+        choice = self.settings.get("game_look", "mode")
+        if choice == "follow":
+            return None
+        if choice in LOOK_KEYS:
+            return choice
+        return "bass" if g.mode in DETAILED else "wall"
+
     def look_index(self) -> int:
-        return LOOK_KEYS.index(self.settings.get("vis_look", LOOK_KEYS[0]))
+        return LOOK_KEYS.index(self._game_background() or self.settings["vis_look"])
+
+    @Slot(str)
+    def pick_game_look(self, key: str):
+        if key in ("mode", "follow", *LOOK_KEYS) and key != self.settings.get("game_look"):
+            self.backend.put("game_look", key)
+            self.backend.save()
 
     def set_look(self, key: str):
         if key not in LOOK_KEYS:
@@ -99,7 +127,10 @@ class VisController(QObject):
 
     @Slot(str)
     def pick_look(self, key: str):
-        """You chose a look yourself: Auto steps aside."""
+        """During play, the look buttons and shortcuts only change the background."""
+        if self.state.game is not None and self.state.game.on:
+            self.pick_game_look(key)
+            return
         self.set_auto(False)
         self.set_look(key)
 
@@ -109,11 +140,14 @@ class VisController(QObject):
             self.pick_look(LOOK_KEYS[i])
 
     def auto_wanted(self) -> bool:
-        return bool(self.settings.get("vis_auto", False))
+        return self._game_background() is None and bool(self.settings.get("vis_auto", False))
 
+    @Slot(bool)
     def set_auto(self, on):
         self.backend.put("vis_auto", bool(on))
         if on:
+            if self._game_background() is not None:
+                self.pick_game_look("follow")
             self._a_song = -1                         # choose for the song that is playing
 
     def _auto(self, now: float):
@@ -122,7 +156,7 @@ class VisController(QObject):
             return
         new = st.song_id != self._a_song
         drop = st.drops != self._a_drops and now - st.drop_t < 0.4
-        soften = st.calm and self._shown not in CALM_LOOKS
+        soften = st.calm and self._shown not in CALM_LOOKS and self._shown != "bass"
         bar = 60.0 * st._bar_len / max(st.bpm, 40.0)
         if not (new or drop or soften or self._a_parts != st.parts):
             # A verse may have started during a short drop's hold. Reconsider
@@ -157,9 +191,9 @@ class VisController(QObject):
     def look_state(self, now: float):
         """(incoming look, mix, epoch) shared by all displays. The GPU keeps
         both looks reacting to the music for the duration of a handover."""
-        g = self.state.game
-        if g is not None and g.on:                    # the pad game plays in front of the light wall
-            self._switch("wall", now, cut=True)
+        background = self._game_background()
+        if background is not None:
+            self._switch(background, now)
         else:
             if self.auto_wanted():
                 self._auto(now)
@@ -201,7 +235,7 @@ class VisController(QObject):
         if key != "auto" and key not in WALL_KEYS:
             return
         self.backend.put("vis_wall", key)
-        if self.settings.get("vis_look") != "wall" or self.auto_wanted():
+        if self.look_index() != LOOK_KEYS.index("wall") or self.auto_wanted():
             self.pick_look("wall")
 
     def step_wall(self):

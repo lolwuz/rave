@@ -19,7 +19,12 @@ vec3 cultureCells(vec2 local) {
     float split = max(max(arcs.x, arcs.y), max(arcs.z, arcs.w));
     split *= music() * (.09 + .91 * backingMotion()) * (1. - .74 * arrange.w);
     vec2 p = spin2(.41 * sin(.22 * backingDrift().w) + .46 * motif.z) * local;
-    p.y -= .072 * leadAt(1.5 * abs(p.x));
+    // Keys bud a second nucleus, a solo draws both back together.
+    vec4 part = playing();
+    split = mix(split, 1., .39 * part.y) * (1. - .82 * spot.x);
+    p = spin2(.39 * rootTurn() + .27 * part.w) * p;
+    p.y -= .072 * leadAt(1.5 * abs(p.x)) + .11 * soloLift();
+    p.y += .041 * part.x * sin(16. * p.x + drift.y);
     return vec3(abs(p.x) - .36 * split, p.y, split);
 }
 
@@ -169,6 +174,8 @@ vec3 cultureSharp(vec2 uv, vec3 base) {
     float radius = .232 + .102 * support + .117 * motif.w + .045 * travel.w;
     radius = mix(radius, .146 + .035 * aim.w, cells.z);
     radius += (.067 - .032 * cells.z) * stretch + .146 * arrange.y - .116 * arrange.w;
+    radius += .061 * (players.z + spot.x) + .037 * (backingParts.x + voicing.w);
+    radius += .029 * (players.y + lowPart()) + .023 * drumPart();
     float rim = length(cells.xy * vec2(.79, 1.14)) - radius;
     rim += .15 * (.51 - base.b) + .084 * (.56 - growth) - .064 * nerve.x;
     // The impact reaches the membrane at different times along each

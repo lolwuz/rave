@@ -277,17 +277,25 @@ def _download(vid: str, folder: str, check) -> tuple[dict | None, str]:
     raise RuntimeError(str(err)[:80])
 
 
-def _decode(path: str) -> np.ndarray:
+def _decode(path: str, max_seconds=None, *, prefix_seconds=None) -> np.ndarray:
     import av
     parts = []
+    count = 0
     with av.open(path) as c:
         rs = av.AudioResampler(format="flt", layout="mono", rate=SR)
         for fr in c.decode(audio=0):
             for o in rs.resample(fr):
+                count += o.samples
+                if max_seconds and count > max_seconds * SR:
+                    raise ValueError(f"Choose a song up to {max_seconds // 60} minutes long.")
                 parts.append(o.to_ndarray().reshape(-1))
+            if prefix_seconds and count >= prefix_seconds * SR:
+                break
         for o in rs.resample(None):
             parts.append(o.to_ndarray().reshape(-1))
     x = np.concatenate(parts) if parts else np.zeros(0, np.float32)
+    if prefix_seconds:
+        x = x[:round(prefix_seconds * SR)]
     return np.clip(x, -1.0, 1.0).astype(np.float32)
 
 
@@ -348,7 +356,7 @@ def _run_analyzer(audio48: np.ndarray, key: str, title: str, duration: float):
     rec = Recorder(key, title, 0.0, duration)
     an.recorder = rec
     step = (SR // HOP_RATE) * 10
-    for i in range(0, len(audio48) - step, step):
+    for i in range(0, len(audio48), step):
         an.feed(audio48[i:i + step])
     return an, rec
 
@@ -458,7 +466,7 @@ def _remember_miss(key: str, why: str):
 
 
 # ----------------------------------------------------------------------------- the job
-def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn, video=None):
+def prelearn(key, artist, title, display, duration, status, online_fn, classifier_fn, video=None, mapped=None):
     """Find, download, check and learn the full song; save it like a heard song.
     video: (channel, video title) when a video page plays it (YouTube in a browser): that very
     video is looked for first, and learned without the preview check (it IS what's playing).
@@ -509,6 +517,12 @@ def prelearn(key, artist, title, display, duration, status, online_fn, classifie
         except Exception:
             pass
     save_song(res)
+    if mapped:
+        mapped()
+    # The show has its grid already. Study the temporary audio in the child
+    # while it is still available, without retaining any downloadable stems.
+    from .song_data import study
+    study(audio, SR, res)
     return True, f"learned ahead: {display}"
 
 
@@ -590,7 +604,8 @@ def _child():
 
     try:
         ok, msg = prelearn(job["key"], job["artist"], job["title"], job["display"], job["duration"],
-                           lambda s: send(op="status", text=s), online, classifier, job.get("video"))
+                           lambda s: send(op="status", text=s), online, classifier, job.get("video"),
+                           mapped=lambda: send(op="mapped"))
     except Exception as e:
         ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
     send(op="done", ok=ok, msg=msg)
@@ -649,7 +664,8 @@ class FullSongWorker(threading.Thread):
                     ok, msg = self._run_process()
                 except Exception as e:
                     ok, msg = False, f"pre-learn failed: {str(e)[:100]}"
-        self.done_cb(self.key, ok, msg)
+        if not getattr(self, "_mapped", False):
+            self.done_cb(self.key, ok, msg)
 
     def _run_process(self):
         flags = 0
@@ -673,6 +689,9 @@ class FullSongWorker(threading.Thread):
                 op = m.get("op")
                 if op == "status":
                     self.status_cb(self.key, m["text"])
+                elif op == "mapped":
+                    self._mapped = True
+                    self.done_cb(self.key, True, "")
                 elif op == "online":
                     online = None
                     try:

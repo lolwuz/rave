@@ -17,9 +17,18 @@ vec3 swarmView(vec3 p, float bank) {
     // then fan the sheets out on the return without losing their shape.
     float breadth = .42 + .24 * arrange.x + .21 * motif.w + .19 * arrange.y;
     float spine = .18 * sin(3.6 * p.x + 6.28 * motif.x - .36 * drift.y);
+    // Each family lifts its own depth bank, then the banks braid
+    // into a single moving spine behind an instrumental lead.
+    vec4 lane = bank - vec4(0., 1., 2., 3.);
+    float lift = dot(playing(), exp(-lane*lane*3.));
+    breadth *= 1. + .24 * lift - .48 * spot.x + .11 * lowPart();
+    lift += .17 * drumPart();
+    spine += .11 * lift + .17 * soloLift() + .067 * backingParts.x;
+    spine += .083 * (voicing.z + voicing.w) * sin(5. * p.x + bank);
     p.y = breadth * p.y + spine + .11 * (bank - 1.5) * motif.w;
     float b = .17 * sin(p.x * 2.3 - drift.x * .21) + .23 * cos(.14 * drift.z)
             + (.12 + .23 * motif.w) * (bank - 1.5) + .23 * motif.z;
+    b += .24 * rootTurn() + .26 * lift * (bank - 1.5);
     p.xy = mat2(cos(b), sin(b), -sin(b), cos(b)) * p.xy;
     vec2 fold = sin(p.yx * vec2(5.1, 4.3) + p.z * 2.4 + vec2(0.29, -0.34) * drift.yz);
     p.xy += fold * (0.063 + 0.013 * accents.y);

@@ -56,6 +56,11 @@ vec3 undertowOrbit(vec2 p, float position, out vec2 wall, out vec4 current) {
     depth -= 0.095 * surge + .064 * throat;
     float flow = 4.7 * depth + 0.76 * sin(2.0 * a + depth);
     float coil = a + 1.14 * depth + (0.36 + 0.85 * motif.x) * logRadius + 6.28 * motif.x;
+    // Strummed ridges wind around the eye. A lead pulls the coil
+    // toward one side while the piano sends rings down the bore.
+    vec4 part = playing();
+    lead += .38 * soloLift() * (1. - lag) + .19 * backingParts.x;
+    coil += .64 * rootTurn() + .35 * part.x * sin(3.*a + flow) + .38 * part.z;
     coil += 0.91 * lead + 0.11 * sin(flow);
     current = vec4((fract(coil / (2.0 * PI) + 0.5) - 0.5) * 2.0 * PI, flow, surge, throat);
     // Apply changing curvature to local distance only. Multiplying the
@@ -63,6 +68,8 @@ vec3 undertowOrbit(vec2 p, float position, out vec2 wall, out vec4 current) {
     float twist = a + 0.71 * depth + 0.47 * (score.w - 0.5) * logRadius + 0.13 * sin(2.0 * a + depth * 2.1);
     twist += 0.18 * lead + 0.19 * (motif.x - 0.5);
     float wave = 4.7 * depth + (0.46 + 0.34 * motif.w + 0.21 * flex.x) * sin(3.0 * twist - 0.29 * drift.y);
+    twist += .13 * (part.w - part.x) + .12 * rootTurn() + .25 * spot.x;
+    wave += .38 * part.y * cos(flow) + .33 * voicing.w + .29 * lowPart() + .15 * drumPart();
     wall.x = (twist + 0.046 * sin(wave)) / (2.0 * PI);
     wall.y = wave / PI + 0.039 * cos(5.0 * twist + t);
     float scale = 0.96 + 0.22 * cos(wave) + 0.066 * sin(2.0 * a - 0.49 * drift.z);
@@ -293,6 +300,11 @@ vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
     float centre = 0.24 * lead + 0.18 * sin(2.9 * (ray.y * distance + camera) + 6.28 * motif.x);
     pleat.y = bell(ray.y - 1.28 * arrange.y + 0.65, 0.12) * smoothstep(0.0, 0.19, arrange.y);
     float height = 0.074 + 0.051 * melody.y + 0.037 * melody.w * backing;
+    // A solo raises one wandering rib. Sustained parts spread the
+    // two lenses, attacks slide the crossing threads against each other.
+    vec4 part = playing();
+    centre += .18 * spot.y + .094 * spot.z;
+    height += .079 * spot.x + .027 * backingParts.x;
     for (int j = 0; j < 2; ++j) {
         vec2 point = ray * distance;
         float swell = sin(3.6 * (point.y + camera) + 0.83 * sin(3.4 * point.x + t));
@@ -324,6 +336,8 @@ vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
     // The snare slides one set of fibres past the other. The kick
     // pushes across the grain instead, even between beats.
     offset.x += .005 * snareEnv() * backing * music();
+    offset += .011 * voicing.xy + .005 * vec2(voicing.z, voicing.w);
+    offset += .012 * vec2(part.x - part.z, part.y - part.w) + .006 * spot.x * vec2(1., -1.);
     vec2 front = q + offset;
     vec2 rear = q - offset;
     float a = length(front * vec2(0.82, 1.21));
@@ -336,6 +350,7 @@ vec2 fringePhase(vec2 p, out float distance, out vec2 pleat) {
     // Pin nearby crossings to the same thread. Fade the correction
     // before the nearest thread changes so a long song never skips.
     float gap = fract(phase.x - phase.y + .5) - .5;
+    tension += (.14 * lowPart() + .23 * drumPart()) * (1.-tension);
     float tie = gap * (1. - smoothstep(.20, .5, abs(gap)));
     return phase + vec2(-.5, .5) * tie * tension;
 }

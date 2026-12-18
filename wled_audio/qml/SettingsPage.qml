@@ -73,7 +73,7 @@ PageView {
         SwitchCard {
             glyph: "education"; title: "Learn songs"
             content: "Remember the beats and drops, and recognise returning songs by sound"
-            info: "RAVE saves a map of each song on this PC. It matches the sound to the map, even if the player gives no title or the wrong one. The map helps prepare choruses and drops. Live audio still drives the effects and takes over the beat if the timing slips."
+            info: "RAVE saves a map, musical estimates and any recognized words on this PC. Browse these in Song data. RAVE matches the sound to the map, even if the player gives no title or the wrong one. Live audio still drives the effects and takes over the beat if the timing slips."
             key: "learn_songs"
         }
         SliderCard {
@@ -89,7 +89,8 @@ PageView {
                 onClicked: {
                     var n = backend.learnedCount()
                     ApplicationWindow.window.confirm("Forget all learned songs?",
-                        n + " learned song" + (n !== 1 ? "s" : "") + " will be studied again the next time they play.",
+                        "This removes " + n + " saved song map" + (n !== 1 ? "s" : "") +
+                        " and their analysis, imported lyrics and saved audio stems. Original files stay on your PC.",
                         function() { backend.forgetLearned() })
                 }
             }

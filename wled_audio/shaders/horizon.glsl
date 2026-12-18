@@ -47,6 +47,7 @@ vec3 horizonRig(vec2 p) {
     vec3 mainCol = dye(.17 + .13 * motif.x);
     vec3 rimCol = dye(.55 + .17 * motif.x);
     float y = max(p.y, 0.);
+    vec4 part = playing();
     for (int j = 0; j < 12; ++j) {
         float side = j < 6 ? -1. : 1.;
         float n = mod(float(j), 6.);
@@ -72,6 +73,13 @@ vec3 horizonRig(vec2 p) {
         float launch = burst * (.16 + .84 * smoothstep(.0, .084, release - .125 * lane));
         float unison = max(crossing, max(gather, launch));
         angle = mix(angle, side * (1.02 * lane - .23) + .15 * bearing, launch);
+        // One mirrored fixture pair per part. On a solo the twelve
+        // heads converge on the player, with a bias for keys vs guitar.
+        float player = j%6 == 4 ? backingParts.x : (j%6 == 5 ? backingParts.y : part[(j%6)%4]);
+        player += j%6 == 0 ? lowPart() : (j%6 == 5 ? drumPart() : 0.);
+        float tone = chordTone(float(j));
+        angle += side * (.24 * player + .12 * voicing.z) + .18 * rootTurn();
+        angle = mix(angle, .63 * spot.z + .54 * spot.y - 2. * foot, .87 * spot.x);
         float d = (toe - y * angle) * inversesqrt(1. + angle * angle);
         float width = .004 + y * (.043 + .069 * v.x + .028 * arrange.z);
         float cone = bell(d, width);
@@ -81,6 +89,7 @@ vec3 horizonRig(vec2 p) {
         float light = (.15 + .85 * arrange.x) * (.15 + .61 * v.x + .61 * v.z);
         light += (.41 * snapLight() + .24 * note() + .45 * motif.w + .30 * pickup) * sweepHit;
         light += (1. - smoothstep(.1, .61, lane)) * (.68 * melody.y + .41 * melody.w);
+        light += .31 * player + .49 * tone + .26 * spot.x;
         light *= 1. + .53 * side * lean * lock * (1. - unison);
         vec3 tint = mix(mainCol, rimCol, smoothstep(.02, .78, lane));
         float core = .37 + .46 * v.z + .26 * thump() + .39 * lock + .35 * launch;

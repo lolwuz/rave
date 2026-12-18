@@ -636,12 +636,65 @@ class VisualizerTests(unittest.TestCase):
     def auto_controller(self):
         # Construct only the controller's look state, without a QWindow.
         settings = {"vis_auto": True, "vis_look": "stage"}
-        backend = SimpleNamespace(settings=settings, put=settings.__setitem__)
+        backend = SimpleNamespace(settings=settings, put=settings.__setitem__, save=Mock())
         with (patch("wled_audio.vis_controller.VisWindow"), patch("wled_audio.vis_controller.QGuiApplication"),
               patch.object(VisController, "_fill_displays")):
             ctl = VisController(backend)
         ctl.state = self.st
         return ctl
+
+    def test_game_background_choices_and_shortcuts_leave_regular_look_intact(self):
+        ctl = self.auto_controller()
+        self.st.game = g = SimpleNamespace(on=True, mode="pads")
+        def shown(t):
+            return LOOK_KEYS[ctl.look_state(t)[0]]
+        self.assertEqual(shown(1), "wall")
+        g.mode = "bass"
+        self.assertEqual(shown(2), "bass")
+        ctl.step_look(1)
+        self.assertEqual(shown(3), LOOK_KEYS[0])
+        ctl.backend.save.assert_called_once()
+        for i, key in enumerate(LOOK_KEYS):
+            ctl.pick_look(key)
+            self.assertEqual(shown(4+i), key)
+            self.assertEqual(ctl.settings["game_look"], key)
+        ctl.pick_game_look("unavailable")
+        self.assertEqual(shown(22), LOOK_KEYS[-1])
+        ctl.set_wall("rings")
+        self.assertEqual(shown(23), "wall")
+        self.assertTrue(ctl.settings["vis_auto"])
+        self.assertEqual(ctl.settings["vis_look"], "stage")
+        g.on = False
+        self.assertEqual(shown(24), "stage")
+        g.on = True
+        self.assertEqual(shown(25), "wall")
+
+    def test_follow_visualizer_supports_auto_and_mode_default(self):
+        ctl = self.auto_controller()
+        self.st.game = SimpleNamespace(on=True, mode="band")
+        ctl.set_auto(False)
+        ctl.pick_game_look("follow")
+        self.assertEqual(LOOK_KEYS[ctl.look_state(1)[0]], "stage")
+        ctl.pick_game_look("mode")
+        self.assertEqual(LOOK_KEYS[ctl.look_state(2)[0]], "bass")
+        self.push(10, "chorus")
+        ctl.set_auto(True)
+        self.assertEqual(ctl.settings["game_look"], "follow")
+        self.assertEqual(LOOK_KEYS[ctl.look_state(10)[0]], auto_look(self.st, "chorus"))
+
+    def test_game_overlay_keeps_live_motion_spectrum_and_lead_for_all_looks(self):
+        for i in range(60):
+            self.push(10+i/60, bpm=120, beat_count=i//30, bass=.65, mid=.51, treble=.4,
+                      lead_note=64, lead_conf=.9, volume=.6, level_db=-18.,
+                      bands=np.full(24, .65), bands_fast=np.full(24, .65))
+        for i, key in enumerate(LOOK_KEYS):
+            args = (self.st.fed, 1/60, (1280,720), (1280,720), i, False, 1., 1., False)
+            normal = np.frombuffer(self.st.uniforms(*args), np.float32)
+            game = np.frombuffer(self.st.uniforms(*args, game=1.), np.float32)
+            self.assertEqual(game[139], 1.)
+            np.testing.assert_array_equal(game[156:340], normal[156:340], err_msg=key)
+            self.assertTrue(game[188:284].any(), key)
+            self.assertTrue(game[288:292].any(), key)
 
     def test_hdr10plus_requires_hdr_and_uses_a_separate_shader_mode(self):
         ctl = self.auto_controller()

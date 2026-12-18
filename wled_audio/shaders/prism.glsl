@@ -34,6 +34,13 @@ vec2 kaleidoGlass(vec2 p, float aperture, float gather) {
     // Keep a recognisable mirror arrangement for each phrase. A reprise
     // opens a second tier of smaller reflections in the same orientation.
     float facets = smoothstep(.14, .91, motif.x + .21 * motif.y + .17 * sin(.35 * flow.y));
+    // Bend alternate mirror tiers. Crossfade symmetry instead of
+    // switching facet counts abruptly on a change of harmony.
+    vec4 part = playing();
+    facets = mix(facets, .5 + .42 * voicing.z, .43 * abs(voicing.z));
+    a += .18 * rootTurn() + .17 * (part.x - part.y) * (2.*inner-1.);
+    a += .26 * soloLift() * inner + .094 * backingParts.x;
+    radius *= 1. + .11 * part.w - .09 * part.z - .16 * spot.x;
     float b = mix(cos(4.0 * a), cos(7.0 * a), facets);
     float wedge = acos(clamp(b, -1.0, 1.0)) * mix(0.25, 0.143, facets);
     vec2 q = radius * vec2(cos(wedge), sin(wedge));
@@ -56,6 +63,7 @@ vec4 kaleidoLayer(vec2 p, float layer, float distanceZ) {
     float age = ages.z / tscale();
     float release = smoothstep(.0, .075, age) * (1. - smoothstep(.075, .98, age));
     float aperture = .43 + .19 * motif.w + .09 * travel.z - .16 * gather;
+    aperture += .047 * lowPart() + .038 * drumPart();
     aperture += .14 * arrange.y + .32 * release * music();
     vec2 q = kaleidoGlass(spin2(angle) * local, aperture, gather);
     float scallop = .09 * sin(q.y * 8.0 + angle) + .065 * cos(q.x * 6.5 + backingDrift().y);
@@ -149,7 +157,7 @@ vec3 kaleidoCut(vec2 uv, vec2 q, vec3 pane) {
     float x = fract(strip) - 0.5;
     float band = mod(index * 5.0, 24.0);
     vec3 v = voice(band / 23.0);
-    float pitch = pitchAt(int(mod(band, 12.0)));
+    float pitch = pitchAt(int(mod(band, 12.0))) + .34 * chordTone(band);
     float seed = hash12(vec2(index, floor(fx.z * 1024.0)));
     float root = q.x * 0.16 + 0.073 * sin(3.2 * q.x - 0.48 * flow.x) - 0.02;
     float y = (q.y - root) / (0.23 + 0.12 * q.x);

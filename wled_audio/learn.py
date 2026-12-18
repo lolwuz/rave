@@ -58,6 +58,7 @@ class Recorder:
         self.tclr = np.zeros(MAX_HOPS, np.uint8)     # how clearly (0 = not heard)
         self.started = time.time()
         self.aborted = ""
+        self.keep_stems = False
         self.sr = 0                       # mono audio for the offline beat tracker (int16 chunks)
         self._audio: list[np.ndarray] = []
         self._audio_n = 0
@@ -1306,6 +1307,8 @@ class SongLearner:
         self.key = ""
         self.status = ""
         self.analyzing = 0
+        self.keep_stems = False
+        self._backfill = False
         self.preview = None            # PreviewSong (30 s pre-listened fragment), placed once heard
         self.preview_sync: SongSync | None = None
         self._pv_try = 0.0
@@ -1336,12 +1339,8 @@ class SongLearner:
 
     @staticmethod
     def forget_all():
-        try:
-            for f in os.listdir(SONG_DIR):
-                if f.endswith(".npz"):
-                    os.remove(os.path.join(SONG_DIR, f))
-        except OSError:
-            pass
+        from .song_data import clear_library
+        return clear_library(SONG_DIR)
 
     def load(self, key: str):
         p = song_file(key)
@@ -1357,7 +1356,7 @@ class SongLearner:
     @property
     def learning(self) -> bool:
         """This song is (still) to be learned: not known yet, or only partly."""
-        return self._learn_ctx is not None
+        return self._learn_ctx is not None and not self._backfill
 
     def adopt(self, key: str, analyzer) -> bool:
         """The song was learned in the background (whole-song pre-learn) while it plays:
@@ -1406,21 +1405,25 @@ class SongLearner:
         self.recognized_title = ""
         self.key = key
         self.full_status = ""
+        self._backfill = False
         self.song = self.load(key)
         self._bind(analyzer)
         # learn when unknown, or when the stored recording missed the start / was short
         if learn_enabled and key:
+            from .song_data import needs_study
             sg = self.song
             partial = sg is not None and (
                 sg.pos0 > 5.0 or sg.meta["seconds"] < 60
                 or (sg.meta.get("duration", 0) > 0 and sg.end < sg.meta["duration"] - 10))   # stopped early
-            if sg is None or partial:
+            if sg is None or partial or needs_study(sg.meta, self.keep_stems):
+                self._backfill = sg is not None and not partial
                 dur = duration or (sg.meta.get("duration", 0) if sg else 0)
                 self._learn_ctx = (title, analyzer, dur, time.time())
                 self._last_d = None
                 pos0 = media_pos if media_pos is not None else 0.0
                 if pos0 < 5.0:
                     self.rec = Recorder(key, title, pos0, dur)
+                    self.rec.keep_stems = self.keep_stems
                     analyzer.recorder = self.rec
                 else:
                     # the player may still report the previous track's position for a moment:
@@ -1433,17 +1436,40 @@ class SongLearner:
 
     def finish_song(self, analyzer, genre_results, bass_idx, treble_idx, online=None):
         rec, self.rec = self.rec, None
+        self._learn_ctx = None
         analyzer.recorder = None
         if rec is None or rec.aborted or rec.seconds < 40:
             return
         old = self.load(rec.key)
-        if old is not None and old.meta["seconds"] >= rec.seconds and old.pos0 <= rec.pos0:
-            return                              # we already know more of this song
+        from .song_data import needs_study, read_map, study
+        keep = self.keep_stems and rec.keep_stems
+        # Backfill an existing map on a complete replay. Never replace its grid,
+        # genre or arrangement simply because the new take ran a few hops longer.
+        reuse = old is not None and (self._backfill or
+                                     (old.pos0 <= rec.pos0 + .5 and old.end >= rec.song_time() - 2))
+        if reuse and (not needs_study(old.meta, keep) or rec.song_time() < old.end - 3
+                      or abs(old.pos0 - rec.pos0) > 5):
+            return
+        checks = list(genre_results)
 
         def work():
             try:
-                save_song(analyze(rec, bass_idx, treble_idx, list(genre_results), online))
+                if reuse:
+                    result = read_map(rec.key)
+                else:
+                    result = analyze(rec, bass_idx, treble_idx, checks, online)
+                    if old is not None and not checks:
+                        for k in ("genre", "genre_scores", "energy", "valence", "checks"):
+                            if k in old.meta:
+                                result["meta"][k] = old.meta[k]
+                    save_song(result)
                 self.status = f"learned: {rec.title}"
+                if rec.sr and rec._audio_n:
+                    audio = rec.audio()
+                    if reuse:
+                        skip = round((old.pos0 - rec.pos0) * rec.sr)
+                        audio = audio[skip:] if skip >= 0 else np.pad(audio, (-skip, 0))
+                    study(audio, rec.sr, result, keep)
             except Exception as e:
                 self.status = f"learning failed: {e}"
             finally:
@@ -1491,6 +1517,7 @@ class SongLearner:
             if ctx is not None and media_pos < 4.0 and time.time() - ctx[3] < 8.0:
                 title, analyzer, dur, _ = ctx
                 self.rec = Recorder(self.key, title, media_pos, dur)
+                self.rec.keep_stems = self.keep_stems
                 analyzer.recorder = self.rec
                 self.status = ""
                 self._last_d = None

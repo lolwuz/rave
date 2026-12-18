@@ -16,6 +16,9 @@ float marbleStroke(vec2 p, float t) {
     float bend = .13 * sin(3.55 * u + 6.28 * motif.x)
                + .044 * sin(5.3 * u - 1.3 * t);
     float path = bend + .154 * leadAt(age) + .042 * melody.z * bell(u - .82, .28);
+    vec4 part = playing();
+    path += .061 * part.x * sin(13.*u-t) + .088 * rootTurn() * u;
+    path += .12 * soloLift() * bell(u, .66) + .05 * backingParts.x;
     float d = p.y - path;
     // Take one beat to brush from one end of the phrase to the other.
     // A drum presses a thick dab into the wet paint wherever the nib is,
@@ -30,7 +33,8 @@ float marbleStroke(vec2 p, float t) {
     float dab = bell(u - head, .21 + .12 * hit);
     float pressure = .031 + .027 * timbre.y + .036 * melody.w;
     pressure *= .38 + .86 * smoothstep(-.88, .43, u);
-    pressure += dab * (.034 * lock + .067 * hit);
+    pressure += dab * (.034 * lock + .067 * hit + .044 * part.y + .054 * spot.w);
+    pressure += .027 * (part.z + spot.x) + .024 * lowPart() + .031 * dab * drumPart();
     float body = bell(d, pressure) + .54 * bell(d + 1.76 * pressure, .009);
     body += max(motif.y, arrange.y) * .71 * bell(p.y + path + .092, .019);
     float ends = 1. - smoothstep(.58, 1.08, abs(u));
@@ -46,6 +50,8 @@ vec3 marbleLight(vec2 uv, out float leaf) {
     // The camera follows the two whirlpools in a shallow arc. Carry the
     // old pigment past the lens at a speed that depends on its thickness.
     vec2 axis = .14 * vec2(sin(.53 * flight.x + fx.z * 6.28), cos(.75 * flight.x));
+    // Carry the chord through the pigment bed as the brush moves.
+    axis += .061 * voicing.xy + vec2(.054 * players.w, .047 * spot.x);
     vec4 bed = texture(prevTex, fbUV(uv));
     float depth = bed.g;
     vec2 a = vec2(.37 * cos(t * 1.1), .26 * sin(t));
@@ -242,7 +248,14 @@ vec4 phaseSignal(vec2 frame, float depth, float ph, float t, bool fine) {
     v.x -= .11 * late * reach;
     float pinch = bell(fract(tm.z + .42) - .5, .15) * cue.z * music() * body;
     v.x *= 1. + .17 * pinch * (1. - smoothstep(.05, .75, abs(v.y)));
-    v = spin2(.24 * motif.z) * v;
+    // Excite the two oscillators separately. The solo opens a tilted
+    // ellipse while a chord shifts their relative phase.
+    vec4 part = playing();
+    ph += .58 * rootTurn() + .27 * voicing.w;
+    v += .063 * sin(v.yx * vec2(8., 13.) + t) * part.xy;
+    v *= 1. + vec2(.15 * part.z, .16 * part.w) - .16 * spot.x;
+    v *= 1. - .054 * vec2(drumPart(), lowPart());
+    v = spin2(.24 * motif.z + .42 * soloLift() + .18 * backingParts.x) * v;
     float dist = max(abs(v.x), abs(v.y));
     float f = phaseJoint(v, ph + reach * (.91 * (pitch - late) + .18 * (leadAt(.10) - late)), t);
     float aa = min(.11, max(.0001, fwidth(f) * .63));

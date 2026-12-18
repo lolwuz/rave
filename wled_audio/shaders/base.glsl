@@ -53,10 +53,41 @@ layout(std140, binding = 0) uniform U {
     vec4 bedDrift;    // integrated layer phases that coast when the backing thins
     vec4 bedPath;     // corresponding distance, signed speed, fullness and clock rate
     vec4 restPath;    // distance, speed, short break strength, time with short breaks held
+    vec4 bassTrace[24]; // 48 (pitch, presence) samples, 40 ms apart, newest first
+    vec4 bassCue;       // mapped, note attack, chord root, chord change
+    vec4 orchestra;     // chord quality, inversion, singing, section intensity
+    vec4 ensemble;      // guitar, piano, strings, synth
+    vec4 performance;   // player's pluck, streak, miss, second player
+    vec4 kit;           // snare, tom, crash envelopes, seventh or suspended chord
+    vec4 movement;      // key, solo, mood energy, approach to the next section
+    // Additional parts fade from zero, the live-only and game neutral state.
+    vec4 players;       // guitar, keys, strings, synth
+    vec4 backingParts;  // winds, singing, bass, drums
+    vec4 voicing;       // circle of fifths xy, major/minor, extension/inversion
+    vec4 spot;          // lead strength, signed pitch, guitar (+)/keys (-), attack
+    vec4 chordNotes[3]; // individual chord tones, C through B
 };
 
 const float PI = 3.14159265;
 
+// Each look assigns its own gestures to these parts. Follow live dynamics
+// within the classifier's half-second windows. Keep the lead independent
+// of the mix (a solo can be tagged even with no instrument frame).
+vec4 playing() {
+    return players * (.84 + .16 * audio.y);
+}
+float lowPart() {
+    return backingParts.z * (.48 + .31 * bassTrace[0].y + .21 * bassCue.y);
+}
+float drumPart() {
+    return backingParts.w * (.24 + .76 * max(kit.x, max(kit.y, kit.z)));
+}
+float rootTurn() { return .64 * voicing.x + .46 * voicing.y + .28 * voicing.z; }
+float soloLift() { return spot.x + .5 * spot.y + .26 * spot.z; }
+float chordTone(float lane) {
+    int i = int(mod(floor(lane), 12.));
+    return chordNotes[i >> 2][i & 3];
+}
 float aspect() { return res.x / max(res.y, 1.0); }
 // Bring out fine detail as the shorter dimension grows beyond HD.
 float detailScale() { return smoothstep(640., 1560., min(res.x, res.y)); }

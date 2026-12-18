@@ -23,6 +23,12 @@ vec2 mercuryTrail(float x, float z) {
     float lead = leadAt(2.23 * max(0., behind));
     float bend = .17 * sin(3.43 * z + 6.28 * motif.x)
                + .085 * sin(.56 * drift.y - 5.2 * z);
+    // A picked string cuts ripples across the wake, a sustained
+    // section widens the bend. The lead draws a deeper central channel.
+    vec4 part = playing();
+    bend += .054 * part.x * sin(15. * z - drift.y) + .086 * part.z * cos(4. * z);
+    bend += .14 * soloLift() + .086 * rootTurn();
+    behind += .072 * part.y - .061 * part.w + .053 * backingParts.x;
     return vec2(x - bend - .34 * lead, behind);
 }
 
@@ -233,6 +239,7 @@ vec3 mercurySharp(vec2 uv, vec3 base) {
     // The softbox has a segmented colour reflection behind the white
     // leading edge. Let each frequency flex one segment of the image.
     float slats = 23.0 * u + 0.5;
+    beam += .12 * voicing.z + .09 * voicing.w;
     float spread = fwidth(slats);
     float slitLight = bell(fract(slats) - 0.5, 0.19 + spread)
                     * (1.0 - smoothstep(0.13, 0.63, spread));
@@ -253,6 +260,7 @@ vec3 mercurySharp(vec2 uv, vec3 base) {
     float glint = .62 * r.x + .17 * r.z + .38 * ray.x - .63 * bearing;
     float sheen = mercuryGlint(glint, .062 + .052 * melody.w);
     float source = .33 + .59 * melody.y + 1.36 * melody.w + .62 * timbre.w;
+    source += .73 * spot.x + .31 * chordTone(slats) + .47 * drumPart() + .36 * lowPart();
     float echo = motif.y * bell(glint + .31 + .19 * r.y, .072);
     float axis = ray.x - bearing;
     float beamPath = bell(axis + .24 * n.x, .21 + .11 * centre);

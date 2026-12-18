@@ -73,6 +73,12 @@ vec3 recursionLight(vec2 uv, out float relief) {
     vec2 q = spin2(.72 * t + .31 * sin(t) + .11 * motion.x) * (p - centre);
     q /= max(.61, 1. - .55 * q.y);
     vec2 k = vec2(-.749 + .043 * sin(t * 1.27 + motif.x * PI), .139 + .084 * cos(t * .91));
+    // Small moves of the Julia constant redraw the boundary. Keep
+    // instrument changes local and let the solo dive an extra terrace.
+    vec4 part = playing();
+    k += .012 * voicing.xy + .007 * vec2(voicing.z, voicing.w);
+    k += .013 * vec2(part.x - part.z, part.y - part.w);
+    q = spin2(.18 * spot.z + .11 * backingParts.x) * q;
     // A preimage of a repelling fixed point stays on the Julia boundary.
     // Diving towards it keeps finding smaller detail as the music speeds up.
     vec2 beta = .5 * (vec2(1., 0.) + complexRoot(vec2(1., 0.) - 4. * k));
@@ -96,6 +102,7 @@ vec3 recursionLight(vec2 uv, out float relief) {
     // inside the lit vein, with the same scale on either side of a wrap.
     float zoom = (1.52 + .16 * flex.w - .072 * aim.w + .31 * motif.w
                 + .12 * arrange.w - .31 * arrange.y) * exp2(-2.2 * phase);
+    zoom *= 1. - .32 * soloLift();
     float r = length((p - centre) / vec2(aspect(), 1.));
     float seam = phase - .43 * min(r, 1.);
     float blend = smoothstep(.18, .56, seam);
@@ -144,7 +151,7 @@ vec3 recursionSharp(vec2 uv, vec4 field) {
     }
     // Sweep a grazing source round the shelves. Long shadows tighten on
     // the kick, while the opposing light catches fine treble ridges.
-    float angle = t * 1.44 + 2.6 * motif.z + .48 * snareEnv() * backingMotion() * music();
+    float angle = .31 * lowPart() - .56 * drumPart() + t * 1.44 + 2.6 * motif.z + .48 * snareEnv() * backingMotion() * music();
     vec2 lampDir = vec2(cos(angle), sin(angle));
     vec2 px = 1.24 / res.zw;
     vec2 dx = vec2(px.x, 0.), dy = vec2(0., px.y);

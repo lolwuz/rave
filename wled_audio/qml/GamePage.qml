@@ -6,27 +6,33 @@ import QtQuick.Layouts
 
 PageView {
     id: page
-    readonly property bool along: L.g_mode === "along"
+    readonly property bool along: ["along", "vocal", "bass", "harmony"].indexOf(L.g_mode) !== -1
     spacing: 14
 
     Card {
         title: "Play"
         Body { text: L.g_status; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+        Segmented {
+            label: "Game mode"
+            options: K.gameModes
+            current: L.g_mode
+            wrap: true
+            Layout.fillWidth: true
+            Layout.maximumWidth: implicitWidth
+            onPicked: function(key) { game.setMode(key) }
+        }
         RowLayout {
             spacing: 10
-            Flow {
+            Segmented {
+                label: "Difficulty"
+                options: K.diffs
+                current: L.g_diff
+                wrap: true
                 Layout.fillWidth: true
-                spacing: 10
-                Segmented {
-                    label: "Game mode"
-                    options: K.gameModes
-                    current: L.g_mode
-                    wrap: true
-                    width: Math.min(implicitWidth, parent.width)
-                    onPicked: function(key) { game.setMode(key) }
-                }
-                Segmented { label: "Difficulty"; options: K.diffs; current: L.g_diff; onPicked: function(key) { game.setDiff(key) } }
+                Layout.maximumWidth: implicitWidth
+                onPicked: function(key) { game.setDiff(key) }
             }
+            Item { Layout.fillWidth: true }
             AppButton {
                 primary: true
                 text: L.g_on ? "Stop" : "Start"
@@ -35,14 +41,32 @@ PageView {
             }
         }
         RowLayout {
-            visible: !page.along
+            spacing: 10
+            Body { text: "Background" }
+            KeyCombo {
+                label: "Pad game background"
+                options: K.gameLooks
+                value: S.game_look
+                implicitWidth: 200
+                onChosen: function(key) { vis.pick_game_look(key) }
+            }
+            Caption {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: S.game_look === "mode" ? "Uses Light wall or Bassline based on the game mode."
+                    : S.game_look === "follow" ? "Uses the regular visualizer, including Auto when enabled."
+                    : "Use ← and → in the visualizer to change the background while you play."
+            }
+        }
+        RowLayout {
+            visible: L.g_mode === "pads" || L.g_mode === "duel"
             spacing: 10
             Body { text: "You play" }
             Segmented { label: "You play"; options: K.parts; current: L.g_part; onPicked: function(key) { game.setPart(key) } }
             Caption { text: L.g_part_text; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
         RowLayout {
-            visible: page.along
+            visible: page.along && L.g_mode !== "harmony"
             spacing: 10
             Switch {
                 text: "Teach riffs"
@@ -70,6 +94,15 @@ PageView {
             spacing: 10
             Body { text: L.g_loop_text; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             AppButton { text: L.g_looping ? "Stop looping" : "Loop this part"; onClicked: game.practice() }
+        }
+        Flow {
+            visible: L.g_on
+            Layout.fillWidth: true
+            spacing: 8
+            AppButton { text: "Nearest riff"; visible: page.along && L.g_mode !== "harmony"; onClicked: game.practiceTarget("riff") }
+            AppButton { text: "Chorus"; visible: L.g_mode !== "director"; onClicked: game.practiceTarget("chorus") }
+            AppButton { text: "Busiest passage"; onClicked: game.practiceTarget("hardest") }
+            AppButton { text: "Missed notes"; onClicked: game.practiceTarget("missed") }
         }
         RowLayout {
             spacing: 10
@@ -121,7 +154,7 @@ PageView {
         MoreText {
             text: page.along ? "Each pad plays a note, even between riffs."
                              : "A hit plays its note: the tune's own note, or a drum for a drum hit."
-            more: page.along ? "Auto picks an instrument for the song. Play Along uses Auto if you've chosen Drums or Click for another mode."
+            more: L.g_mode === "bass" ? "Bass uses the recorded pitches. Use Off to mute the pad sound." : page.along ? "Auto picks an instrument for the song. Play Along uses Auto if you've chosen Drums or Click for another mode."
                              : "A pad with no note under it is a dull thud. Auto picks the instrument that fits the song (guitar for rock, synth for electronic, bass for hip-hop, keys for the rest) and plays drum hits as drums."
             topic: "the sound"
         }
@@ -130,7 +163,8 @@ PageView {
             Body { text: "The pads play" }
             KeyCombo {
                 key: "game_sound"
-                options: page.along ? K.alongSounds : K.sounds
+                options: ["bass", "band"].indexOf(L.g_mode) !== -1 ? K.alongSounds.slice(0, 2)
+                         : page.along || L.g_mode === "director" ? K.alongSounds : K.sounds
                 fallback: 1
                 implicitWidth: 130
                 label: "The pads play"
@@ -212,7 +246,7 @@ PageView {
                     text: modelData.text
                     color: Theme.text2
                     horizontalAlignment: Text.AlignRight
-                    Layout.preferredWidth: 130
+                    Layout.preferredWidth: Math.min(102, songs.width * .125)
                 }
             }
         }
@@ -238,9 +272,15 @@ PageView {
                     spacing: 0
                     Body { text: row.modelData[0]; elide: Text.ElideRight; Layout.fillWidth: true }
                     Num { text: row.modelData[1]; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 70 }
-                    Num { text: row.modelData[2]; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 130 }
-                    Num { text: row.modelData[3]; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 130 }
-                    Num { text: row.modelData[4]; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 130 }
+                    Repeater {
+                        model: K.diffs.length
+                        Num {
+                            required property int index
+                            text: row.modelData[2 + index]
+                            horizontalAlignment: Text.AlignRight
+                            Layout.preferredWidth: Math.min(102, songs.width * .125)
+                        }
+                    }
                 }
             }
         }

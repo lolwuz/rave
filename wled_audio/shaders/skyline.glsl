@@ -88,8 +88,17 @@ vec3 spectralThreads(vec2 ray, bool fine, float depth, float t, float width) {
     float lead = bell(k - fundamental, .77) * melody.y;
     float harmonic = bell(k - fundamental - 2.65, .85) * melody.y;
     float strike = lead + harmonic * (.22 + .62 * motif.y);
+    // Two banks of twelve reeds carry a chord above the live FFT.
+    // Instrument families light different registers of the bank.
+    vec4 part = playing();
+    vec4 reg = (band - vec4(.34, .52, .69, .86)) * 8.;
+    float section = dot(part, exp(-reg*reg)) + lowPart() * bell(band-.12, .13)
+                  + backingParts.x * bell(band-.61, .095);
+    section += drumPart() * bell(band-.92, .09);
+    float tone = chordTone(k);
+    strike += .26 * tone + .33 * section + .93 * spot.x * bell(k-fundamental-3.*spot.y-1.8*spot.z, 1.6);
     float wave = bell(band + .97 * log(max(.001, arrange.y)), .15) * sqrt(arrange.y);
-    float solo = music() * (1. - backing);
+    float solo = max(spot.x, music() * (1. - backing));
     float amp = spectrumAt(band, age);
     amp = mix(amp, bandAt(band), .56 * bell(age, .17));
     float before = spectrumAt(band, age + .09);
@@ -142,7 +151,7 @@ vec3 spectralThreads(vec2 ray, bool fine, float depth, float t, float width) {
     float cap = fineLine(s - crest - .019, .003, .86 / res.y) * bell(lane, .134 + px);
     float ripple = bell(s + .43 * tip, .013) * bell(lane, .16 + px);
     float throat = bell(s, .024) * bell(lane, .39);
-    float energy = .26 + .67 * v.x + .51 * v.z;
+    float energy = .26 + .67 * v.x + .51 * v.z + .29 * tone + .34 * section;
     vec3 core = dye(.35 * band + .076 * motif.x + .46 * s + .088);
     vec3 sparkCol = glintColour(core);
     vec3 reed = core * (shaft * profile * (.39 + .47 * v.x) + .23 * throat + .36 * ripple);

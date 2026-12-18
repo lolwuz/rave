@@ -48,7 +48,7 @@ MODEL_KEYS = ["effnet", "maest", "clap", "ast"]
 # settings the pages use that have no entry in the engine's defaults
 EXTRA_DEFAULTS = {"vis_look": "arena", "vis_auto": False, "vis_titles": True, "vis_hdr": True, "vis_wall": "auto",
                   "vis_hdr10plus": True, "vis_display": "", "vis_song_map": False, "vis_full_detail": True,
-                  "check_updates": True}
+                  "game_look": "mode", "check_updates": True}
 _MISSING = object()
 # what drives the lights: the title bar and the tray menu
 POWER = (("music", "Music"), ("screen", "Screen"), ("both", "Screen + music"), ("midi", "MIDI"), ("off", "Off"))
@@ -94,6 +94,7 @@ def constants() -> dict:
                          ("clap", "CLAP music  (free licence, 268 MB)"),
                          ("ast", "AudioSet AST  (old general model)"))),
         "looks": _opts(LOOKS),
+        "gameLooks": _opts((("mode", "Mode default"), ("follow", "Follow visualizer"), *LOOKS)),
         "walls": [{"key": "auto", "text": "Wall: the show"}] + _opts((k, f"Wall: {n.lower()}") for k, n in WALLS),
         "diffs": _opts((k, DIFFS[k]["name"]) for k in DIFF_KEYS),
         "gameModes": _opts((k, MODES[k]["name"]) for k in MODE_KEYS),
@@ -162,9 +163,11 @@ class Backend(QObject):
         from .vis_controller import VisController
         from .bridge_controller import ControllerCtl
         from .bridge_game import GameCtl
+        from .bridge_songs import SongLibrary
         self.vis = VisController(self, self)
         self.ctl = ControllerCtl(self, self)
         self.game = GameCtl(self, self)
+        self.library = SongLibrary(self)
         self._handlers = {
             "source": lambda v: self._sync_power(),
             "streaming": lambda v: self._sync_power(),
@@ -634,8 +637,13 @@ class Backend(QObject):
     @Slot()
     def forgetLearned(self):
         from .learn import SongLearner
-        SongLearner.forget_all()
-        self.toast.emit("success", "Done", "All learned songs forgotten", 2500)
+        from . import fullsong
+        fullsong.stop_all()
+        self.library.clear()
+        if SongLearner.forget_all():
+            self.toast.emit("error", "Song library", "Some files could not be removed. Close them and retry.", 5000)
+        else:
+            self.toast.emit("success", "Done", "All learned songs forgotten", 2500)
 
     @Slot()
     def forgetThemes(self):
@@ -796,6 +804,8 @@ class Backend(QObject):
             self.ctl.refresh(slow=n % 6 == 0)
         if page == "game" and n % 6 == 0:
             self.game.refresh(slow=n % 30 == 0)
+        if page == "songs" and n % 90 == 0:
+            self.library.poll()
         if e.game.dirty and n % 300 == 0:        # the pad game changed a setting (its timing, the difficulty)
             e.game.dirty = False
             self.save()

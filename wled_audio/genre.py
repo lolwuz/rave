@@ -235,7 +235,8 @@ class ASTModel:
             opts.inter_op_num_threads = 1
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             self.session = ort.InferenceSession(MODEL_FILE, opts, providers=["CPUExecutionProvider"])
-            cfg = json.load(open(LABEL_FILE, encoding="utf-8"))
+            with open(LABEL_FILE, encoding="utf-8") as file:
+                cfg = json.load(file)
             id2 = cfg["id2label"]
             self.labels = [id2[str(i)] for i in range(len(id2))]
             self._build_maps()

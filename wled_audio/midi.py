@@ -608,7 +608,7 @@ class Controller:
         game = getattr(self.e, "game", None)
         if game is not None and game.takes_pads:                # the pad game is on
             b = i // 8
-            if game.mode == "keys" or (b == 1 and game.mode != "duel"):
+            if game.mode == "keys" or (b == 1 and game.mode not in ("duel", "band")):
                 if down:                                        # a free pad: show time
                     game.fire(0)
                 return

@@ -1,5 +1,5 @@
 """The pad game's picture, drawn with QPainter into a texture that the visualizer's final pass
-lays over the light wall (shaders/final.frag, gameTex).
+lays over the selected visualizer (shaders/final.frag, gameTex).
 
 It is made of the wall's own stuff: notes, tails, the pads' line and the meter are lit tiles of
 the wall's size, on a stretch of wall that fades to dark towards the line (no box, no frame).
@@ -16,7 +16,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QImage, QLinearGradient, QPainter,
                            QRadialGradient)
 
-from .game import (CALIB_TAPS, DIFFS, DROPPED, FREESTYLE, GOOD, HOLDING, LEAD, LISTEN, METER_READY, MISSED, MODES,
+from .game import (GUIDED, CALIB_TAPS, DIFFS, DROPPED, FREESTYLE, GOOD, HOLDING, LEAD, LISTEN, METER_READY, MISSED, MODES,
                    NAMES, OK, PENDING, PERFECT, TOGETHER, Game, Player, lane_lut)
 
 GAME_SIZE = (1296, 1080)           # the game's part of the picture: 1.2 x its height wide, in the middle
@@ -168,7 +168,7 @@ class GameView:
     def _field(self, qp: QPainter, g: Game, p: Player, f: Field, now: float, T: float, cols: list, notes: bool):
         c = p.chart
         mode = c.mode if c is not None else g.mode
-        pitches = g.pad_notes() if mode == "along" and notes else None
+        pitches = g.pad_notes() if mode in GUIDED and notes else None
         teaching = pitches is not None and g.teaching
         showing = p.show > 0
         beat = 0.5 + 0.5 * math.sin(now * 9.0)
@@ -186,6 +186,13 @@ class GameView:
                 qp.save()
                 qp.setClipRect(QRectF(0, 0, GAME_SIZE[0], line_y))
             lead = c.lead
+            if mode == "director":
+                for start, _, part in c.sections:
+                    if T < start < T + lead*.86:
+                        y = HIT_Y - (start-T)/lead*TRAVEL
+                        qp.setPen(WHITE)
+                        qp.setFont(self._font(20))
+                        qp.drawText(QRectF(f.x0+f.w+40, y-18, 180, 36), int(AL.AlignLeft | AL.AlignVCenter), part)
             a, b = np.searchsorted(c.bars, [T - 0.1, T + lead])
             for bt in c.bars[a:b]:
                 y = HIT_Y - (bt - T) / lead * TRAVEL
@@ -237,6 +244,8 @@ class GameView:
                 qp.restore()
         # the pads' line: dim tiles that wait, light up under your finger and flare on a hit
         labels = MODES[mode]["labels"]
+        if mode == "band":
+            labels = ("KICK", "SNARE", "HAT", "CRASH") if p.idx else ("D", "F", "J", "K")
         word = len(labels[0]) > 1
         qp.fillRect(QRectF(f.x0, line_y, f.w, 2), QColor(255, 255, 255, 50))
         for ln in range(f.n):
@@ -274,12 +283,17 @@ class GameView:
             qp.setFont(self._font((12 if f.small else 15) if word else (20 if f.small else 24)))
             qp.drawText(QRectF(cx - f.lw / 2, HIT_Y + 34, f.lw, 40), int(AL.AlignCenter),
                         labels[ln] if not (f.small and p.idx == 1) else "B" + labels[ln])
+            if mode == "band":
+                qp.setPen(QColor(255,255,255,170))
+                qp.setFont(self._font(16))
+                qp.drawText(QRectF(cx-f.lw/2,HIT_Y+67,f.lw,24), int(AL.AlignCenter),
+                            str(ln+1) if p.idx else "A"+str(ln+1))
             if mode in ("pads", "duel"):
                 qp.setPen(QColor(255, 255, 255, 50))
                 qp.setFont(self._font(14 if f.small else 16, QFont.Weight.Normal))
                 qp.drawText(QRectF(cx - f.lw / 2, HIT_Y + 68, f.lw, 26), int(AL.AlignCenter), ("B" if p.idx == 1 else "") + str(ln + 5))
         # the show-time meter: a column of small tiles up the side of the lanes
-        if mode == "along" and not playing:
+        if mode in GUIDED and not playing:
             return
         mx = f.x0 + f.w + 12.0 if p.idx == len(g.players) - 1 else f.x0 - 12.0
         seg, n_seg = 17.0, 34
@@ -301,7 +315,7 @@ class GameView:
         hit was. side: -1 = left of the lanes (the text leans right, towards them), +1 = right."""
         c = p.chart
         playing = g.calib is None and c is not None and len(c.t) > 0
-        if not (playing or (g.status == "paused" and c is not None and g.mode != "along")):
+        if not (playing or (g.status == "paused" and c is not None and g.mode not in GUIDED)):
             return
         w, pad = PANEL_W, 18.0
         tx, tw = x + pad, w - 2 * pad
@@ -328,13 +342,17 @@ class GameView:
         qp.setFont(small)
         qp.setPen(QColor(255, 255, 255, 165))
         qp.drawText(QRectF(tx, 200, tw, 28), flags,
-                    QFontMetrics(small).elidedText(f"Player {i + 1}" if duel else c.title, Qt.TextElideMode.ElideRight, int(tw)))
+                    QFontMetrics(small).elidedText(("Bass · A" if i == 0 else "Drums · B") if g.mode == "band" else f"Player {i + 1}" if duel else c.title, Qt.TextElideMode.ElideRight, int(tw)))
         qp.setPen(QColor(255, 255, 255, 105))
         qp.setFont(self._font(16, QFont.Weight.Normal))
         qp.drawText(QRectF(tx, 226, tw, 26), flags,
                     "  ·  ".join(x for x in (g.playing(), DIFFS[c.diff]['name'], "practice" if g.loop is not None else "autoplay" if g.autoplay else "") if x))
         pulse = 0.7 + 0.3 * math.sin(now * 10.0)
-        if p.show > 0:
+        if g.mode == "band" and p.team > 1:
+            line, alpha = "IN SYNC  × 2", 240
+        elif g.mode == "harmony" and g._timeline and g._timeline.chords.at(T):
+            line, alpha = g._timeline.chords.at(T).label, 235
+        elif p.show > 0:
             line, alpha = "SHOW TIME  × 2", 245
         elif p.ready:
             line = "show time: " + ("it fires when full" if duel else ("any pad" if c.mode == "keys" else "a bank B pad"))
@@ -400,9 +418,9 @@ class GameView:
             self._field(qp, g, p, f, now, T, cols, notes)
         c = g.chart
         playing = c is not None and len(c.t) > 0
-        lesson = g.lesson(T) if g.mode == "along" else None
+        lesson = g.lesson(T) if g.mode in GUIDED else None
         res = g.result
-        show_res = res is not None and g.calib is None and (now - g.result_t < 9.0 or (not playing and g.mode != "along"))
+        show_res = res is not None and g.calib is None and (now - g.result_t < 9.0 or (not playing and g.mode not in GUIDED))
         if not (duel and show_res):
             for p, x, side in zip(players, (left, right), (-1, 1)):
                 self._info(qp, g, p, x, side, now, T, cols, duel)
@@ -416,14 +434,22 @@ class GameView:
                 for r in res["players"]:
                     first = r["player"] == 0
                     self._result(qp, r, left if first else right, -1 if first else 1, duel=True,
-                                 head="WINNER" if res["winner"] == r["player"] else "")
+                                 head="BAND" if g.mode == "band" else "WINNER" if res["winner"] == r["player"] else "")
             else:
                 self._result(qp, res["players"][0], right, 1, practice=res.get("practice", False))
-        elif g.mode == "along" and (not playing or g.status == "paused"):
+        elif g.mode != "along" and g.status == "playing" and not playing and not g._ended:
+            self._message(qp, right, "Free play" if g.mode in GUIDED else "Waiting for a part",
+                          g.part_status())
+        elif g.mode in GUIDED and (not playing or g.status == "paused"):
             self._message(qp, right, "Free play", "The guide is paused. You can still play the pads."
                           if g.status == "paused" else "Try your own riff. The guide starts when RAVE finds a saved melody.")
+        elif playing and g.mode in GUIDED and g.running:
+            upcoming = int(c.t.searchsorted(T))
+            if upcoming < len(c.t) and c.t[upcoming] - T > c.lead and not any(i >= 0 for i in players[0].holding):
+                self._message(qp, right, f"Back in {math.ceil(c.t[upcoming]-T)}s",
+                              "Rest or add your own notes.")
         elif not playing:
-            msg = {"waiting": ("Play a song RAVE knows", "Its drums become the notes."),
+            msg = {"waiting": ("Play a song RAVE knows", "Follow the notes as they reach the line."),
                    "unknown": ("First time RAVE hears this one", "Let it play through once. Next time it is a game."),
                    "paused": ("Paused", ""), "playing": ("That was the song", "The next one RAVE knows starts a new round.")
                    }.get(g.status, ("", ""))

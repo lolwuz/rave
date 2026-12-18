@@ -23,6 +23,7 @@ ApplicationWindow {
     readonly property var pages: [
         { key: "home", glyph: "home", text: "Now playing", file: "HomePage.qml" },
         { key: "visualizer", glyph: "view", text: "Visualizer", file: "VisualizerPage.qml" },
+        { key: "songs", glyph: "library", text: "Song data", file: "SongDataPage.qml" },
         { key: "show", glyph: "color", text: "Show", file: "ShowPage.qml" },
         { key: "play", glyph: "game", text: "Play", file: "PlayPage.qml" },
         { key: "setup", glyph: "speakers", text: "Setup", file: "SetupPage.qml" },
@@ -75,7 +76,7 @@ ApplicationWindow {
             y: 52
             width: parent.width
             Repeater {
-                model: win.pages.slice(0, 5)
+                model: win.pages.slice(0, -1)
                 delegate: NavItem {
                     required property var modelData
                     glyph: modelData.glyph

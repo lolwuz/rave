@@ -123,7 +123,12 @@ vec4 mirageCurtain(vec2 p, float t, bool fine) {
     q *= 1.0 - 0.15 * travel.w * wind + 0.13 * arrange.w;
     float x = q.x + 0.11 * sin(3.9 * q.y + 0.71 * position + turn);
     float pleat = (3.8 + 1.8 * motif.x) * x + 0.56 * sin(8.7 * x - t) + turn;
+    // Guitar ripples the hem. Keys put fine pleats in the curtain,
+    // while sustained parts raise the canopy around the soloist.
+    vec4 part = playing();
+    pleat += .52 * rootTurn() + .36 * part.w * sin(7. * x + t);
     float pitch = leadAt(abs(x) * 1.69);
+    pitch += .26 * part.x * sin(19. * x - flow.y) + .71 * soloLift() * bell(x, .32);
     float surge = bell(abs(x) - 1.15 * (1.0 - arrange.y), 0.16) * smoothstep(0.0, 0.23, arrange.y);
     // The hem rises in the middle on the beat. Its crest runs out
     // along both wings, lifting the fibres and catching the light.
@@ -142,9 +147,12 @@ vec4 mirageCurtain(vec2 p, float t, bool fine) {
     d += 0.074 * arrange.w - 0.091 * surge - lock * (0.046 + 0.027 * aim.w) * swing;
     vec3 v = voice(0.51 + 0.51 * x);
     float height = 0.058 + spread * (0.062 + 0.14 * v.y + 0.13 * timbre.y);
+    height += .083 * (part.z + backingParts.x) + .027 * part.y * (1. + cos(36. * x + pleat))
+            + .043 * (backingParts.y + voicing.w) + .074 * spot.x;
     height += 0.15 * surge + 0.14 * crest + 0.077 * aim.w * wind + .068 * tuck;
     float shine = 0.5 + 0.5 * cos(pleat - 0.87 * flow.y);
     float light = 0.46 + 0.45 * melody.y + 0.26 * shine + 0.65 * surge + 0.51 * crest;
+    light += .23 * drumPart() * shine + .21 * lowPart() * bell(x, .41);
     light += 0.84 * melody.w * bell(x, 0.27) + 0.29 * v.z;
     vec3 silk = dye(motif.x + 0.18 * x + 0.13 * pitch + 0.08 * shine + 0.44 * d);
     float opacity = bell(d - 0.11 * height, 0.054 + 0.52 * height) * (0.32 + 0.23 * melody.y + 0.16 * arrange.x);
@@ -312,16 +320,20 @@ vec3 scatterSplit(inout vec2 p, out vec2 slope) {
     float position = backingTravel().x;
     float support = backingMotion();
     float turn = 0.94 + 0.73 * motif.z + 0.21 * sin(0.65 * position) + 0.56 * (motif.x - 0.5);
+    // Recut the two scales of teeth and open the glass along the lead.
+    vec4 part = playing();
+    turn += .21 * rootTurn() + .14 * (part.z - part.w);
     vec2 q = spin2(turn) * (p - 0.45 * scatterPath(position));
     float stretch = 1.0 - 0.19 * travel.w;
     float x = q.x * stretch;
     float lag = abs(x) * 1.94;
-    vec2 freq = vec2(2.1, 5.7);
+    vec2 freq = vec2(2.1, 5.7) + vec2(.37 * part.y, 1.3 * part.x);
     vec2 tilt = vec2(0.43, 0.098);
     vec2 tooth = fract(x * freq + vec2(motif.x, 0.082 * backingDrift().y)) - 0.5;
     vec2 saw = abs(tooth) - 0.25;
     float contour = .103 + .107 * support;
-    float d = q.y - contour * leadAt(lag) + dot(saw, tilt);
+    contour += .11 * (spot.x + backingParts.x);
+    float d = q.y - .097 * soloLift() - contour * leadAt(lag) + dot(saw, tilt);
     float split = bell(abs(x) - 0.96 * (1.0 - arrange.y), 0.17) * smoothstep(0.0, 0.2, arrange.y);
     // Let the plates heel apart and meet again just before the beat.
     // Without a hit they barely part. Gather the glass in a build and
@@ -331,6 +343,7 @@ vec3 scatterSplit(inout vec2 p, out vec2 slope) {
     pry *= cue.z * music() * support * (0.44 + 0.56 * recent);
     float gap = 0.008 + (.11 + .89 * support) * (0.035 * timbre.x + 0.063 * timbre.w) + 0.092 * split;
     gap += (0.081 + 0.071 * aim.w) * max(pry, cue.x);
+    gap += .036 * spot.x + .02 * (lowPart() + drumPart());
     gap *= 1.0 - 0.84 * arrange.w;
     float spread = 0.47 + 0.39 * motif.w;
     gap *= bell(x, spread) * (1.0 + 1.76 * saw.x);

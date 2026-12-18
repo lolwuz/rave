@@ -21,6 +21,7 @@
 
 ## What it does
 
+- **Song data.** Browse a learned song or import a local recording. Inspect the arrangement, chords and inversions, overlapping notes, bassline, keys, instruments, vocal passages, solos, drum hits, swing, mood, stems and lyrics at any point in time. Export the raw measurements and estimates as JSON. [Setup, data format and limits](docs/SONG_DATA.md).
 - **Knows what's playing.** A local AI model (Discogs-EffNet, 400 styles) plus MusicBrainz tags recognise the music, and RAVE picks one of **27 concert scenes**: post-punk club, techno warehouse, jazz club, metal stage and more.
 - **One show per song.** Each song gets its own colours and cues for intro, verse, chorus, breakdown, build-up and drop, and it remembers them.
 - **Learns songs and keeps listening.** RAVE uses the saved arrangement and **Beat This!** grid to prepare colours, builds and drops. The sound playing now drives the spectrum, dynamics and drum fills. If the timing drifts, the show follows the live beat while it finds its place again.
@@ -33,9 +34,10 @@
 - **PC RGB joins in.** Graphics card, motherboard, fans and RAM follow the show through OpenRGB (or go dark).
 - **The whole house joins in.** Hue, IKEA, WiZ and every other light in **Home Assistant** take the show's colours room by room and swell with the song (or go dark), and get their own state back afterwards.
 - **Play the lights yourself.** A MIDI controller (made for the Akai MPK mini Plus) plays on top of the show: pads play effects made for the hand (blinders, strobes, CO2 jets, fireworks, a shockwave, a riser you wind up and let go) or pick a look, knobs turn brightness, hue and more, the keys are a light piano, and the hits you record come back by themselves the next time the song plays. **Play › Controller** shows what every pad, knob and key does.
-- **Play the song on the pads.** **Play › Pad game** turns a learned song into a game: its kicks, snares and hi-hats fall as notes over the light wall, four lanes for four pads, with long notes to hold where the music rings on and double notes on its biggest hits. Hit them on time for score, runs and a grade; the strip flashes with every hit, a good run fills a meter that fires *show time* (double points, the lights turned up), and the wall plays along with how you play. You hear what you play (the tune's own notes on keys, guitar, synth or bass, drum hits as drums), and the music itself dips when you miss. Also as a drum kit, on the keys, or two players against each other.
+- **Play the song on the pads.** **Play › Pad game** turns a learned song into a game: follow the tune, the drums or both on four lanes over your choice of visualizer. Notes keep the timing of the recording, including swung beats and offbeat riffs. Hold the long notes and play linked notes together. Hit them on time for score, runs and a grade; the strip flashes with every hit, a good run fills a meter that fires *show time* (double points, the lights turned up), and the background reacts to your hits. You hear what you play (the tune's own notes on keys, guitar, synth or bass, drum hits as drums), and the music itself dips when you miss. Also as a drum kit, on the keys, or two players against each other.
 - **Play Along.** Choose **Play › Pad game › Play Along** and press **Start**. Follow a learned melody on pads **1–4** or **D F J K**. With **Teach riffs** on, RAVE plays each repeating riff for you, shows the fingering and turns its guide down as you take over. By the fourth pass you can improvise and land on the last note. The pads stay playable between riffs and while RAVE looks for a melody.
-- **GPU visualizer.** Fifteen looks follow the melody, drums and arrangement in the song’s colours. In **Horizon (H)**, two banks of light rise to the spectrum and a bass return sends a sweep across the floor. **Afterimage** can fall away to a single singing line. **Mirage** hangs an aurora over a lake. **Auto (A)** chooses a recurring set of looks for the song, holds a scene through the build and brings it back for each chorus.
+- **Bassline (B).** Follow bass pitches in a moving ribbon of light. Play it on **Play › Pad game › Bass**, or choose Harmony, Vocals, Director or Band. [Controls, practice and timing](docs/SONG_DATA.md#playing-the-analysis).
+- **GPU visualizer.** Sixteen abstract looks follow the melody, drums and arrangement in the song’s colours. In **Horizon (H)**, two banks of light rise to the spectrum and a bass return sends a sweep across the floor. **Afterimage** can fall away to a single singing line. **Mirage** hangs an aurora over a lake. **Auto (A)** chooses a recurring set of looks for the song, holds a scene through the build and brings it back for each chorus.
 - **Light wall.** A room of LEDs wraps 16 patterns across the walls, ceiling and floor. Choose a pattern or let the music drive the sequence. The wall also doubles as the stage for the pad game.
 
 <p align="center">
@@ -91,6 +93,8 @@ Choose **Update and restart** when you're ready to pause the lights. After you c
 pip install -r requirements.txt
 python RAVE.pyw
 ```
+
+For optional local instrument recognition, vocal transcription, lyric interpretation and HDemucs separation, see [Song data](docs/SONG_DATA.md).
 
 Needs Python 3.13. For a Start menu or desktop shortcut, point it at `pythonw.exe "…\RAVE.pyw"` and set its icon to `wled_audio\RAVE.ico` (rebuild that file with `python tools/make_icon.py` after changing the icon).
 

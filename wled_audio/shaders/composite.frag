@@ -14,6 +14,7 @@
 #include "galaxy.glsl"
 #include "ferrofluid.glsl"
 #include "horizon.glsl"
+#include "bass.glsl"
 
 void main() {
     vec2 uv = vUV;
@@ -36,7 +37,8 @@ void main() {
     else if (look == 12) c = afterSharp(uv, base);
     else if (look == 13) c = swarmSharp(uv, base);
     else if (look == 14) c = mercurySharp(uv, base);
-    else c = horizonSharp(uv, base);
+    else if (look == 15) c = horizonSharp(uv, base);
+    else c = bassSharp(uv, base);
     if (look == 1) c += vec3(1.0, 0.86, 0.66) * show.x * show.x * 0.045;
     // Keep dark gaps between strands as layers overlap in the feedback.
     // Apply this before the dissolve so the wall keeps its own transfer.

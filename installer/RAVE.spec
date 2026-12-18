@@ -20,6 +20,16 @@ beat = os.path.join(ROOT, "models", "beat_this.onnx")
 if os.path.exists(beat):
     datas.append((beat, "models"))
 
+yamnet = os.path.join(ROOT, "models", "yamnet")
+yamnet_files = ("yamnet.onnx", "yamnet_class_map.csv", "LICENSE", "README.md")
+if all(os.path.isfile(os.path.join(yamnet, name)) for name in yamnet_files):
+    datas.extend((os.path.join(yamnet, name), "models/yamnet") for name in yamnet_files)
+
+crema = os.path.join(ROOT, "models", "crema")
+crema_files = ("crema_chords.onnx", "LICENSE", "NOTICE.md", "README.md")
+if all(os.path.isfile(os.path.join(crema, name)) for name in crema_files):
+    datas.extend((os.path.join(crema, name), "models/crema") for name in crema_files)
+
 binaries = []
 hiddenimports = collect_submodules("wled_audio") + collect_submodules("winrt")
 for pkg in ("yt_dlp", "soundfile", "pyaudiowpatch", "openrgb", "websockets"):
